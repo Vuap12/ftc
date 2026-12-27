@@ -12,9 +12,13 @@ If the target differs, confirm it with the user before proceeding.
 ## Scope
 
 1. Identify the rule behind the example.
-2. Check equivalent inputs and other paths that make the same decision.
+2. Check equivalent inputs, other paths that make the same decision and code that uses the result.
 3. Look for a nearby case the change should leave alone.
 4. Choose the smallest scope that satisfies the rule.
+
+In the **triage recommendations**, summarize the results of these four checks alongside the category and state.
+If the issue or PR already has an agent brief, flag any gaps in its
+acceptance criteria.
 
 > **Example — Adding `TARGET` to arrays**
 >
