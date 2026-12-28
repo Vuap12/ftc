@@ -42,7 +42,10 @@ elements it also assigns, so a statement is rewritten only when
   another or none: the nest runs where the array is allocated with that
   shape already, and the statement as it stands where it is not.
 
-Anything else stays as it is, with the reason in the record.
+Anything else stays as it is, with the reason in the record. So does an array
+assignment in a WHERE construct or in a FORALL, where Fortran allows no loop.
+An assignment has no record where ``_find_assigned_array`` finds no array in
+its target.
 """
 
 from __future__ import annotations
@@ -57,8 +60,12 @@ from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import map_actual_arguments
 from compiler.frontend.syntax import (
+    find_parent_of_kind,
     find_parent_past,
+    find_statement_of,
     get_assignment_target,
+    get_condition,
+    get_conditional_statement,
     get_literal_kind,
     get_reference_name,
     kind_of,
@@ -375,6 +382,34 @@ def _write_position(variable: str, target: _Section, source: _Section) -> str:
     return f"({source.first}) + {steps} * ({source.step or 1})"
 
 
+def _find_assigned_array(target: Base, names: Names) -> str | None:
+    """
+    Find the lower-case name of the array that ``target`` assigns.
+
+    It is ``a`` for the whole array ``a`` and for a section such as
+    ``A(1:n, j)``.
+    Returns None for
+
+    * a scalar, an element or a component;
+    * a vector subscript without a section, as in ``a(list)``;
+    * an array that the sources do not declare with all its attributes (see
+      ``Names.is_array``);
+    * working storage of the routine (see ``Names.is_private``).
+    """
+    kind = kind_of(target)
+    if kind == "Part_Ref":
+        if not any(
+            kind_of(item) == "Subscript_Triplet"
+            for item in list_subscripts(target)
+        ):
+            return None
+    elif kind != "Name":
+        return None
+
+    name = str(target).lower() if kind == "Name" else get_reference_name(target)
+    return name if names.is_array(name) and not names.is_private(name) else None
+
+
 def write_nest(
     statement: Base,
     names: Names,
@@ -419,8 +454,8 @@ def write_nest(
     of the assigned array runs where the two sections share no element (see
     ``_write_apart_condition``).
 
-    Returns None when the statement assigns no array that the sources declare,
-    or one that is working storage of the routine (see ``Names.is_private``).
+    Returns None when ``_find_assigned_array`` finds no array that the
+    statement assigns.
     Raises ``Unchanged``, with the reason, for an array assignment that a nest
     would not repeat exactly.
     Without ``otherwise`` that includes the two cases above.
@@ -430,21 +465,8 @@ def write_nest(
         mask, statement = statement.items
 
     target, _, value = statement.items
-    kind = kind_of(target)
-    if kind == "Name":
-        if not names.is_array(str(target)):
-            return None
-    elif kind == "Part_Ref":
-        if not names.is_array(str(target.items[0])) or not any(
-            kind_of(item) == "Subscript_Triplet"
-            for item in list_subscripts(target)
-        ):
-            return None
-    else:
-        return None
-
-    name = str(target if kind == "Name" else target.items[0]).lower()
-    if names.is_private(name):
+    name = _find_assigned_array(target, names)
+    if name is None:
         return None
 
     _collect_operands(target, names, [])
@@ -457,7 +479,7 @@ def write_nest(
     if mask is not None:
         _collect_operands(mask, names, masking, scalar_arrays)
 
-    whole = kind == "Name"
+    whole = kind_of(target) == "Name"
 
     # An element of the target, read anywhere in the value or the mask, a
     # subscript included, would be read after the nest has changed it.
@@ -944,8 +966,8 @@ def _read_arguments(call: Base, keywords: Sequence[str]) -> dict[str, Base]:
 class _Assignment(NamedTuple):
     """An assignment that stands in no nest, see ``_list_assignments``."""
 
-    # The statement as it stands in the source: the assignment, the WHERE
-    # statement, or the one-line IF that holds the assignment.
+    # The statement as it stands in the source: the assignment, or the one-line
+    # WHERE, FORALL or IF that holds it.
     node: Base
 
     # The condition of the one-line IF, or None.
@@ -978,13 +1000,44 @@ def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
 
     A loop that holds a nest beside other statements runs around nests, and an
     array assignment in its body is one more of them.
+    Those in WHERE constructs, FORALL constructs and FORALL statements are
+    listed too.
+    A one-line WHERE under a one-line IF is not: it stays without a record.
     """
     for node in _list_outside_nests(nodes):
-        kind = kind_of(node)
-        if kind == "If_Stmt" and kind_of(node.items[1]) == "Assignment_Stmt":
-            yield _Assignment(node, node.items[0], node.items[1])
-        elif kind in {"Assignment_Stmt", "Where_Stmt"}:
-            yield _Assignment(node, None, node)
+        condition, statement = (
+            (get_condition(node), get_conditional_statement(node))
+            if kind_of(node) == "If_Stmt"
+            else (None, node)
+        )
+        kind = kind_of(statement)
+        if kind == "Assignment_Stmt" or kind_of(node) == "Where_Stmt":
+            yield _Assignment(node, condition, statement)
+        elif kind in {"Where_Construct", "Forall_Construct", "Forall_Stmt"}:
+            for assignment in walk(statement, Fortran2003.Assignment_Stmt):
+                masked = find_parent_of_kind(assignment, "Where_Stmt")
+                inner = assignment if masked is None else masked
+                yield _Assignment(find_statement_of(inner), condition, inner)
+
+
+def _explain_missing_loops(statement: Base, top: Base) -> str | None:
+    """
+    Explain why no loop can replace a statement in a WHERE or FORALL below
+    ``top``.
+
+    Returns None for any other statement.
+    """
+    for above in takewhile(
+        lambda above: above is not top, walk_ancestors(statement)
+    ):
+        kind = kind_of(above)
+        if kind in MANY_ASSIGNING:
+            name, _, form = kind.partition("_")
+            holder = "statement" if form == "Stmt" else "construct"
+            return (
+                f"it stands in a {name.upper()} {holder}, which allows no loop"
+            )
+    return None
 
 
 def lower_array_statements(
@@ -1011,6 +1064,8 @@ def lower_array_statements(
     names and its ``text`` as the audit of host statements writes it.
     An array that is working storage of the routine itself (one that it declares
     for itself without ALLOCATABLE, SAVE or TARGET) is not looked at.
+    An assignment in a WHERE or FORALL that ``lower_section_operations`` records
+    gets no second record.
     """
     rewrite = Rewrite.begin(text, routines)
     if rewrite is None:
@@ -1043,6 +1098,17 @@ def lower_array_statements(
                 if kind_of(statement) == "Where_Stmt"
                 else statement.items[0]
             )
+
+            kept = _explain_missing_loops(statement, execution)
+            if kept is not None:
+                assigned = _find_assigned_array(target, names)
+                nested = _is_in_nest(node, execution)
+                if assigned is not None and not _is_section_operation(
+                    node, names, nested
+                ):
+                    records.append({**record, "reason": kept})
+                continue
+
             if kind_of(target) == "Name" and _allocates(
                 node, str(target).lower(), execution
             ):
@@ -1845,6 +1911,28 @@ def _write_section_statement(
     )
 
 
+def _is_section_operation(statement: Base, names: Names, nested: bool) -> bool:
+    """
+    Check whether ``lower_section_operations`` records a statement in a WHERE
+    or FORALL.
+
+    It records an assignment that ``_write_section_statement`` writes as loops
+    or gives a reason to keep, and no one-line WHERE or FORALL.
+    This asks again, since its records cannot tell apart two statements on one
+    line.
+    """
+    if kind_of(statement) != "Assignment_Stmt":
+        return False
+
+    try:
+        written = _write_section_statement(
+            statement, names, Numbered(Prefix.SECTION_LOOP), set(), "", nested
+        )
+    except Unchanged:
+        return True
+    return written is not None
+
+
 def _is_in_nest(node: Base, top: Base) -> bool:
     """
     Check whether a statement stands in a loop below ``top`` that may be a nest.
@@ -1862,23 +1950,6 @@ def _is_in_nest(node: Base, top: Base) -> bool:
     return bool(loops) and not any(
         kind_of(item) == "Call_Stmt" for item in walk(loops[-1])
     )
-
-
-def _require_loops_allowed(node: Base, top: Base) -> None:
-    """
-    Raise ``Unchanged`` for a statement in a WHERE or FORALL below ``top``.
-
-    Fortran allows no loop there.
-    """
-    for above in takewhile(
-        lambda above: above is not top, walk_ancestors(node)
-    ):
-        kind = kind_of(above)
-        if kind in MANY_ASSIGNING:
-            name = kind.partition("_")[0].upper()
-            raise Unchanged(
-                f"it stands in a {name} construct, which allows no loop"
-            )
 
 
 def lower_section_operations(
@@ -1922,7 +1993,7 @@ def lower_section_operations(
     leave free. An array assignment there is ``lower_array_statements``'s,
     and a loop that calls a routine is host code. WHERE and FORALL constructs
     allow no loop, so their assignments stay. The one-line forms stay without
-    a record.
+    a record here (see ``lower_array_statements``).
 
     Only the selected routines of the source ``text`` are rewritten:
     ``routines`` are ``module::name`` values or globs, as in a selection.
@@ -1998,10 +2069,8 @@ def lower_section_operations(
                     nested,
                 )
 
-                # ``lower_array_statements`` does not look into WHERE and
-                # FORALL constructs.
-                # A section assignment in one beside a nest is written as in a
-                # nest, only to record why it stays.
+                # A section assignment in a WHERE or FORALL construct beside a
+                # nest is written as in a nest, only to record why it stays.
                 if (
                     written is None
                     and id(node) in in_constructs
@@ -2013,7 +2082,10 @@ def lower_section_operations(
                     )
 
                 if written is not None:
-                    _require_loops_allowed(node, execution)
+                    kept = _explain_missing_loops(node, execution)
+                    if kept is not None:
+                        raise Unchanged(kept)
+
                     if getattr(
                         node.item, "label", None
                     ) is not None or shares_lines(lines[first - 1 : last]):
@@ -2022,24 +2094,14 @@ def lower_section_operations(
                         )
             except Unchanged as reason:
                 # The numbers that the statement took are free again.
-                # It is recorded only where it holds such an operation.
                 numbers.taken = taken
-                if (
-                    _list_outermost_reductions(statement.items[2])
-                    or nested
-                    and any(
-                        kind_of(item) == "Subscript_Triplet"
-                        and not is_whole_axis(item)
-                        for item in walk(statement)
-                    )
-                ):
-                    records.append(
-                        {
-                            "routine": scope.qualified,
-                            "line": first,
-                            "reason": str(reason),
-                        }
-                    )
+                records.append(
+                    {
+                        "routine": scope.qualified,
+                        "line": first,
+                        "reason": str(reason),
+                    }
+                )
                 continue
 
             if written is None:
