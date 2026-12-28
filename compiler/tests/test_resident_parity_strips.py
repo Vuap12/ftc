@@ -253,6 +253,35 @@ def test_step_and_divisor_share_constant_rules(declarations, two):
 UNIT_SWEEP = SWEEP.replace(f"{START}, min(bi+tn-1,n), 2", "bi, min(bi+tn-1,n)")
 
 
+@pytest.mark.parametrize(
+    "value",
+    [VALUE, NEIGHBOURS, IN_PLACE],
+    ids=["double", "neighbours", "in-place"],
+)
+@pytest.mark.parametrize(
+    "source",
+    [SWEEP, SWEEP.replace("j+k-1", "j+k"), UNIT_SWEEP],
+    ids=["parity-j+k-1", "parity-j+k", "unit"],
+)
+def test_join_preserves_masked_sweep_across_widths(tmp_path, source, value):
+    source = source.replace(VALUE, value)
+    joined, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+    assert records[0]["loops"] == 3
+
+    output = run_fortran_program(
+        tmp_path / "compare",
+        [source, joined.replace("module m", "module m_joined")],
+        ["-fcheck=bounds"],
+        main=RESIDENT / "cache_forms/compare_sweeps.f90",
+    )
+    *differences, cases = output.splitlines()
+    assert not differences, (
+        f"{len(differences)} of {cases} cases differ, first at {differences[0]}"
+    )
+    assert int(cases) == 102 + 36  # Positive and negative widths.
+
+
 @pytest.fixture(
     name="sweep", params=[SWEEP, UNIT_SWEEP], ids=["parity", "unit"]
 )
@@ -283,8 +312,8 @@ def test_exit_stops_only_current_strip(tmp_path, sweep):
             end do"""),
     ],
 )
-def test_keep_join_when_control_stays_in_current_point(action):
-    source = SWEEP.replace("if (t(", f"{action}\n              if (t(")
+def test_keep_join_when_control_stays_in_current_point(sweep, action):
+    source = sweep.replace("if (t(", f"{action}\n              if (t(")
     _, records = join_strips(serialize(source), ROUTINES)
     assert len(records) == 1
 
