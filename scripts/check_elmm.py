@@ -24,8 +24,14 @@ It reuses completed preparations in $XDG_CACHE_HOME/ftc/check-elmm
 input revisions and files, and preprocessor match. It prepares afresh
 when it cannot identify the inputs.
 
-It prints the two commits, the report's folder, the totals of **Entries** and
-of the **Nests** they cover on each revision, then:
+It prints the two commits and the report's folder. Then it says how many
+generated .f90, .cu and .hpp files it compared, how many changed and how many
+only one side has, and lists those. It ignores the folder of the export and the
+preparation, and the hashes and graph IDs that the compiler writes. These
+files do not affect the exit status.
+
+Then it prints the totals of **Entries** and of the **Nests** they cover on
+each revision, and:
 - what the head yields better and worse than the base, as `--compare` of
   `python -m compiler.resident` says it;
 - how many host statements end the stay on the device or bring every value
@@ -51,7 +57,8 @@ Each side of the report has an export, preparation and log. Links point
 into the cache. Treat those files as shared across reports.
 
 It exits with:
-- 0 when the head has the same **Entries** and yields nothing worse;
+- 0 when the head has the same **Entries** and yields nothing worse, even if
+  their generated code changed;
 - 1 when the head yields less, even if its **Entries** changed;
 - 2 when **Entries** were added or removed, but nothing yields worse;
 - 3 when the comparison could not run: a revision that cannot be resolved or
@@ -65,12 +72,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -91,6 +99,58 @@ CANNOT_COMPARE = 3
 
 # The lines of a failed preparation's log that the message repeats.
 LOG_TAIL = 20
+
+# The suffixes of the generated files that are compared.
+GENERATED = {".f90", ".cu", ".hpp"}
+
+# Hashes in the paths of generated files:
+# - resident/entries/0123456789abcdef/shared_entry.cu, for an **Entry**
+# - resident/extracted/fort_inline_0123456789ab.f90, for its **Entry nests**,
+#   with the same first digits
+# - resident/configured/0123456789ab_flow.f90, for a copy of a source
+ENTRY_PATH = re.compile(r"(resident/entries/)([0-9a-f]{16})(?=/)")
+NESTS_PATH = re.compile(
+    r"(resident/extracted/fort_inline_)([0-9a-f]{12})(?=\.f90$)"
+)
+COPY_PATH = re.compile(r"(resident/(?:.+/)?)([0-9a-f]{12})(?=_[^/]+$)")
+
+# The path of any module of **Entry nests**, with its hash masked.
+NESTS_MODULE = "resident/extracted/fort_inline_*.f90"
+
+# What stands for the folder of the export and the preparation in a text.
+ROOT = "<root>/"
+
+# Names with a hash in generated text. Each stands for what it names:
+# - fort_shared_0123456789ab and cpp_fort_shared_0123456789ab, an **Entry**
+# - fort_inline_0123456789ab, the module of its **Entry nests**
+# - fort_0123456789abcdef, a variable whose full name would be too long
+# - the paths above
+#
+# Patterns for texts start with fixed characters, which `re` finds several
+# times faster than a choice or a word boundary.
+HASHED_NAMES = (
+    re.compile(r"(fort_(?:shared|inline)_)([0-9a-f]{12})(?![0-9a-f])"),
+    re.compile(r"(fort_)([0-9a-f]{16})\b"),
+    re.compile(rf"({ROOT}preparation/resident/entries/)([0-9a-f]{{16}})(?=/)"),
+    re.compile(rf"({ROOT}preparation/resident/(?:\w+/)+)([0-9a-f]{{12}})(?=_)"),
+)
+
+# IDs in generated text, which only have to differ from each other:
+# - the graph ID, a hash in decimal digits, of a queued launch
+# - the digest of the numerical build contract, whose options the next line
+#   lists
+# - the hashes of trace records, in the statements that set them
+GRAPH_ID = re.compile(
+    r"(fort_scope_graph_enqueue(?:_members)?_v1\(\s*\w+\s*,\s*)"
+    r"[0-9]+(?=ULL\b)"
+)
+CONTRACT_DIGEST = re.compile(
+    r"(// Compiler numerical build contract: \S+ )[0-9a-f]{64}\b"
+)
+TRACE_STATEMENT = re.compile(
+    r"fort_(?:entry|worker)_trace(?:\.implementation)?\([^;]*\);"
+)
+TRACE_ID = re.compile(r'"[0-9a-f]{64}"')
 
 
 class Side(NamedTuple):
@@ -469,6 +529,313 @@ def compare_preparations(
     return SAME
 
 
+class EntryName(NamedTuple):
+    """
+    The **Routine key** of an **Entry** and the lines of its **Nests**.
+
+    The compiler of an older head has no such type to import.
+    """
+
+    routine: str
+    spans: tuple[tuple[int, ...], ...]
+
+    def format(self) -> str:
+        """Write the name as `flow::step, lines 10-20, 22-30`."""
+        spans = ", ".join(f"{first}-{last}" for first, last in self.spans)
+        return f"{self.routine}, lines {spans}"
+
+
+class GeneratedFile(NamedTuple):
+    """A generated file without what differs between any two preparations."""
+
+    # Relative to the preparation.
+    path: str
+
+    # The digest of the text with its root, hashes and IDs masked.
+    digest: str
+
+    # The hashes of the names in the text, in order.
+    names: tuple[str, ...]
+
+
+class FileGroup(NamedTuple):
+    """
+    Generated files that share the hash in their paths, or one file whose path
+    holds none.
+
+    An **Entry**'s files and the module of its **Entry nests** form a group,
+    and so do the copies of one source.
+    """
+
+    # The hash. For copies, the path of their source, which the hash is of.
+    identity: str
+
+    # None for files of no **Entry**.
+    entry: EntryName | None
+
+    # By path, with the hash masked.
+    files: dict[str, GeneratedFile]
+
+    def get_texts(self) -> tuple[tuple[str, str], ...]:
+        """Get the digest of each file."""
+        return tuple(
+            (masked, file.digest) for masked, file in self.files.items()
+        )
+
+    def get_nests(self) -> tuple[tuple[str, str], ...]:
+        """Get the digest of the **Entry nests**, or else of each file."""
+        texts = self.get_texts()
+        return tuple(text for text in texts if text[0] == NESTS_MODULE) or texts
+
+    def get_code(self) -> tuple[tuple[str, str], ...]:
+        """Get the digests without the **Entry nests**, or else of each file."""
+        texts = self.get_texts()
+        return tuple(text for text in texts if text[0] != NESTS_MODULE) or texts
+
+    def describe(self, masked: str) -> str:
+        """Write the path of a file, with its **Entry**."""
+        path = self.files[masked].path
+        return f"{path} ({self.entry.format()})" if self.entry else path
+
+
+# What shows that groups of two preparations belong together, strongest first.
+# The hash of an **Entry** covers the whole source of its **Routine**, so it
+# can change while the code of the **Entry** stays.
+# Where the same code repeats, the lines tell the copies apart.
+# None is no evidence.
+EVIDENCE: tuple[Callable[[FileGroup], object], ...] = (
+    lambda group: group.identity,
+    lambda group: (group.entry, group.get_texts()),
+    lambda group: group.get_texts(),
+    lambda group: (group.entry, group.get_nests()),
+    lambda group: group.get_nests(),
+    lambda group: (group.entry, group.get_code()),
+    lambda group: group.get_code(),
+    lambda group: group.entry,
+)
+
+
+def read_entry_names(preparation: Path) -> dict[str, EntryName]:
+    """
+    Read which **Entry** each folder in `resident/entries` holds.
+
+    Leaves out records of earlier compilers, which use other keys.
+    """
+    names = {}
+    for package in json.loads((preparation / "packages.json").read_text()):
+        for item in package["entries"]:
+            nests = item.get("entry_nests", {})
+            if "routine" in nests and "source_loop_spans" in nests:
+                names[Path(item["directory"]).name] = EntryName(
+                    nests["routine"],
+                    tuple(map(tuple, nests["source_loop_spans"])),
+                )
+
+    return names
+
+
+def read_copied_sources(preparation: Path, root: str) -> dict[str, str]:
+    """
+    Read which source the copies with each hash are of.
+
+    The hash is of the source's path, so it depends on the `root`.
+    """
+    record = json.loads((preparation / "prepared.json").read_text())
+    paths = [source["original"] for source in record.get("sources", ())]
+    return {
+        hashlib.sha256(path.encode()).hexdigest()[:12]: path.replace(
+            root, ROOT, 1
+        )
+        for path in paths
+    }
+
+
+def read_generated_file(
+    file: Path, path: str, root: str, sources: Mapping[str, str]
+) -> GeneratedFile:
+    """Read a file, masking only where the compiler writes a hash or an ID."""
+    text = os.fsdecode(file.read_bytes()).replace(root, ROOT)
+    text = GRAPH_ID.sub(r"\1*", text)
+    text = CONTRACT_DIGEST.sub(r"\1*", text)
+    text = TRACE_STATEMENT.sub(
+        lambda statement: TRACE_ID.sub('"*"', statement[0]), text
+    )
+
+    names: list[str] = []
+
+    def mask_name(name: re.Match[str]) -> str:
+        """Keep the hash apart from the text."""
+        names.append(sources.get(name[2], name[2]))
+        return f"{name[1]}*"
+
+    for pattern in HASHED_NAMES:
+        text = pattern.sub(mask_name, text)
+
+    return GeneratedFile(
+        path, hashlib.sha256(os.fsencode(text)).hexdigest(), tuple(names)
+    )
+
+
+def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
+    """
+    Read the generated files of a side.
+
+    Groups whose paths differ only in the hash have the same key, which is
+    empty for **Entries**. They follow the order of the **Entries**' lines.
+    """
+    preparation = side.preparation.resolve()
+
+    # The export lies beside the preparation, in the report or in the cache.
+    root = f"{preparation.parent}/"
+    entries = read_entry_names(preparation)
+    sources = read_copied_sources(preparation, root)
+
+    # The hash of an **Entry** by the digits that the module of its **Entry
+    # nests** has.
+    folders = {
+        folder.name[:12]: folder.name
+        for folder in sorted(preparation.glob("resident/entries/*/"))
+    }
+
+    groups: dict[tuple[str, str], FileGroup] = {}
+    for file in sorted(preparation.rglob("*")):
+        if file.suffix not in GENERATED or not file.is_file():
+            continue
+
+        path = file.relative_to(preparation).as_posix()
+        kind = masked = path
+        identity = ""
+        if match := ENTRY_PATH.match(path):
+            kind, identity = "", match[2]
+            masked = ENTRY_PATH.sub(r"\1*", path)
+        elif match := NESTS_PATH.match(path):
+            kind, identity = "", folders.get(match[2], match[2])
+            masked = NESTS_PATH.sub(r"\1*", path)
+        elif match := COPY_PATH.match(path):
+            kind = f"*{path[match.end() :]}"
+            identity = sources.get(match[2], match[2])
+            masked = COPY_PATH.sub(r"\1*", path)
+
+        group = groups.setdefault(
+            (kind, identity), FileGroup(identity, entries.get(identity), {})
+        )
+        group.files[masked] = read_generated_file(file, path, root, sources)
+
+    kinds: dict[str, list[FileGroup]] = {}
+    for (kind, _identity), group in groups.items():
+        kinds.setdefault(kind, []).append(group)
+
+    for alike in kinds.values():
+        alike.sort(key=lambda group: group.entry or EntryName("", ()))
+
+    return kinds
+
+
+def pair_groups(
+    before: Sequence[FileGroup], now: Sequence[FileGroup]
+) -> list[tuple[FileGroup | None, FileGroup | None]]:
+    """
+    Pair the groups of one kind by the strongest evidence that they share.
+
+    A group without a partner stands beside None.
+    """
+    pairs: list[tuple[FileGroup | None, FileGroup | None]] = []
+    for read_evidence in EVIDENCE:
+        waiting: dict[object, list[FileGroup]] = {}
+        for group in now:
+            waiting.setdefault(read_evidence(group), []).append(group)
+
+        unpaired = []
+        paired = set()
+        for group in before:
+            evidence = read_evidence(group)
+            if evidence is not None and (partners := waiting.get(evidence)):
+                partner = partners.pop(0)
+                pairs.append((group, partner))
+                paired.add(partner.identity)
+            else:
+                unpaired.append(group)
+
+        before = unpaired
+        now = [group for group in now if group.identity not in paired]
+
+    return [
+        *pairs,
+        *((group, None) for group in before),
+        *((None, group) for group in now),
+    ]
+
+
+class NamePairs:
+    """Which hash in the names of one preparation is which in the other."""
+
+    def __init__(self) -> None:
+        self.forward: dict[str, str] = {}
+        self.backward: dict[str, str] = {}
+
+    def match(self, old: Sequence[str], new: Sequence[str]) -> bool:
+        """
+        Tell whether names agree with all that matched before.
+
+        They do not where a source calls another **Entry** than before.
+        """
+        return len(old) == len(new) and all(
+            self.forward.setdefault(one, other) == other
+            and self.backward.setdefault(other, one) == one
+            for one, other in zip(old, new, strict=True)
+        )
+
+
+def compare_files(base: Side, head: Side) -> None:
+    """Print how many generated files differ between the sides, and which."""
+    before = read_file_groups(base)
+    now = read_file_groups(head)
+
+    names = NamePairs()
+    compared = 0
+    changed: list[str] = []
+    removed: list[str] = []
+    added: list[str] = []
+
+    # The files of **Entries**, which define their names, come first.
+    for kind in sorted(before.keys() | now.keys()):
+        for old, new in pair_groups(before.get(kind, []), now.get(kind, [])):
+            old_files = old.files if old else {}
+            new_files = new.files if new else {}
+            for masked in sorted(old_files.keys() | new_files.keys()):
+                if new is None or masked not in new_files:
+                    assert old is not None
+                    removed.append(old.describe(masked))
+                    continue
+
+                if old is None or masked not in old_files:
+                    added.append(new.describe(masked))
+                    continue
+
+                compared += 1
+                one, other = old_files[masked], new_files[masked]
+                if one.digest != other.digest or not names.match(
+                    one.names, other.names
+                ):
+                    paths = old.describe(masked), new.describe(masked)
+                    changed.append(" -> ".join(dict.fromkeys(paths)))
+
+    print(
+        f"Generated files: {compared} compared, {len(changed)} changed, "
+        f"{len(removed)} only in {base.label}, "
+        f"{len(added)} only in {head.label}"
+    )
+    for heading, files in (
+        ("changed", changed),
+        (f"only in {base.label}", removed),
+        (f"only in {head.label}", added),
+    ):
+        if files:
+            print(f"Generated files {heading} ({len(files)}):")
+            for file in sorted(files):
+                print(f"  {file}")
+
+
 def check(arguments: argparse.Namespace) -> int:
     """Compare the base with the chosen head; return the exit status."""
     root = find_root()
@@ -510,6 +877,7 @@ def check(arguments: argparse.Namespace) -> int:
         # One after the other: the machine may be shared.
         before = prepare_side(base, options)
         found = prepare_side(head, options)
+        compare_files(base, head)
         return compare_preparations(base.label, before, head.label, found)
     except ImportError as error:
         raise SetupError(

@@ -9,13 +9,16 @@ Two tests prepare CDU, to run the command on a real application.
 """
 
 import json
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
+from compiler.resident.files import make_distinct_name
 from compiler.resident.yields import collect_entry_sequential, compute_yield
 from compiler.tests.resident_application_support import find_fortran_compiler
 from scripts.check_elmm import (
@@ -25,6 +28,7 @@ from scripts.check_elmm import (
     WORSE,
     SetupError,
     Side,
+    compare_files,
     compare_preparations,
     read_preparation,
 )
@@ -744,6 +748,424 @@ def test_entry_with_old_routine_key_is_incomplete_preparation(tmp_path):
         read_preparation(base)
 
 
+def write_generated(folder, files, entries=(), sources=()):
+    """
+    Write a preparation of generated `files`, texts by path, into `folder`.
+
+    `entries` gives the folder, **Routine key** and lines of each **Entry**,
+    and `sources` the paths of the originals.
+    Returns the side whose preparation it is.
+    """
+    side = Side(folder.name, "0" * 40, folder)
+    records = {
+        "packages.json": [
+            {
+                "entries": [
+                    {
+                        **make_entry(routine, *spans),
+                        "directory": str(side.preparation / directory),
+                    }
+                    for directory, routine, *spans in entries
+                ]
+            }
+        ],
+        "prepared.json": {
+            "sources": [{"original": str(folder / path)} for path in sources]
+        },
+    }
+    for path, text in files.items():
+        file = side.preparation / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+    for path, record in records.items():
+        (side.preparation / path).write_text(json.dumps(record))
+
+    return side
+
+
+# The folders of two **Entries**.
+STEP = "resident/entries/0f3a91c2b7d40011"
+WALLS = "resident/entries/77aa91c2b7d40022"
+BOTH_ENTRIES = [(STEP, "m::step", (10, 20)), (WALLS, "m::walls", (5, 8))]
+
+
+def test_files_on_one_side_are_listed_with_counts_for_each(tmp_path, capsys):
+    base = write_generated(
+        tmp_path / "base",
+        {
+            f"{STEP}/shared_entry.cu": "int step;\n",
+            f"{WALLS}/shared_entry.cu": "int walls;\n",
+            f"{WALLS}/runtime.hpp": "#pragma once\n",
+            "resident/sources/flow.f90": "module flow\n",
+        },
+        BOTH_ENTRIES,
+    )
+    head = write_generated(
+        tmp_path / "head",
+        {
+            f"{STEP}/shared_entry.cu": "int step;\n",
+            "resident/sources/flow.f90": "module flow\n",
+            "application/extra.f90": "module extra\n",
+        },
+        BOTH_ENTRIES[:1],
+    )
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 2 compared, 0 changed, 2 only in base, "
+        "1 only in head\n"
+        "Generated files only in base (2):\n"
+        f"  {WALLS}/runtime.hpp (m::walls, lines 5-8)\n"
+        f"  {WALLS}/shared_entry.cu (m::walls, lines 5-8)\n"
+        "Generated files only in head (1):\n"
+        "  application/extra.f90\n"
+    )
+
+
+def write_step(
+    folder,
+    *,
+    digit,
+    graph,
+    member="3",
+    root=None,
+    routine_id=None,
+    site="5338653481534593679",
+    digest="a" * 64,
+    source="flow.f90",
+):
+    """
+    Write a preparation of one **Entry** whose hashes consist of `digit`.
+
+    Its graph IDs start with `graph`. The other values are ones that a
+    comparison must not take for a hash or an ID.
+    """
+    name = digit * 12
+    trace = routine_id or digit * 64
+    root = root or folder
+    return write_generated(
+        folder,
+        {
+            f"resident/entries/{digit * 16}/shared_entry.cu": dedent(f"""\
+                // Compiler numerical build contract: separate-v1 {digit * 64}
+                namespace generated_kernels::fort_shared_{name} {{}}
+                extern "C" int cpp_fort_shared_{name}(fort_scope_t c) {{
+                    fort_scoped::TracePosition fort_entry_trace(c, "{trace}", "");
+                    fort_scoped::TracePosition fort_worker_trace(c, "{trace}", fort_gpu ? "{digit * 64}" : "{digit * 64}");
+                    fort_worker_trace.implementation("{digit * 64}");
+                    std::cerr << "{root}/preparation/resident/extracted/fort_inline_{name}.f90:9: DO stride";
+                    std::cerr << "{root}/preparation/resident/configured/{name}_flow.f90:9: DO stride";
+                    return fort_scope_graph_enqueue_v1(c, {graph}1ULL, tasks, {member});
+                    CHECK(fort_scope_graph_enqueue_members_v1(c, {graph}2ULL, &kernel, {member}));
+                }}
+                """),
+            f"resident/extracted/fort_inline_{name}.f90": dedent(f"""\
+                module fort_inline_{name}
+                end module fort_inline_{name}
+                """),
+            f"resident/configured/{name}_flow.f90": dedent(f"""\
+                print *, "{root}/export/src/{source}"
+                print *, "{digest}"
+                """),
+            "resident/sources/flow.f90": dedent(f"""\
+                use fort_shared_{name}, only: fort_device_run => run
+                use flow, only: fort_{digit * 16} => long_name
+                call resident%work({site}_c_int64_t, fort_{digit * 16})
+                """),
+        },
+        [(f"resident/entries/{digit * 16}", "m::step", (10, 20))],
+    )
+
+
+def test_roots_hashes_and_graph_ids_do_not_count(tmp_path, capsys):
+    base = write_step(tmp_path / "base", digit="a", graph="1236711829371856")
+    head = write_step(tmp_path / "cache/f0/head", digit="7", graph="98")
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 4 compared, 0 changed, 0 only in base, "
+        "0 only in head\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "file"),
+    [
+        ({"site": "5338653481534593670"}, "resident/sources/flow.f90"),
+        ({"member": "4"}, f"resident/entries/{'a' * 16}/shared_entry.cu"),
+        (
+            {"digest": "b" * 64},
+            f"resident/configured/{'a' * 12}_flow.f90",
+        ),
+        (
+            {"source": "walls.f90"},
+            f"resident/configured/{'a' * 12}_flow.f90",
+        ),
+    ],
+    ids=["long-integer", "statement", "digest-in-source", "path"],
+)
+def test_value_beside_masked_ones_counts_as_changed(
+    tmp_path, capsys, change, file
+):
+    base = write_step(tmp_path / "base", digit="a", graph="12")
+    head = write_step(tmp_path / "head", digit="a", graph="12", **change)
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "4 compared, 1 changed" in out
+    assert f"\n  {file}" in out
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "application/src/flow.f90",
+        f"{STEP}/shared_entry.cu",
+        f"{STEP}/runtime.hpp",
+    ],
+)
+def test_change_in_each_file_type_names_file(tmp_path, capsys, path):
+    files = {
+        "application/src/flow.f90": "x = 1\n",
+        f"{STEP}/shared_entry.cu": "x = 1;\n",
+        f"{STEP}/runtime.hpp": "x = 1;\n",
+        f"{STEP}/compiler-report.json": "{}\n",
+    }
+    base = write_generated(tmp_path / "base", files)
+    head = write_generated(
+        tmp_path / "head",
+        {
+            **files,
+            path: files[path].replace("1", "2"),
+            f"{STEP}/compiler-report.json": "[]\n",
+        },
+    )
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 3 compared, 1 changed, 0 only in base, "
+        "0 only in head\n"
+        "Generated files changed (1):\n"
+        f"  {path}\n"
+    )
+
+
+def write_entry(digits, *, nests, cuda):
+    """Write the files of an **Entry** whose hash starts with `digits`."""
+    return {
+        f"resident/entries/{digits}0000/shared_entry.cu": cuda,
+        f"resident/entries/{digits}0000/runtime.hpp": "#pragma once\n",
+        f"resident/extracted/fort_inline_{digits}.f90": nests,
+    }
+
+
+def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
+    # The two loops of m::step are the same text.
+    # All lines move by one, so that one Entry takes the lines of another.
+    base = write_generated(
+        tmp_path / "base",
+        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n")
+        | write_entry("aaaaaaaaaaa2", nests=FIRST, cuda="x = 1;\n")
+        | write_entry("aaaaaaaaaaa3", nests=SECOND, cuda="y = 2;\n"),
+        [
+            ("resident/entries/aaaaaaaaaaa10000", "m::step", (9, 9)),
+            ("resident/entries/aaaaaaaaaaa20000", "m::step", (10, 10)),
+            ("resident/entries/aaaaaaaaaaa30000", "m::step", (11, 11)),
+        ],
+    )
+    head = write_generated(
+        tmp_path / "head",
+        write_entry("bbbbbbbbbbb3", nests=FIRST, cuda="x = 1;\n")
+        | write_entry("bbbbbbbbbbb2", nests=FIRST, cuda="x = 1;\n")
+        | write_entry("bbbbbbbbbbb1", nests=SECOND, cuda="y = 3;\n"),
+        [
+            ("resident/entries/bbbbbbbbbbb30000", "m::step", (10, 10)),
+            ("resident/entries/bbbbbbbbbbb20000", "m::step", (11, 11)),
+            ("resident/entries/bbbbbbbbbbb10000", "m::step", (12, 12)),
+        ],
+    )
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 9 compared, 1 changed, 0 only in base, "
+        "0 only in head\n"
+        "Generated files changed (1):\n"
+        "  resident/entries/aaaaaaaaaaa30000/shared_entry.cu "
+        "(m::step, lines 11-11) -> "
+        "resident/entries/bbbbbbbbbbb10000/shared_entry.cu "
+        "(m::step, lines 12-12)\n"
+    )
+
+
+def test_entry_with_same_cuda_from_longer_nests_is_compared(tmp_path, capsys):
+    base = write_generated(
+        tmp_path / "base",
+        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n"),
+        [("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1))],
+    )
+    head = write_generated(
+        tmp_path / "head",
+        write_entry("bbbbbbbbbbb1", nests=FIRST + "\n", cuda="x = 1;\n")
+        | {"resident/extracted/fort_inline_bbbbbbbbbbb2.f90": SECOND},
+        [("resident/entries/bbbbbbbbbbb10000", "m::step", (1, 2))],
+    )
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 3 compared, 1 changed, 0 only in base, "
+        "1 only in head\n"
+        "Generated files changed (1):\n"
+        "  resident/extracted/fort_inline_aaaaaaaaaaa1.f90 "
+        "(m::step, lines 1-1) -> "
+        "resident/extracted/fort_inline_bbbbbbbbbbb1.f90 "
+        "(m::step, lines 1-2)\n"
+        "Generated files only in head (1):\n"
+        "  resident/extracted/fort_inline_bbbbbbbbbbb2.f90\n"
+    )
+
+
+def test_unrelated_nests_outside_entries_are_not_paired(tmp_path, capsys):
+    base = write_generated(
+        tmp_path / "base",
+        {"resident/extracted/fort_inline_aaaaaaaaaaa1.f90": FIRST},
+    )
+    head = write_generated(
+        tmp_path / "head",
+        {"resident/extracted/fort_inline_bbbbbbbbbbb1.f90": SECOND},
+    )
+
+    compare_files(base, head)
+    assert "0 compared, 0 changed, 1 only in base, 1 only in head" in (
+        capsys.readouterr().out
+    )
+
+
+def test_missing_copy_of_repeated_nests_is_named_by_lines(tmp_path, capsys):
+    base = write_generated(
+        tmp_path / "base",
+        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n")
+        | write_entry("aaaaaaaaaaa2", nests=FIRST, cuda="x = 1;\n"),
+        [
+            ("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1)),
+            ("resident/entries/aaaaaaaaaaa20000", "m::step", (2, 2)),
+        ],
+    )
+    head = write_generated(
+        tmp_path / "head",
+        write_entry("bbbbbbbbbbb2", nests=FIRST, cuda="x = 1;\n"),
+        [("resident/entries/bbbbbbbbbbb20000", "m::step", (2, 2))],
+    )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "3 compared, 0 changed, 3 only in base, 0 only in head" in out
+    assert out.count("aaaaaaaaaaa1") == 3
+    assert "aaaaaaaaaaa2" not in out
+
+
+def test_entry_with_old_record_is_compared_without_its_name(tmp_path, capsys):
+    files = {f"{STEP}/shared_entry.cu": "x = 1;\n"}
+    base = write_generated(tmp_path / "base", files, BOTH_ENTRIES[:1])
+    packages = base.preparation / "packages.json"
+    packages.write_text(packages.read_text().replace("routine", "procedure"))
+    head = write_generated(
+        tmp_path / "head", {f"{STEP}/shared_entry.cu": "x = 2;\n"}
+    )
+
+    compare_files(base, head)
+    assert capsys.readouterr().out.endswith(
+        f"Generated files changed (1):\n  {STEP}/shared_entry.cu\n"
+    )
+
+
+def test_folders_sharing_first_digits_stay_apart(tmp_path, capsys):
+    files = {
+        f"resident/entries/aaaaaaaaaaaa000{digit}/shared_entry.cu": "x;\n"
+        for digit in range(3)
+    }
+    base = write_generated(tmp_path / "base", files)
+    del files["resident/entries/aaaaaaaaaaaa0001/shared_entry.cu"]
+    head = write_generated(tmp_path / "head", files)
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 2 compared, 0 changed, 1 only in base, "
+        "0 only in head\n"
+        "Generated files only in base (1):\n"
+        "  resident/entries/aaaaaaaaaaaa0001/shared_entry.cu\n"
+    )
+
+
+def test_exchanged_copies_of_same_named_sources_count_as_changed(
+    tmp_path, capsys
+):
+    def write_copies(folder, texts):
+        """Name each copy by the hash of its source, as the compiler does."""
+        return write_generated(
+            folder,
+            {
+                "resident/configured/"
+                + make_distinct_name(folder / source): text
+                for source, text in texts.items()
+            },
+            sources=texts,
+        )
+
+    first, second = "export/one/flow.f90", "export/two/flow.f90"
+    base = write_copies(tmp_path / "base", {first: "x\n", second: "y\n"})
+    head = write_copies(tmp_path / "head", {first: "y\n", second: "x\n"})
+
+    compare_files(base, head)
+    assert "2 compared, 2 changed, 0 only in base" in capsys.readouterr().out
+
+
+def test_hash_replaced_by_masked_form_counts_as_changed(tmp_path, capsys):
+    file = "resident/sources/flow.f90"
+    base = write_generated(
+        tmp_path / "base", {file: f"use fort_shared_{'0' * 12}\n"}
+    )
+    head = write_generated(tmp_path / "head", {file: "use fort_shared_*\n"})
+
+    compare_files(base, head)
+    assert "1 compared, 1 changed" in capsys.readouterr().out
+
+
+def test_exchanged_calls_of_entries_count_as_changed(tmp_path, capsys):
+    def write_calls(folder, first, second):
+        """Write a source that calls the **Entry** `first`, then `second`."""
+        return write_generated(
+            folder,
+            {
+                f"{directory}/shared_interface.f90": (
+                    f"module fort_shared_{name}\n! {comment}\n"
+                )
+                for directory, name, comment in (
+                    (STEP, "0" * 12, "step"),
+                    (WALLS, "1" * 12, "walls"),
+                )
+            }
+            | {
+                "resident/sources/flow.f90": (
+                    f"use fort_shared_{first * 12}\n"
+                    f"use fort_shared_{second * 12}\n"
+                )
+            },
+            BOTH_ENTRIES,
+        )
+
+    base = write_calls(tmp_path / "base", "0", "1")
+    head = write_calls(tmp_path / "head", "1", "0")
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 3 compared, 1 changed, 0 only in base, "
+        "0 only in head\n"
+        "Generated files changed (1):\n"
+        "  resident/sources/flow.f90\n"
+    )
+
+
 class Repository(GitRepository):
     """
     A repository with the compiler, the descriptions of benchmarks and the
@@ -886,6 +1308,106 @@ def test_selected_head_with_moved_nests_exits_0_with_moves_listed(
     assert "  momentumadvection::set, lines 21-27 -> 22-28\n" in result.stdout
     assert "Entries added" not in result.stdout
     assert "Entries removed" not in result.stdout
+
+
+@needs_fortran
+def test_changed_multiplier_in_cuda_names_file_and_exits_0(
+    repository, tmp_path
+):
+    def write_multiplier(old: str, new: str) -> str:
+        """Commit an emitter that writes `new` where it wrote `old`."""
+        repository.replace("compiler/emission/driver.py", old, new)
+        return repository.commit_all(f"Write {new}")
+
+    base = write_multiplier(
+        "shared.cuda,", 'shared.cuda.replace("(2 *", "(2.000000000001 *"),'
+    )
+    write_multiplier("2.000000000001", "2.000000000002")
+
+    report = tmp_path / "report"
+    out = check_application(repository, report, base=base)
+    [cuda] = (report / "head/preparation").resolve().rglob("shared_entry.cu")
+    assert "(2.000000000002 *" in cuda.read_text()
+    name = f"resident/entries/{cuda.parent.name}/shared_entry.cu"
+    assert (
+        f"Generated files: 9 compared, 1 changed, 0 only in base {base}, "
+        "0 only in HEAD\n"
+        "Generated files changed (1):\n"
+        f"  {name} (tiny::scale, lines 13-15)\n"
+    ) in out
+    assert f"HEAD yields what base {base} does, with the same entries." in out
+
+
+@needs_fortran
+def test_added_and_lost_entries_report_files_of_one_side(repository, tmp_path):
+    one = repository.run_git("rev-parse", "HEAD")
+    end = "    !$omp end parallel do\n"
+    repository.replace(
+        TINY_SOURCE,
+        end,
+        end
+        + dedent("""\
+            print *, n
+            !$omp parallel do
+            do i = 1, n
+              a(i) = a(i) + 1
+            end do
+            !$omp end parallel do
+            """),
+    )
+    two = repository.commit_all("Add a nest")
+    out = check_application(
+        repository, tmp_path / "added", base=one, status=OTHER_ENTRIES
+    )
+    [added] = re.findall(r"shared_entry\.cu \((tiny::scale, .*)\)", out)
+    assert f"0 only in base {one}, 4 only in HEAD\n" in out
+    assert f"Entries added (1):\n  {added}\n" in out
+
+    # The statement keeps the second nest on the host.
+    repository.replace(TINY_SOURCE, "a(i) + 1\n", "a(i) + 1\n  print *, i\n")
+    repository.commit_all("Print in the added nest")
+    out = check_application(
+        repository, tmp_path / "lost", base=two, status=WORSE
+    )
+    assert f"shared_entry.cu ({added})\n" in out
+    assert f"4 only in base {two}, 0 only in HEAD\n" in out
+
+
+@needs_fortran
+def test_expanded_file_path_changes_hashes_but_no_file(
+    repository, tmp_path, monkeypatch
+):
+    repository.replace(
+        TINY_SOURCE,
+        "    !$omp parallel",
+        "    print *, __FILE__\n    !$omp parallel",
+    )
+    base = repository.commit_all("Print the path of the source")
+    (repository.folder / "notes.txt").touch()
+    repository.commit_all("Add notes")
+
+    def compare(name: str) -> str:
+        """Compare in a report `name`, and return the line on files."""
+        report = tmp_path / name
+        out = check_application(repository, report, base=base)
+        folders = [
+            next((report / side).glob("preparation/resident/entries/*/")).name
+            for side in ("base", "head")
+        ]
+        assert folders[0] != folders[1]
+        [files] = re.findall("Generated files: .*", out)
+        return files
+
+    same = (
+        f"Generated files: 9 compared, 0 changed, 0 only in base {base}, "
+        "0 only in HEAD"
+    )
+    assert compare("cached") == same
+    assert compare("reused") == same
+
+    # An external search path rules out the cache.
+    monkeypatch.setenv("CPATH", str(tmp_path))
+    assert compare("fresh") == same
 
 
 @needs_fortran
