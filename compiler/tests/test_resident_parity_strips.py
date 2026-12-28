@@ -253,8 +253,10 @@ def test_step_and_divisor_share_constant_rules(declarations, two):
 UNIT_SWEEP = SWEEP.replace(f"{START}, min(bi+tn-1,n), 2", "bi, min(bi+tn-1,n)")
 
 
-@pytest.fixture(params=[SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
-def sweep(request):
+@pytest.fixture(
+    name="sweep", params=[SWEEP, UNIT_SWEEP], ids=["parity", "unit"]
+)
+def select_sweep(request):
     return request.param
 
 
@@ -331,8 +333,8 @@ def test_keep_branch_to_end_of_points_or_strip_loop(sweep, counter):
     assert join_strips(text, ROUTINES) == (text, [])
 
 
-@pytest.fixture
-def private_index_sweep(sweep):
+@pytest.fixture(name="private_index_sweep")
+def add_private_index(sweep):
     return sweep.replace("bi, bj, bk", "bi, bj, bk, li").replace(
         "private(i,", "private(li,i,"
     )
