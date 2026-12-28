@@ -39,6 +39,7 @@ from compiler.frontend.syntax import (
     require_part,
     unwrap_parentheses,
     walk_ancestors,
+    walk_nodes,
 )
 from compiler.ir.intrinsics import ARRAY_INQUIRIES, INTRINSICS
 from compiler.resident.editing import LITERAL_OR_COMMENT
@@ -291,7 +292,7 @@ def collect_other_names(node: Base) -> set[int]:
     routines and the keywords of arguments.
     """
     found: set[int] = set()
-    for item in walk(node):
+    for item in walk_nodes(node):
         kind = kind_of(item)
         if kind == "Data_Ref":
             found.update(
@@ -322,7 +323,7 @@ def list_named_arrays(
     ``b%t`` and in ``twice(t=1)``.
     """
     others = collect_other_names(node)
-    for name in walk(node, Name):
+    for name in walk_nodes(node, Name):
         if id(name) in others:
             continue
 
@@ -362,7 +363,7 @@ def list_assigned_names(
     control, yielding None where the loop does not count.
     """
     for node in nodes:
-        for item in walk(node):
+        for item in walk_nodes(node):
             kind = kind_of(item)
             if kind == "Assignment_Stmt" and target is not None:
                 if (name := target(get_assignment_target(item))) is not None:
@@ -502,7 +503,7 @@ def collect_inquired_arguments(
     """
     return {
         id(value)
-        for reference in walk(node, Intrinsic_Function_Reference)
+        for reference in walk_nodes(node, Intrinsic_Function_Reference)
         if (name := get_reference_name(reference)) in inquiries
         for value, dummy in pair_actuals(
             (_INQUIRY_ARGUMENT[name],), list_actual_arguments(reference)

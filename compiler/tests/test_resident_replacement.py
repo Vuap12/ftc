@@ -65,7 +65,7 @@ def prepare_step(
         contains
         subroutine step(n)
           integer, intent(in) :: n
-          integer :: i, ierr
+          integer :: i, ierr, j
           {before_loop}
           {entry}
           {statement}
@@ -132,6 +132,7 @@ INCLUDING_NESTED = [*REPLACEMENTS, NESTED]
     ("label", "guard"),
     [
         ("", "{x}(1) > 3"),
+        ("", "size([(1d0,j=1,int({x}(1)))]) > 3"),
         ("", "size({x}) > 3"),
         ("", "allocated({x}) .and. n > 3"),
         ("20 ", "n > 3"),
@@ -316,6 +317,9 @@ MAKE_FROM_MODULE_OBJECT = write_made("obj%c * 2")
     ("rhs", "routines", "setup"),
     [
         ("holder(obj%c * 2)", "", ""),
+        ("holder([(1d0,j=1,int(obj%c(1)))])", "", ""),
+        ("holder([(1d0,j=1,getsize())])", GET_SIZE, ""),
+        ("holder([(1d0,j=1,n,int(obj%c(1)))])", "", ""),
         ("holder(c=obj%c * 2)", "", ""),
         ("scaled(obj)", SCALE, ""),
         ("scaled(from=obj)", SCALE, ""),
@@ -349,6 +353,7 @@ def test_assignment_reads_old_values(
     [
         ("holder(b)", ""),
         ("holder(b * size(obj%c))", ""),
+        ("holder([(1d0,j=1,size(obj%c))])", ""),
         ("holder(b * size(dim=1, array=obj%c))", ""),
         ("holder(b * sum(shape(source=obj%c)))", ""),
         ("made()", write_made("[1.0d0]")),
@@ -1252,7 +1257,7 @@ def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
     check_access_in_add_to(host, take("l%c"), "r(1)")
 
 
-def prepare_array_assignment(tmp_path, statement, *, explicit=False):
+def prepare_array_assignment(tmp_path, statement, *, declare_intrinsics=False):
     """Prepare a scalar object with assignment from a vector of objects."""
     extra = dedent(f"""\
         type(holder) :: values(2)
@@ -1264,7 +1269,7 @@ def prepare_array_assignment(tmp_path, statement, *, explicit=False):
           integer :: res(2)
           res = [1, 2]
         end function""")
-    if explicit:
+    if declare_intrinsics:
         routine = dedent(f"""\
             subroutine assign()
               intrinsic :: lbound, ubound
@@ -1294,6 +1299,12 @@ def prepare_array_assignment(tmp_path, statement, *, explicit=False):
         "values(maxloc(idx))",
         "values(minloc(idx))",
         "values(findloc(idx, 1))",
+        "values(maxloc(idx, idx > 0))",
+        "values(maxloc(idx, mask=idx > 0))",
+        "values(minloc(idx, .true.))",
+        "values(minloc(idx, mask=.true.))",
+        "values(findloc(idx, 1, idx > 0))",
+        "values(findloc(idx, 1, mask=idx > 0))",
         "values(len_trim(['a ', 'ab']))",
         "values(lbound(idx))",
         "values(ubound(idx, kind=4))",
@@ -1325,6 +1336,9 @@ def test_array_expression_selects_defined_assignment(
         "ubound(idx,1)",
         "sum(pack(idx, idx > 0)) - 1",
         "maxloc(idx, dim=1)",
+        "maxloc(idx, 1)",
+        "minloc(idx, 1)",
+        "findloc(idx, 1, 1)",
     ],
 )
 def test_scalar_subscript_keeps_intrinsic_assignment(tmp_path, index):
@@ -1353,6 +1367,8 @@ def test_condition_reads_through_associate_name(tmp_path, array, action):
 @pytest.mark.parametrize("index", ["lbound(idx, dim=1)", "ubound(idx, 1)"])
 def test_declared_intrinsic_bound_selects_scalar(tmp_path, index):
     statement = f"obj = values({index})"
-    host = prepare_array_assignment(tmp_path, statement, explicit=True)
+    host = prepare_array_assignment(
+        tmp_path, statement, declare_intrinsics=True
+    )
     caller = host.split("subroutineassign()")[1].split("endsubroutine")[0]
     check_access_before(caller, statement, "obj%c", take)

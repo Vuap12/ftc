@@ -1828,10 +1828,21 @@ def excludes_scalar_object(
         if name in _ARRAY_RESULTS:
             return True
         actuals = list_actual_arguments(argument)
-        if name in BOUND_INTRINSICS or name in {"findloc", "minloc", "maxloc"}:
+        if name in BOUND_INTRINSICS:
+            return not may_supply_dim(actuals)
+        if name in {"findloc", "minloc", "maxloc"}:
             # Without DIM the result holds one index per array dimension.
-            # A positional MASK can be ambiguous with DIM here.
-            return not may_supply_dim(actuals, 2 if name == "findloc" else 1)
+            # A positional LOGICAL or array in its place is a MASK.
+            position = 2 if name == "findloc" else 1
+            if not may_supply_dim(actuals, position):
+                return True
+            if any(get_keyword(item) == "dim" for item in actuals):
+                return False
+            candidate = actuals[position]
+            mask = _read_operand_type(candidate, argument, scopes)
+            if mask is not None:
+                return mask.category == _Category.LOGICAL or mask.rank > 0
+            return has_array_rank(candidate)
         if name == "transfer":
             return any(
                 dummy == "size" or dummy == "mold" and has_array_rank(value)

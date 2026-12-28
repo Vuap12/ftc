@@ -26,7 +26,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import cache
-from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast, overload
 
 from fparser.common.readfortran import (
     Comment,
@@ -664,18 +664,30 @@ def list_children(node: NodeOrSequence | None) -> Sequence[Any]:
     return getattr(node, "content", getattr(node, "items", ())) or ()
 
 
-def walk_nodes(node: NodeOrSequence) -> Iterator[Base]:
+@overload
+def walk_nodes(node: NodeOrSequence) -> Iterator[Base]: ...
+
+
+@overload
+def walk_nodes[T: Base](
+    node: NodeOrSequence, types: type[T] | tuple[type[T], ...]
+) -> Iterator[T]: ...
+
+
+def walk_nodes(
+    node: NodeOrSequence, types: type[Base] | tuple[type[Base], ...] = Base
+) -> Iterator[Base]:
     """
     Yield syntax nodes in tree order, including nodes in nested lists.
 
     fparser's walk skips lists such as the bounds and step of an array
     constructor's implied DO.
     """
-    if isinstance(node, Base):
+    if isinstance(node, types):
         yield node
     for child in list_children(node):
         if isinstance(child, (Base, tuple, list)):
-            yield from walk_nodes(child)
+            yield from walk_nodes(child, types)
 
 
 def find_part(node: NodeOrSequence | None, name: str) -> Base | None:

@@ -72,6 +72,7 @@ from compiler.frontend.syntax import (
     require_header,
     unwrap_parentheses,
     unwrap_substring,
+    walk_nodes,
 )
 from compiler.ir import CompilationError
 from compiler.resident.callees import (
@@ -90,6 +91,7 @@ from compiler.scopes.numerical import find_known_access
 from compiler.scopes.resident_calls import (
     bind_actuals,
     calls_pure_scalar_function,
+    find_expression_call,
     find_routine,
     list_call_sites,
     may_change_actual,
@@ -209,7 +211,7 @@ def build_statement_form(
         # USE and ASSOCIATE can give one array several names.
         # Include the selector and action spellings of a condition's alias.
         names: set[str] = set()
-        for name in walk(condition, Name):
+        for name in walk_nodes(condition, Name):
             names.add(str(name).lower())
             stand_in = find_stand_in(facts.analysis, routine, name)
             if stand_in is not None:
@@ -223,7 +225,7 @@ def build_statement_form(
             is not None
         }
         if roots:
-            for name in walk(action, Name):
+            for name in walk_nodes(action, Name):
                 binding = facts.analysis._find_binding(scope, name)
                 if binding is not None and binding.root in roots:
                     names.add(str(name).lower())
@@ -259,7 +261,7 @@ def collect_structure_fields(
     such as ``flux`` in ``points(k)%flux``.
     """
     fields: dict[str, ComponentAccess] = {}
-    for reference in walk(node, Data_Ref):
+    for reference in walk_nodes(node, Data_Ref):
         access = find_known_access(analysis, scope, reference)
         if access is not None and "element_field" in access.binding.attributes:
             fields[access.binding.root] = access
@@ -474,7 +476,7 @@ class _ArrayUses:
 
         The access cannot name what they reach.
         """
-        for reference in walk(node, (Name, Data_Ref)):
+        for reference in walk_nodes(node, (Name, Data_Ref)):
             if id(reference) in self.others:
                 continue
 
@@ -561,7 +563,7 @@ class _ArrayUses:
         """
         found = (
             self.find_binding(name)
-            for name in walk(node, Name)
+            for name in walk_nodes(node, Name)
             if id(name) not in self.others
         )
         return {
@@ -570,7 +572,7 @@ class _ArrayUses:
             if binding is not None and _is_array_or_pointer(binding)
         } | {
             binding.root
-            for name in walk(node, (Name, Data_Ref))
+            for name in walk_nodes(node, (Name, Data_Ref))
             for binding in self.list_held_arrays(name)
         }
 
@@ -739,9 +741,8 @@ class _ArrayUses:
     def _find_operand_type(self, value: Base) -> OriginalActualType | None:
         """Resolve a function result before matching assignment operands."""
         value = unwrap_parentheses(value)
-        for site in list_call_sites(self.facts, self.routine, value):
-            if site.node is not value:
-                continue
+        site = find_expression_call(self.facts, self.routine, value)
+        if site is not None:
             targets = site.list_source_targets()
             if len(targets) != 1:
                 return None
@@ -977,7 +978,7 @@ class _ArrayUses:
 
     def _note_pointers_in(self, node: Base) -> None:
         """Note the pointers that ``node`` names (see ``_note_pointer``)."""
-        for name in walk(node, Name):
+        for name in walk_nodes(node, Name):
             binding = (
                 self.find_binding(name) if id(name) not in self.others else None
             )
@@ -1169,7 +1170,7 @@ class _ArrayUses:
         ``inquired`` are the nodes that only ask about an array or allocate it,
         by identity.
         """
-        for ref in walk(node, Data_Ref):
+        for ref in walk_nodes(node, Data_Ref):
             if id(ref) in inquired or id(ref) in self.moved:
                 continue
 
@@ -1248,7 +1249,7 @@ class _ArrayUses:
         ``inquired`` is as in ``note_components_in``.
         """
         skipped = {*inquired, *self.moved}
-        for name in walk(node, Name):
+        for name in walk_nodes(node, Name):
             binding = (
                 self.find_binding(name) if id(name) not in self.others else None
             )
@@ -1265,7 +1266,7 @@ class _ArrayUses:
                 elif id(name) in self.sectioned:
                     self.sections.add(binding.root)
 
-        for name in walk(node, (Name, Data_Ref)):
+        for name in walk_nodes(node, (Name, Data_Ref)):
             if id(name) in skipped:
                 continue
             for held in self.list_held_arrays(name):
@@ -1453,7 +1454,7 @@ def find_arrays_to_preserve(
             item
             for part in ("Function_Stmt", "Specification_Part")
             if (declarations := find_part(owner.scope.node, part)) is not None
-            for item in walk(declarations)
+            for item in walk_nodes(declarations)
             if kind_of(item) in SPECIFICATION_EXPRESSIONS
         ]
         if owner.execution is not None:
@@ -1615,7 +1616,7 @@ def find_table_uses(
     found: dict[_TableFieldKey, TableField] = {}
     references: set[int] = set()
     for node in nodes:
-        for reference in walk(node, Data_Ref):
+        for reference in walk_nodes(node, Data_Ref):
             parts = reference.items
             if (
                 len(parts) != 3
@@ -1703,7 +1704,7 @@ def list_fields_inside(
     """
     found: set[str] = set()
     for node in nodes:
-        for reference in walk(node, Data_Ref):
+        for reference in walk_nodes(node, Data_Ref):
             if id(reference) in covered:
                 continue
 
