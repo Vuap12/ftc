@@ -147,6 +147,14 @@ _IMPLICIT_DERIVED = re.compile(r"(?:type|class)\(")
 # A line that includes a file: ``include 'grid.inc'``.
 _INCLUDE = re.compile(r"""(?im)^[ \t]*include[ \t]*['"]""")
 
+# A line that only OpenMP compiles, a comment here, and that may declare or
+# rename a type, a binding or a **Receiver**: ``!$ procedure :: fill``.
+# ``!$ use omp_lib`` is common and does not.
+_OPENMP_DECLARATION = re.compile(
+    r"(?im)^[ \t]*!\$[ \t]+(?:(?:include|type|class|procedure|generic|private"
+    r"|associate|select|block)\b|use\b(?![^\n]*\bomp_lib\b))"
+)
+
 # The operations of intrinsic operators, which a generic interface may give
 # a routine of its own.
 _INTRINSIC_OPERATIONS = frozenset(
@@ -740,6 +748,10 @@ class SourceRoutines(NamedTuple):
     # Whether a source includes a file, which may define derived types.
     includes: bool = False
 
+    # Whether OpenMP may compile declarations that these texts do not show
+    # (see ``_OPENMP_DECLARATION``).
+    hides_declarations: bool = False
+
     # The routines that an application's description names **Outside code**,
     # by lower-case names or patterns such as ``mpi_*``.
     # One that the sources give no body follows the rule of outside code,
@@ -819,6 +831,7 @@ def read_source_routines(
             if kind_of(statement) == "Use_Stmt"
         ),
         includes=any(_INCLUDE.search(text) for text in texts),
+        hides_declarations=any(map(_OPENMP_DECLARATION.search, texts)),
         outside_code=tuple(pattern.lower() for pattern in outside_code),
     )
     return _read_derived_types(
@@ -2040,6 +2053,7 @@ def _resolve_binding(
         and declared is not None
         # An included file could declare an extension, or other bindings.
         and not routines.includes
+        and not routines.hides_declarations
         and name not in routines.pointer_components
         # Only a component of an associate name has a type here.
         # That type rules out Outside code, but not bindings.

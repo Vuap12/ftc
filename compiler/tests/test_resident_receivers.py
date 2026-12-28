@@ -211,11 +211,21 @@ def test_receiver_without_known_type_keeps_every_binding(body, use, outside):
     assert bool(callees.outside) is outside
 
 
-def test_include_in_another_source_keeps_every_binding():
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("include 'more.inc'", EVERY_FILL),
+        ("!$ include 'more.inc'", EVERY_FILL),
+        ("!$ type, extends(plane) :: shelf", EVERY_FILL),
+        ("!$ use lib, only: plane", EVERY_FILL),
+        ("!$ use omp_lib", ["boxes::plane_fill"]),
+    ],
+)
+def test_declarations_out_of_sight_keep_every_binding(line, expected):
     user = write_user("type(plane) :: p\ncall p%fill()")
-    other = "module more\ninclude 'more.inc'\nend module\n"
-    assert resolve_in("$external::user", BOXES, user, other).routines == (
-        EVERY_FILL
+    other = f"module more\n{line}\nend module\n"
+    assert (
+        resolve_in("$external::user", BOXES, user, other).routines == expected
     )
 
 
