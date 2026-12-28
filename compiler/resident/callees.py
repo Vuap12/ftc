@@ -1127,19 +1127,27 @@ class MatchedCall(NamedTuple):
     arguments: dict[str, Base]
 
 
+def match_arguments(
+    call: Call, dummies: Sequence[str], callee: Callee
+) -> dict[str, Base] | None:
+    """Match a call to one interface by position, keyword and passed object."""
+    associated: dict[str, Base] = {}
+    for value, name in pair_call_arguments(dummies, call.actuals, callee):
+        if name is None:
+            return None
+        associated[name] = value
+    if callee.passed is not None and call.receiver is not None:
+        associated[callee.passed] = call.receiver
+    return associated
+
+
 def match_calls(call: Call, routines: SourceRoutines) -> Iterator[MatchedCall]:
     """Pair a call's arguments with each routine they can name."""
     for callee in call.callees.routines:
         dummies = routines.dummy_names[callee.routine]
-        associated: dict[str, Base] = {}
-        for value, name in pair_call_arguments(dummies, call.actuals, callee):
-            if name is None:
-                break
-            associated[name] = value
-        else:
-            if callee.passed is not None and call.receiver is not None:
-                associated[callee.passed] = call.receiver
-            yield MatchedCall(callee, associated)
+        arguments = match_arguments(call, dummies, callee)
+        if arguments is not None:
+            yield MatchedCall(callee, arguments)
 
 
 def list_calls(
@@ -2235,12 +2243,17 @@ def _is_listed_outside(name: str, routines: SourceRoutines) -> bool:
     return any(fnmatchcase(name, pattern) for pattern in routines.outside_code)
 
 
+def external_name(name: str) -> str:
+    """Qualify the name of an external routine."""
+    return f"$external::{name}"
+
+
 def _resolve_external(name: str, routines: SourceRoutines) -> Callees | None:
     """
     Resolve the name of an external routine of the sources; None where no
     source defines one.
     """
-    external = f"$external::{name}"
+    external = external_name(name)
     if external in routines.dummy_names:
         return Callees((Callee(external, unknown_interface=True),))
     return None

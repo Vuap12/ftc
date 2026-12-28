@@ -490,6 +490,8 @@ def test_user_binding_named_bind_forwards_only_registered_argument(tmp_path):
     text = texts["target_user_bind.f90"]
     assert "TARGET :: second(3)" in text
     assert "TARGET :: first" not in text
+    assert "TARGET :: two(3)" in text
+    assert "TARGET :: one" not in text
     check_syntax(tmp_path, texts)
 
 
@@ -683,3 +685,125 @@ def test_implicit_pointer_component_reports_conflict(tmp_path, assignment):
         """).format(work=WORK, assignment=assignment)
     with pytest.raises(ValueError, match=r"(?i)work\(x\).*explicit interface"):
         prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+
+
+@pytest.mark.parametrize("use", ["p => factory()", "call apply(factory())"])
+def test_function_result_matches_callback_interface(tmp_path, use):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        function factory() result(ptr)
+        procedure(work), pointer :: ptr
+        ptr => work
+        end function
+        subroutine choose()
+        procedure(work_i), pointer :: p
+        {use}
+        end subroutine
+        end module
+        """).format(work=WORK, use=use)
+    check_client(tmp_path, module)
+
+
+def test_bound_external_requires_explicit_interface_at_assignment(tmp_path):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        subroutine choose()
+        procedure(work_i), pointer :: p
+        external :: work
+        p => work
+        end subroutine
+        end module
+        """)
+    with pytest.raises(
+        ValueError, match=r"(?i)work\(x\).*p => work.*explicit interface"
+    ):
+        prepare_sources(
+            tmp_path,
+            {"api.f90": API, "client.f90": module, "work.f90": WORK},
+            ("client::choose",),
+        )
+
+
+@pytest.mark.parametrize(
+    "arguments", ["1,2,work", "run=work", "parent(1,2),work", "base,work"]
+)
+def test_constructor_accepts_parent_or_individual_components(
+    tmp_path, arguments
+):
+    module = dedent("""\
+        module client
+        use api
+        type :: parent
+        integer :: i=1,j=2
+        end type
+        type, extends(parent) :: child
+        procedure(work_i), nopass, pointer :: run
+        end type
+        contains
+        {work}
+        subroutine choose()
+        type(parent) :: base
+        type(child) :: obj
+        obj = child({arguments})
+        end subroutine
+        end module
+        """).format(work=WORK, arguments=arguments)
+    check_client(tmp_path, module)
+
+
+@pytest.mark.parametrize("initializer_first", [False, True])
+def test_initial_target_resolves_declarations_in_either_order(
+    tmp_path, initializer_first
+):
+    declarations = [
+        "procedure(work_j) :: ext",
+        "procedure(work_i), pointer :: p => ext",
+    ]
+    if initializer_first:
+        declarations.reverse()
+    module = dedent("""\
+        module client
+        use api
+        abstract interface
+        subroutine work_j(b)
+        integer, intent(in) :: b(3)
+        end subroutine
+        end interface
+        {first}
+        {second}
+        contains
+        {work}
+        subroutine choose()
+        p => work
+        end subroutine
+        end module
+        """).format(work=WORK, first=declarations[0], second=declarations[1])
+    client = check_client(tmp_path, module)
+    assert "TARGET :: b(3)" in client
+
+
+def test_unknown_callback_can_bind_explicit_target(tmp_path):
+    module = dedent("""\
+        module m
+        contains
+        subroutine choose(cb,y,z)
+        interface
+        subroutine cb(v,w)
+        integer, intent(in) :: v(3),w(3)
+        target :: v
+        end subroutine
+        end interface
+        integer, intent(in) :: y(3),z(3)
+        call cb(y,z)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    assert "TARGET :: y(3)" in texts["m.f90"]
+    assert "TARGET :: z" not in texts["m.f90"]
+    check_syntax(tmp_path, texts)
