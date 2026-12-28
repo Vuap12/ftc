@@ -10,7 +10,7 @@ from fparser.two.utils import FortranSyntaxError
 
 from compiler.frontend import lower_file
 from compiler.frontend.source_effects import SourceEffects
-from compiler.frontend.syntax import parse_fortran
+from compiler.frontend.syntax import parse_fortran, require_part
 from compiler.ir import CompilationError
 from compiler.resident.routines import (
     list_routines,
@@ -20,6 +20,7 @@ from compiler.resident.routines import (
 from compiler.scopes.regions import check_assumed_rank
 from compiler.scopes.resident_facts import ExportFacts
 from compiler.scopes.resident_followed import build_host_routine_records
+from compiler.scopes.resident_uses import collect_array_uses
 from compiler.tests.frontend_support import write_module
 from compiler.tests.pairwise_support import PairwiseCases
 from compiler.tests.resident_application_support import (
@@ -679,8 +680,7 @@ def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):
         end subroutine
         end module
         """)
-    prepared, _ = prepare_fill(tmp_path, source)
-    check_prepared_fortran(tmp_path, prepared)
+    check_rank_source(tmp_path, source)
 
 
 def test_if_construct_named_like_assumed_rank_dummy_keeps_entry(tmp_path):
@@ -1121,6 +1121,63 @@ def test_assumed_rank_call_in_implied_do_keeps_actual_visible(tmp_path, values):
     before, _ = texts["m.f90"].lower().split("n = sum(")
     assert "call resident%publish()" in before
     check_prepared_fortran(tmp_path, prepared)
+
+
+@pytest.mark.parametrize(
+    ("statement", "depends"),
+    [
+        ("a(1) = sum([(v, v=1,10)])", False),
+        ("a(1) = sum([(j, j=1,v)])", True),
+        ("forall(v=1:10) a(v) = v", False),
+        ("forall(j=1:v) a(j) = j", True),
+        (
+            dedent("""\
+            do concurrent(v=1:10, v>2)
+              a(v) = v
+            end do"""),
+            False,
+        ),
+        (
+            dedent("""\
+            do concurrent(j=1:v)
+              a(j) = j
+            end do"""),
+            True,
+        ),
+    ],
+)
+def test_local_index_hides_rank_associate_only_in_body(
+    tmp_path, statement, depends
+):
+    statement = indent(statement, " " * 14).lstrip()
+    path = write_module(
+        tmp_path,
+        dedent(f"""\
+        subroutine fill(x, a)
+          integer :: x(..), a(10), i, j
+          select rank (v => x)
+          rank (0)
+            do i = 1, 10
+              {statement}
+            end do
+          end select
+        end subroutine
+        """),
+    )
+    analysis = SourceEffects([path])
+    routine = analysis.routines["example::fill"]
+    assert routine.execution is not None
+
+    # Exclude the opening statements, where the selector reads x.
+    select = require_part(routine.execution, "Select_Rank_Construct")
+    nodes = (require_part(select, "Block_Nonlabel_Do_Construct"),)
+    uses = collect_array_uses(ExportFacts(analysis), routine, nodes)
+    assert uses.needs_rank_publication is depends
+    if depends:
+        with pytest.raises(CompilationError, match="assumed-rank"):
+            check_assumed_rank(analysis, routine, nodes)
+    else:
+        check_assumed_rank(analysis, routine, nodes)
 
 
 def test_rank_associate_in_implied_do_bound_needs_publication(tmp_path):

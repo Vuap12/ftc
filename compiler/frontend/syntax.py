@@ -2474,13 +2474,52 @@ def is_variable_name(node: Base, non_variable_ids: set[int]) -> bool:
     return kind_of(node) == "Name" and id(node) not in non_variable_ids
 
 
+class IndexScope(NamedTuple):
+    """Indices local to a construct and the parts where they are visible."""
+
+    construct: Base
+    indices: list[Base]
+    body: Sequence[Base]
+
+
+def read_index_scope(node: Base) -> IndexScope:
+    """
+    Read the scope of an array constructor's implied DO or a FORALL header.
+
+    FORALL and DO CONCURRENT share a header.
+    The indices are local in the mask and body, but the bounds can
+    still refer to variables of the enclosing scope.
+    """
+    if kind_of(node) == "Ac_Implied_Do":
+        values, control = node.items
+        return IndexScope(node, [get_counted_variable(control)], [values])
+
+    triplets, mask = node.items
+    indices = [get_counted_variable(item) for item in list_children(triplets)]
+    construct = next(
+        (
+            above
+            for above in walk_ancestors(node)
+            if kind_of(above) == "Forall_Stmt"
+            or kind_of(above).endswith("_Construct")
+        ),
+        node,
+    )
+    body = list(list_children(construct)[1:]) if construct is not node else []
+    if mask is not None:
+        body.append(mask)
+
+    return IndexScope(construct, indices, body)
+
+
 def collect_other_names(node: Base) -> set[int]:
     """
     Collect the ids of the names in ``node`` that are no variables of the
     scope.
 
     They are components, such as ``x`` in ``p%x``, the names of type-bound
-    routines, keywords of arguments, explicit aliases and construct names.
+    routines, keywords of arguments, explicit aliases, local indices and
+    construct names.
     """
     found: set[int] = set()
     for item in walk_nodes(node):
@@ -2493,6 +2532,15 @@ def collect_other_names(node: Base) -> set[int]:
                     else part
                 )
                 for part in list_reference_parts(item)[1:]
+            )
+        elif kind in {"Ac_Implied_Do", "Forall_Header"}:
+            scope = read_index_scope(item)
+            names = {str(index).lower() for index in scope.indices}
+            found.update(map(id, scope.indices))
+            found.update(
+                id(name)
+                for name in walk_nodes(scope.body)
+                if kind_of(name) == "Name" and str(name).lower() in names
             )
         elif kind == "Procedure_Designator":
             _, _, bound_name = item.items

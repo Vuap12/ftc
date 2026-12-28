@@ -103,7 +103,7 @@ from compiler.frontend.syntax import (
     list_reference_parts,
     parse_fortran,
     read_base_name,
-    require_part,
+    read_index_scope,
     unwrap_substring,
     walk_ancestors,
 )
@@ -624,23 +624,13 @@ def _list_inner_scopes(
                 {name for name in asked if scopes.gives_anew(node, name)},
                 [node],
             )
-        elif kind == "Forall_Header":
-            # The indices are variables of the construct, or of the FORALL
-            # statement, that the header begins.
-            indexed = next(
-                above
-                for above in walk_ancestors(node)
-                if kind_of(above) == "Forall_Stmt"
-                or kind_of(above).endswith("_Construct")
-            )
+        elif kind in {"Forall_Header", "Ac_Implied_Do"}:
+            index_scope = read_index_scope(node)
             yield _InnerScope(
-                indexed,
-                _list_indices(node),
-                [indexed],
+                index_scope.construct,
+                {str(index).lower() for index in index_scope.indices},
+                [index_scope.construct],
             )
-        elif kind == "Ac_Implied_Do":
-            control = require_part(node, "Ac_Implied_Do_Control")
-            yield _InnerScope(node, {_read_counted_name(control)}, [node])
 
 
 def _list_loop_variables(construct: Base, routine: Base) -> set[str]:
