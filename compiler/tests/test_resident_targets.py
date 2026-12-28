@@ -1686,6 +1686,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         ("x", "*", "x", "(*)", "integer :: flag(:,:)"),
         ("v => x", "one", "v", "(:)", "real :: flag(:)"),
         ("x", "one", "x", "(:)", "integer :: flag(:,:)"),
+        ("x", "-(1 - 2)", "x", "(:)", "integer :: flag(:,:)"),
     ],
 )
 def test_rank_guard_excludes_incompatible_callback(
@@ -1725,8 +1726,14 @@ def test_rank_guard_excludes_incompatible_callback(
         end subroutine
         end module
         """).format(work=WORK)
-    client = check_client(tmp_path, module)
-    assert "TARGET :: b(3)" not in client
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
+    assert "TARGET :: b(3)" not in texts["client.f90"]
+    # GNU Fortran through 16 rejects a parenthesized expression in RANK.
+    if guard != "-(1 - 2)":
+        check_syntax(tmp_path, texts)
 
 
 def test_generic_c_overload_excludes_incompatible_source_routine(tmp_path):

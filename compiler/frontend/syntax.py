@@ -266,6 +266,11 @@ class Select_Rank_Case_Stmt(StmtBase):
         rank = match[1].strip()
         return "RANK", "*" if rank == "*" else Int_Expr(rank), name
 
+    def get_rank_expression(self) -> str | None:
+        """Keep the original grouping for evaluation, or None for DEFAULT."""
+        _, rank, _ = self.items
+        return None if rank is None else str(rank)
+
     def get_guard_key(self) -> str:
         """Compare guard names and literals without evaluating expressions."""
         keyword, rank, _ = self.items

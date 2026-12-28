@@ -2604,11 +2604,11 @@ def _read_reference_type(
         axes = _read_rank(declared)
         if not place and guard is not None:
             # RANK (*) selects an assumed-size vector.
-            if guard.key == "*":
+            if guard.expression == "*":
                 axes = 1
-            elif guard.key != "RANK DEFAULT":
+            elif guard.expression is not None:
                 axes = _evaluate_selector(
-                    guard.key, scopes.names.look_at(guard.selector)
+                    guard.expression, scopes.names.look_at(guard.selector)
                 )
         if kind_of(part) == "Part_Ref":
             if not axes:

@@ -1295,7 +1295,9 @@ class Scopes:
             if kind_of(found.construct) == "Select_Rank_Construct":
                 guard = found.find_guard(at, "Select_Rank_Case_Stmt")
                 if isinstance(guard, Select_Rank_Case_Stmt):
-                    return RankGuard(found.selector, guard.get_guard_key())
+                    return RankGuard(
+                        found.selector, guard.get_rank_expression()
+                    )
                 return None
             if (
                 kind_of(found.construct) != "Associate_Construct"
@@ -1470,7 +1472,7 @@ class RankGuard(NamedTuple):
     """The assumed-rank selector and its active branch."""
 
     selector: Base
-    key: str
+    expression: str | None
 
 
 class _Associated(NamedTuple):
