@@ -33,7 +33,6 @@ from compiler.frontend.source_effects import (
 )
 from compiler.frontend.syntax import (
     find_part,
-    get_bound_name,
     get_designator,
     get_parent,
     get_result_name,
@@ -650,36 +649,6 @@ def _resolve_site_arguments(
     """Include known callback targets and check ordinary generic arguments."""
     call = site.call
     found = call.callees
-    if (
-        found.outside
-        and call.receiver is not None
-        and kind_of(site.node) == "Call_Stmt"
-    ):
-        # USE can rename a type whose methods are all local.
-        # Keep every binding, including any from Outside code, but omit the
-        # extra outside candidate for an unknown receiver type.
-        declared = find_declared_type(facts.analysis, routine, call.receiver)
-        if declared is not None and declared.name is not None:
-            schema = facts.analysis.derived_types.resolve(
-                declared.scope, declared.name
-            )
-            routines = facts.get_call_model().routines
-            if (
-                schema
-                and schema.parent is None
-                and schema.name in routines.closed_types
-            ):
-                name = get_bound_name(get_designator(site.node))
-                binding = routines.bindings.get(name)
-                if binding is not None:
-                    # Keep only bindings that survived keyword matching.
-                    found = found._replace(
-                        outside=tuple(
-                            code
-                            for code in binding.outside
-                            if code.interface is None or code in found.outside
-                        )
-                    )
     if found.dummies:
         given = _get_given(facts)
         key = DummyRoutine(

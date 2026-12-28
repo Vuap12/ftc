@@ -1524,19 +1524,39 @@ def test_type_bound_call_takes_host_access_from_reachable_bindings(
         ("frames::step", "frames::save_all", "frames::frame_save"),
     )
 
-    # An unrelated type also binds both names and writes a.
-    assert {item["text"]: item["calls"] for item in prepared["audit"]} == {
-        "CALL self % fill(a)": ["frames::plane_fill", "frames::record_fill"],
-    }
+    # The unrelated record also binds both names and writes a.
+    # Neither Receiver can be one.
+    (call,) = prepared["audit"]
+    assert (call["text"], call["calls"]) == (
+        "CALL self % fill(a)",
+        ["frames::plane_fill"],
+    )
     text = prepared_texts["frames.f90"]
+    assert "resident%observe" in read_routine_text(text, "frame_save")
     for routine in ("frame_save", "save_all"):
-        assert "resident%host_takes" in read_routine_text(text, routine)
+        assert "resident%host_takes" not in read_routine_text(text, routine)
 
 
-@pytest.mark.parametrize("writer_dummy", ["a", "other"])
-def test_binding_keyword_controls_host_access(tmp_path, writer_dummy):
-    source = (RESIDENT / "application/frames.f90").read_text()
-    source = source.replace("call self%fill(a)", "call self%fill(a=a)")
+@pytest.mark.parametrize(
+    ("argument", "writer_dummy", "writes"),
+    [("a", "other", True), ("a=a", "a", True), ("a=a", "other", False)],
+)
+def test_binding_keyword_controls_host_access(
+    tmp_path, argument, writer_dummy, writes
+):
+    # A name that SELECT TYPE binds does not narrow the bindings.
+    source = (
+        (RESIDENT / "application/frames.f90")
+        .read_text()
+        .replace(
+            "call self%fill(a)",
+            dedent(f"""\
+                select type (one => self)
+                class default
+                call one%fill({argument})
+                end select"""),
+        )
+    )
     writer = read_routine_text(source, "record_fill")
     source = source.replace(writer, re.sub(r"\ba\b", writer_dummy, writer))
     prepared, texts = prepare_sources(
@@ -1546,7 +1566,7 @@ def test_binding_keyword_controls_host_access(tmp_path, writer_dummy):
     )
     (call,) = prepared["audit"]
     caller = read_routine_text(texts["frames.f90"], "frame_save")
-    if writer_dummy == "a":
+    if writes:
         assert call["calls"] == ["frames::plane_fill", "frames::record_fill"]
         assert "resident%host_takes" in caller
     else:
@@ -1555,25 +1575,53 @@ def test_binding_keyword_controls_host_access(tmp_path, writer_dummy):
         assert "resident%host_takes" not in caller
 
 
-def test_call_through_component_includes_every_binding(
-    tmp_path,
-):
+def test_call_through_component_runs_binding_of_its_type(tmp_path):
     prepared, prepared_texts = prepare_sources(
         tmp_path,
         (RESIDENT / "application/stores.f90",),
         ("stores::step", "stores::frame_save"),
     )
 
-    # A nested component still reaches both bindings.
-    # One runs an Entry and writes the array, so publication alone
+    (finding,) = prepared["audit"]
+    assert (finding["text"], finding["calls"]) == (
+        "CALL self % kept % profiles % save(a)",
+        ["stores::profile_save"],
+    )
+    step = read_routine_text(prepared_texts["stores.f90"], "step")
+    assert "resident%observe" in step
+    assert "resident%end_epoch()" not in step
+
+
+def test_call_through_polymorphic_component_includes_overriding_entry(
+    tmp_path,
+):
+    source = (RESIDENT / "application/stores.f90").read_text()
+    for old, new in (
+        ("type :: frame\n", "type, extends(profile) :: frame\n"),
+        ("type(profile) :: profiles", "class(profile), pointer :: profiles"),
+        (
+            "real(8), contiguous, intent(in) :: a(:)",
+            "real(8), contiguous, intent(inout) :: a(:)",
+        ),
+    ):
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+    prepared, prepared_texts = prepare_sources(
+        tmp_path,
+        {"stores.f90": source},
+        ("stores::step", "stores::frame_save"),
+    )
+
+    # The override runs an Entry and writes the array, so publication alone
     # would leave it active.
     (finding,) = prepared["audit"]
-    assert (finding["text"], finding["calls"], finding["access"]) == (
-        "CALL self % kept % profiles % save(a)",
+    assert (finding["calls"], finding["access"]) == (
         ["stores::frame_save", "stores::profile_save"],
         "leave",
     )
-    assert "resident%end_epoch()" in prepared_texts["stores.f90"]
+    assert "resident%end_epoch()" in read_routine_text(
+        prepared_texts["stores.f90"], "step"
+    )
 
 
 @pytest.mark.parametrize(
