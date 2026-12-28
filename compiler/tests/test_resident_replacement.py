@@ -1364,7 +1364,9 @@ def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
     check_access_in_add_to(host, take("l%c"), "r(1)")
 
 
-def prepare_array_assignment(tmp_path, statement, *, declare_intrinsics=False):
+def prepare_array_assignment(
+    tmp_path, statement, *, declare_intrinsics=False, component=ALLOCATABLE
+):
     """Prepare a scalar object with assignment from a vector of objects."""
     extra = dedent(f"""\
         type(holder) :: values(2)
@@ -1386,9 +1388,28 @@ def prepare_array_assignment(tmp_path, statement, *, declare_intrinsics=False):
         statement = "call assign()"
     return extract_host_code(
         prepare_step(
-            tmp_path, statement, array="obj%c", extra=extra, routines=routine
+            tmp_path,
+            statement,
+            array="obj%c",
+            extra=extra,
+            routines=routine,
+            component=component,
         )
     )
+
+
+@pytest.mark.parametrize(
+    "rhs", ["transfer(other, other, size=1)", "transfer(other, values)"]
+)
+@pytest.mark.parametrize("explicit_call", [False, True])
+def test_transfer_vector_selects_defined_assignment(
+    tmp_path, rhs, explicit_call
+):
+    statement = write_assignment("obj", rhs, explicit_call)
+    host = prepare_array_assignment(
+        tmp_path, statement, component="real(8) :: c(10)"
+    )
+    check_access_in_add_to(host, take("l%c"), "r(1)%c")
 
 
 @pytest.mark.parametrize(

@@ -1955,7 +1955,9 @@ def excludes_scalar_object(
                 INTRINSICS[name].keywords, list_actual_arguments(value)
             )
         )
-    return name not in {"transfer", "null"}
+    if name == "transfer":
+        return bool(minimum_rank(value))
+    return name != "null"
 
 
 def _read_operand_type(
