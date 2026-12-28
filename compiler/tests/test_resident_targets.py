@@ -1,31 +1,23 @@
 """TARGET on dummy arrays, across the sources of a resident project."""
 
 import subprocess
-from pathlib import Path
 from textwrap import dedent
 
 import pytest
 
 from compiler.tests.resident_application_support import (
+    list_resident_modules,
     prepare_sources,
     require_fortran,
 )
+from compiler.tests.source_paths import RESIDENT
 
 
 def check_syntax(directory, texts, entries=()):
     """Compile the prepared sources with their runtime and Entry interfaces."""
     units = []
     if any("fort_resident_application" in text for text in texts.values()):
-        runtime = Path(__file__).resolve().parents[1] / "runtime"
-        units.extend(
-            runtime / name
-            for name in (
-                "scoped_memory.f90",
-                "resident_domain.f90",
-                "resident_application.f90",
-            )
-        )
-        units.extend(Path(entry) / "shared_interface.f90" for entry in entries)
+        units = list_resident_modules(entries)
 
     build = directory / "build"
     build.mkdir()
@@ -43,11 +35,22 @@ def check_syntax(directory, texts, entries=()):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("prefix", ["", "abstract "])
-def test_unbound_interface_accepts_external_routine(tmp_path, prefix):
-    text = dedent(f"""\
+def prepare_work(
+    directory, assignment, external="external :: z", *, prefix="", bind=True
+):
+    work = dedent("""\
+        subroutine work(x)
+        integer, intent(in) :: x(3)
+        integer :: i
+        do i=1,3
+          out(i)=x(i)+1
+        end do
+        end subroutine
+        """)
+    text = dedent("""\
         module m
         implicit none
+        {output}
         {prefix}interface
         subroutine work_i(a)
         integer, intent(in) :: a(3)
@@ -56,42 +59,28 @@ def test_unbound_interface_accepts_external_routine(tmp_path, prefix):
         contains
         subroutine choose()
         procedure(work_i), pointer :: p
-        external :: z
-        p => z
-        end subroutine
-        end module
-        """)
-    _, texts = prepare_sources(tmp_path, {"m.f90": text}, ("m::choose",))
-    check_syntax(tmp_path, texts)
-    assert "target" not in texts["m.f90"].lower()
-
-
-def prepare_work(directory, assignment):
-    text = dedent(f"""\
-        module m
-        implicit none
-        integer :: out(3)
-        interface
-        subroutine work_i(a)
-        integer, intent(in) :: a(3)
-        end subroutine
-        end interface
-        contains
-        subroutine choose()
-        procedure(work_i), pointer :: p
-        external :: z
+        {external}
         {assignment}
         end subroutine
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        integer :: i
-        do i=1,3
-          out(i)=x(i)+1
-        end do
-        end subroutine
+        {work}
         end module
-        """)
-    return prepare_sources(directory, {"m.f90": text}, ("m::work",))
+        """).format(
+        output="integer :: out(3)" if bind else "",
+        prefix=prefix,
+        external=external,
+        assignment=assignment,
+        work=work if bind else "",
+    )
+    return prepare_sources(
+        directory, {"m.f90": text}, ("m::work" if bind else "m::choose",)
+    )
+
+
+@pytest.mark.parametrize("prefix", ["", "abstract "])
+def test_unbound_interface_accepts_external_routine(tmp_path, prefix):
+    _, texts = prepare_work(tmp_path, "p => z", prefix=prefix, bind=False)
+    check_syntax(tmp_path, texts)
+    assert "target" not in texts["m.f90"].lower()
 
 
 @pytest.mark.parametrize("target", ["z", "work"])
@@ -106,9 +95,12 @@ def test_entry_requires_target_only_on_matching_interface(tmp_path, target):
     check_syntax(tmp_path, texts, project["entries"])
 
 
-def test_shared_interface_reports_binding_and_implicit_external(tmp_path):
+@pytest.mark.parametrize("external", ["external :: z", "procedure() :: z"])
+def test_shared_interface_reports_binding_and_implicit_external(
+    tmp_path, external
+):
     with pytest.raises(ValueError, match="TARGET") as error:
-        prepare_work(tmp_path, "p => work; p => z")
+        prepare_work(tmp_path, "p => work; p => z", external)
     message = str(error.value).lower()
     for detail in (
         "work(x)",
@@ -116,8 +108,8 @@ def test_shared_interface_reports_binding_and_implicit_external(tmp_path):
         "target",
         "p => z",
         "explicit interface",
-        "of ",
-        "m.f90",
+        "line 13 of",
+        "line 15 of",
     ):
         assert detail in message
 
@@ -126,7 +118,10 @@ def test_shared_interface_reports_binding_and_implicit_external(tmp_path):
     "declaration",
     [
         "integer, intent(in) :: x(3), y(3)",
-        "integer :: x, y\ndimension :: x(3), y(3)\nintent(in) :: x, y",
+        dedent("""\
+            integer :: x, y
+            dimension :: x(3), y(3)
+            intent(in) :: x, y"""),
     ],
 )
 def test_registration_follows_only_forwarded_dummy(tmp_path, declaration):
@@ -202,9 +197,15 @@ def test_unprepared_callback_interface_accepts_unbound_routine(
         end subroutine
         end module
         """).format(
-        body=f"interface\n{routine}end interface\ncontains"
+        body=dedent("""\
+            interface
+            {routine}
+            end interface
+            contains""").format(routine=routine)
         if external
-        else f"contains\n{routine}"
+        else dedent("""\
+            contains
+            {routine}""").format(routine=routine)
     )
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
     assert "TARGET" not in texts["m.f90"]
@@ -226,12 +227,10 @@ def test_callback_argument_requires_target_through_renamed_import(tmp_path):
         end module
         """)
     _, texts = prepare_sources(
-        tmp_path, {"client.f90": module, "api.f90": API}, ("client::work",)
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
     assert "TARGET :: a(3)" in texts["api.f90"]
-    check_syntax(
-        tmp_path, {name: texts[name] for name in ("api.f90", "client.f90")}
-    )
+    check_syntax(tmp_path, texts)
 
 
 @pytest.mark.parametrize("inherit", [False, True])
@@ -260,7 +259,9 @@ def test_separate_module_procedure_requires_target_in_ancestor(
         """).format(
         header="module procedure work"
         if inherit
-        else "module subroutine work(x)\ninteger, intent(in) :: x(3)",
+        else dedent("""\
+            module subroutine work(x)
+            integer, intent(in) :: x(3)"""),
         ending="procedure" if inherit else "subroutine",
     )
     _, texts = prepare_sources(
@@ -274,60 +275,27 @@ def test_separate_module_procedure_requires_target_in_ancestor(
 def test_deferred_binding_agrees_with_overrides_only_in_its_type_family(
     tmp_path,
 ):
-    module = dedent("""\
-        module api
-        type, abstract :: parent
-        contains
-        procedure(work_i), deferred, nopass :: run
-        end type
-        abstract interface
-        subroutine work_i(a)
-        integer, intent(in) :: a(3)
-        end subroutine
-        end interface
-        end module
-        """)
-    client = dedent("""\
-        module client
-        use api, only: base => parent
-        type, extends(base) :: child
-        contains
-        procedure, nopass :: run => work
-        end type
-        type, extends(child) :: leaf
-        contains
-        procedure, nopass :: run => other
-        end type
-        type :: unrelated
-        contains
-        procedure, nopass :: run => quiet
-        end type
-        contains
-        subroutine work(a)
-        integer, intent(in) :: a(3)
-        !$fort observe(a)
-        end subroutine
-        subroutine other(a)
-        integer, intent(in) :: a(3)
-        end subroutine
-        subroutine quiet(a)
-        integer, intent(in) :: a(3)
-        end subroutine
-        end module
-        """)
+    folder = RESIDENT / "target_overrides"
     _, texts = prepare_sources(
-        tmp_path, {"api.f90": module, "client.f90": client}, ("client::work",)
+        tmp_path, [folder / "api.f90", folder / "client.f90"], ("client::work",)
     )
     assert "TARGET :: a(3)" in texts["api.f90"]
-    check_syntax(
-        tmp_path, {name: texts[name] for name in ("api.f90", "client.f90")}
-    )
+    check_syntax(tmp_path, texts)
     assert texts["client.f90"].count("TARGET :: a(3)") == 2
 
 
+@pytest.mark.parametrize("explicit", [False, True])
 def test_unknown_call_keeps_possible_binding_but_c_interface_stays_unchanged(
     tmp_path,
+    explicit,
 ):
+    declaration = dedent("""\
+        interface
+        subroutine unknown(data)
+        integer, intent(in) :: data(3)
+        end subroutine
+        end interface
+        """)
     module = dedent("""\
         module m
         interface
@@ -339,12 +307,12 @@ def test_unknown_call_keeps_possible_binding_but_c_interface_stays_unchanged(
         subroutine run(x, y, z)
         integer, intent(in) :: x(3), y(3)
         integer, target, intent(in) :: z(3)
-        external :: unknown
+        {unknown}
         call unknown(x)
         call library(y)
         end subroutine
         end module
-        """)
+        """).format(unknown=declaration if explicit else "external :: unknown")
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::run",))
     text = texts["m.f90"]
     assert "TARGET :: x(3)" in text
@@ -380,14 +348,19 @@ def test_pointer_initializer_transmits_binding_through_callback_and_call(
     check_syntax(tmp_path, texts)
 
 
-def test_external_definition_matches_explicit_interface_by_position(tmp_path):
-    module = dedent("""\
+@pytest.mark.parametrize("declaration", [False, True])
+def test_external_definition_matches_explicit_interface_by_position(
+    tmp_path, declaration
+):
+    name = "work_i" if declaration else "work"
+    module = dedent(f"""\
         module api
-        interface
-        subroutine work(a)
+        {"abstract " if declaration else ""}interface
+        subroutine {name}(a)
         integer, intent(in) :: a(3)
         end subroutine
         end interface
+        {"procedure(work_i) :: work" if declaration else ""}
         contains
         subroutine run(y)
         integer, intent(in) :: y(3)
@@ -435,8 +408,11 @@ def test_external_c_interface_cannot_take_required_target(tmp_path):
         prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
 
 
-def test_pointer_component_in_block_uses_declared_interface(tmp_path):
-    module = dedent("""\
+@pytest.mark.parametrize("assignment", ["p%run => work", "q => p%run"])
+def test_pointer_component_in_block_uses_declared_interface(
+    tmp_path, assignment
+):
+    module = dedent(f"""\
         module client
         use api
         type :: callbacks
@@ -450,7 +426,8 @@ def test_pointer_component_in_block_uses_declared_interface(tmp_path):
         subroutine choose()
         block
           type(callbacks) :: p
-          p%run => work
+          procedure(work), pointer :: q
+          {assignment}
         end block
         end subroutine
         end module
@@ -509,4 +486,59 @@ def test_block_pointer_matches_unseen_routine_with_explicit_interface(tmp_path):
     )
     assert "TARGET :: a(3)" in texts["api.f90"]
     assert "TARGET :: b(3)" in texts["client.f90"]
+    check_syntax(tmp_path, texts)
+
+
+def test_user_binding_named_bind_forwards_only_registered_argument(tmp_path):
+    module = dedent("""\
+        module m
+        type :: callbacks
+        contains
+        procedure, nopass :: bind => work
+        end type
+        contains
+        subroutine work(x, y)
+        integer, intent(in) :: x(3), y(3)
+        !$fort observe(y)
+        end subroutine
+        subroutine run(first, second)
+        integer, intent(in) :: first(3), second(3)
+        type(callbacks) :: p
+        call p%bind(first, second)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    text = texts["m.f90"]
+    assert "TARGET :: second(3)" in text
+    assert "TARGET :: first" not in text
+    check_syntax(tmp_path, texts)
+
+
+def test_generic_call_excludes_incompatible_overload(tmp_path):
+    module = dedent("""\
+        module m
+        interface run
+        module procedure work, quiet
+        end interface
+        contains
+        subroutine work(x)
+        integer, intent(in) :: x(3)
+        !$fort observe(x)
+        end subroutine
+        subroutine quiet(y)
+        real, intent(in) :: y(3)
+        end subroutine
+        subroutine choose(first, second)
+        integer, intent(in) :: first(3)
+        real, intent(in) :: second(3)
+        call run(first)
+        call run(second)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    text = texts["m.f90"]
+    assert "TARGET :: first(3)" in text
+    assert "TARGET :: second" not in text
     check_syntax(tmp_path, texts)

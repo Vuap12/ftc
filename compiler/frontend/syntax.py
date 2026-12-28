@@ -1488,6 +1488,7 @@ class SpecificBinding(NamedTuple):
 def read_specific_binding(binding: Base) -> SpecificBinding:
     """Read a ``Specific_Binding`` of a derived type."""
     name = str(binding.items[3]).lower()
+
     # A deferred binding names its interface before the attributes.
     routine = binding.items[4] or binding.items[0]
     attributes = binding.items[1]

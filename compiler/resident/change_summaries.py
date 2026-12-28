@@ -94,7 +94,6 @@ from compiler.resident.callees import (
     OUTSIDE,
     TRANSFERRING,
     Call,
-    Callee,
     Callees,
     IntrinsicRoutine,
     OutsideCode,
@@ -104,7 +103,7 @@ from compiler.resident.callees import (
     list_changed_dummies,
     list_hidden_calls,
     list_value_dummies,
-    pair_call_arguments,
+    match_calls,
     read_redefinitions,
     read_source_routines,
     resolve_call,
@@ -2030,19 +2029,7 @@ def _add_call(
             Reason(qualified, ReasonKind.UNRESOLVED_CALL, callees.reason)
         )
 
-    matched: list[tuple[Callee, dict[str, Base]]] = []
-    for callee in callees.routines:
-        dummies = routines.dummy_names[callee.routine]
-        associated: dict[str, Base] = {}
-        for value, name in pair_call_arguments(dummies, call.actuals, callee):
-            if name is None:
-                break
-            associated[name] = value
-        else:
-            if callee.passed is not None and call.receiver is not None:
-                associated[callee.passed] = call.receiver
-            matched.append((callee, associated))
-
+    matched = list(match_calls(call, routines))
     outside = [
         (code, found)
         for code in callees.outside

@@ -72,7 +72,7 @@ from compiler.resident.switches import (
     find_switch_branches,
     write_switch,
 )
-from compiler.resident.targets import find_required_targets
+from compiler.resident.targets import TargetSource, find_required_targets
 from compiler.scopes.line_maps import (
     LineMap,
     Locate,
@@ -2566,12 +2566,12 @@ def _write_sources(
         for original, text in texts.items()
     }
 
-    trees = {path: parse_fortran(text) for path, (text, _) in expanded.items()}
+    sources = {
+        path: TargetSource(text, parse_fortran(text), name_lines(path, text))
+        for path, (text, _) in expanded.items()
+    }
     required = find_required_targets(
-        [text for text, _ in expanded.values()],
-        trees,
-        project.selection.outside_code,
-        {path: name_lines(path, text) for path, (text, _) in expanded.items()},
+        list(sources.values()), project.selection.outside_code
     )
     for original, (text, found) in expanded.items():
         own = (
@@ -2579,7 +2579,9 @@ def _write_sources(
             or original in bindable_sources
             or original.name in bindable_sources
         )
-        bound = write_targets(text, trees[original], own=own, required=required)
+        bound = write_targets(
+            text, sources[original].tree, own=own, required=required
+        )
         bound = finish(original, bound)
         directives += len(found)
         changed = original in touched or bool(found) or bound != text

@@ -171,7 +171,7 @@ handled at the call. A host OpenMP construct in a Followed routine normally gets
   releases them first because it may reallocate. An indirect path such as `runs(i)%profiles%energy` may
   require full publication.
 
-### Dummy arrays and TARGET
+### Dummy arrays and `TARGET`
 
 FTC follows each Entry binding and explicit registration back to the Dummy arguments that can supply
 its storage. Matching interfaces, callbacks, procedure pointers and overrides agree by argument position.

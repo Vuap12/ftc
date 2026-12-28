@@ -820,25 +820,31 @@ def read_source_routines(
     )
     return _read_derived_types(
         known,
-        [
-            *(
-                Names.look_in_unit(chain, modules)
-                for unit in units.values()
-                if (chain := list_unit_chain(unit, units)) is not None
-            ),
-            *(scopes.names for scopes in routines),
-            *(
-                scopes.names.look_at(part)
-                for scopes in routines
-                for block in walk(
-                    find_part(scopes.routine.node, "Execution_Part")
-                )
-                if kind_of(block) == "Block_Construct"
-                if (part := find_part(block, "Specification_Part")) is not None
-            ),
-        ],
+        list_scope_lookups(units, routines, modules),
         "class(*)" in "".join(normalize(text) for text in texts),
     )
+
+
+def list_scope_lookups(
+    units: Mapping[str, Base], routines: Iterable[Scopes], modules: Modules
+) -> list[VisibleNames]:
+    """Look up names in units, routine bodies and BLOCK specifications."""
+    routines = tuple(routines)
+    return [
+        *(
+            Names.look_in_unit(chain, modules)
+            for unit in units.values()
+            if (chain := list_unit_chain(unit, units)) is not None
+        ),
+        *(scopes.names for scopes in routines),
+        *(
+            scopes.names.look_at(part)
+            for scopes in routines
+            for block in walk(find_part(scopes.routine.node, "Execution_Part"))
+            if kind_of(block) == "Block_Construct"
+            if (part := find_part(block, "Specification_Part")) is not None
+        ),
+    ]
 
 
 def _read_derived_types(
@@ -1102,6 +1108,28 @@ class Call(NamedTuple):
 
     # For copy protection the exporter needs each operation's own operands.
     operation: Base | None = None
+
+
+class MatchedCall(NamedTuple):
+    """One routine that accepts the argument positions and keywords."""
+
+    callee: Callee
+    arguments: dict[str, Base]
+
+
+def match_calls(call: Call, routines: SourceRoutines) -> Iterator[MatchedCall]:
+    """Pair a call's arguments with each routine they can name."""
+    for callee in call.callees.routines:
+        dummies = routines.dummy_names[callee.routine]
+        associated: dict[str, Base] = {}
+        for value, name in pair_call_arguments(dummies, call.actuals, callee):
+            if name is None:
+                break
+            associated[name] = value
+        else:
+            if callee.passed is not None and call.receiver is not None:
+                associated[callee.passed] = call.receiver
+            yield MatchedCall(callee, associated)
 
 
 def list_calls(

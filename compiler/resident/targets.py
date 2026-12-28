@@ -2,24 +2,25 @@
 
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
 from typing import NamedTuple
 
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.syntax import (
+    HeaderBinding,
     declares_routine_pointers,
     find_header,
     find_part,
     get_actual_value,
     get_assignment_target,
-    get_bound_name,
+    get_declared_binding,
     get_designator,
     get_header_binding,
     get_initial_target,
     get_item_span,
     get_keyword,
     get_pointer_target,
+    get_routine_interface,
     get_routine_name,
     is_separate_module_procedure,
     kind_of,
@@ -28,18 +29,20 @@ from compiler.frontend.syntax import (
     list_declared_names,
     list_reference_parts,
     read_base_name,
-    read_label,
+    read_binding_label,
     read_specific_binding,
     walk_ancestors,
 )
 from compiler.resident.associations import Change, Scopes
 from compiler.resident.callees import (
     Call,
-    Callee,
     find_declared_interface,
     list_calls,
+    list_scope_lookups,
+    match_calls,
     pair_call_arguments,
     read_receiver_type_name,
+    takes_arguments,
 )
 from compiler.resident.change_summaries import (
     CallModel,
@@ -54,11 +57,18 @@ from compiler.resident.names import (
 from compiler.resident.routines import (
     list_dummy_names,
     list_interface_bodies,
-    list_unit_chain,
     map_units,
     read_header,
 )
 from compiler.resident.storage import collect_dummy_targets
+
+
+class TargetSource(NamedTuple):
+    """Expanded source and its original line locations."""
+
+    text: str
+    tree: Base
+    name_line: Callable[[int], str]
 
 
 class _Name(NamedTuple):
@@ -86,6 +96,30 @@ def _find_dummy(scopes: Scopes, value: Base, at: Base) -> _Name | None:
     return None
 
 
+def _registers_array(call: Call, node: Base, scopes: Scopes) -> bool:
+    """Distinguish runtime functions from user bindings with the same name."""
+    if kind_of(node) == "Part_Ref" and read_base_name(node) == "c_loc":
+        return not call.callees.routines
+
+    if (
+        kind_of(node) == "Call_Stmt"
+        or call.receiver is None
+        or call.binding
+        not in {
+            "bind",
+            "bind_field",
+            "bind_integer32",
+            "bind_real32",
+            "bind_real64",
+            "bind_logical32",
+        }
+    ):
+        return False
+
+    receiver = read_receiver_type_name(call.receiver, node, scopes)
+    return receiver in {None, "resident_domain"} or not call.callees.routines
+
+
 class _Binding(NamedTuple):
     routine: str
     header: Base
@@ -97,7 +131,13 @@ class _Conflict(NamedTuple):
 
 
 class _Targets:
-    """Follow a binding to the other declarations that must agree with it."""
+    """
+    Propagate TARGET from each binding to declarations that must agree.
+
+    Edges between corresponding dummy arguments go both ways. A call adds
+    a one-way edge from the callee's dummy to the caller's actual argument.
+    A caller can pass a bound array to a routine that never binds it.
+    """
 
     def __init__(self, model: CallModel):
         self.model = model
@@ -112,11 +152,11 @@ class _Targets:
 
     def match(self, left: Base, right: Base) -> None:
         """Both interfaces must agree by position, even with different names."""
-        for a, b in zip(
+        for left_name, right_name in zip(
             list_dummy_names(left), list_dummy_names(right), strict=False
         ):
-            first = _Name(id(left), a)
-            second = _Name(id(right), b)
+            first = _Name(id(left), left_name)
+            second = _Name(id(right), right_name)
             self.edges[first].add(second)
             self.edges[second].add(first)
 
@@ -145,34 +185,49 @@ class _Targets:
             name = get_routine_name(header)
             if name in dummies or is_separate_module_procedure(header):
                 continue
-            if get_header_binding(header) is not None:
-                implementations = self.model.routines.labels.get(
-                    read_label(header) or "", ()
-                )
-                if not implementations:
-                    self.forbid(
-                        body,
-                        header,
-                        "its external BIND(C) interface must stay unchanged",
-                    )
-            else:
-                implementations = (f"$external::{name}",)
-            for implementation in implementations:
-                if implementation in self.model.scopes:
-                    self.match(
-                        body, self.model.scopes[implementation].routine.node
-                    )
+            self.match_external(name, body, header, get_header_binding(header))
 
         for statement in list_children(find_part(scope, "Specification_Part")):
-            if kind_of(statement) == "External_Stmt" or (
-                kind_of(statement) == "Type_Declaration_Stmt"
-                and "external"
-                in {attr.lower() for attr in list_attributes(statement)}
+            kind = kind_of(statement)
+            if (
+                kind == "External_Stmt"
+                or (
+                    kind == "Type_Declaration_Stmt"
+                    and "external"
+                    in {attr.lower() for attr in list_attributes(statement)}
+                )
+                or (
+                    kind == "Procedure_Declaration_Stmt"
+                    and get_routine_interface(statement) is None
+                )
             ):
                 self.external.update(
                     _Name(id(scope), name)
                     for name in list_declared_names(statement)
                 )
+
+    def match_external(
+        self,
+        name: str,
+        body: Base,
+        declaration: Base,
+        binding: HeaderBinding | None,
+    ) -> None:
+        """Match definitions by external name or C label."""
+        if binding is None:
+            implementations = (f"$external::{name}",)
+        else:
+            label = read_binding_label(binding, name)
+            implementations = self.model.routines.labels.get(label or "", ())
+            if not implementations:
+                self.forbid(
+                    body,
+                    declaration,
+                    "its external BIND(C) interface must stay unchanged",
+                )
+        for implementation in implementations:
+            if scopes := self.model.scopes.get(implementation):
+                self.match(body, scopes.routine.node)
 
     def read_declarations(self) -> None:
         for lookup in self.scopes:
@@ -185,9 +240,18 @@ class _Targets:
                 interface = find_declared_interface(statement, lookup)
                 if interface is None:
                     continue
+                pointer = declares_routine_pointers(statement)
+                dummies = list_dummy_names(scope) if find_header(scope) else ()
                 for name in list_declared_names(statement):
                     self.interfaces[_Name(id(scope), name)] = interface
-                if declares_routine_pointers(statement):
+                    if not pointer and name not in dummies:
+                        self.match_external(
+                            name,
+                            interface,
+                            statement,
+                            get_declared_binding(statement),
+                        )
+                if pointer:
                     self.read_initial_targets(lookup, statement, interface)
 
     def read_initial_targets(
@@ -256,25 +320,42 @@ class _Targets:
         key = self.resolve(lookup, name)
         return self.interfaces.get(key) if key else None
 
+    def find_component(
+        self, scopes: Scopes, value: Base, node: Base
+    ) -> Base | None:
+        parts = list_reference_parts(value)
+        name = read_receiver_type_name(parts[0], node, scopes)
+        if name is None:
+            return None
+        key = self.resolve(scopes.names.look_at(node), name, type_name=True)
+        return self.find_binding(key, str(parts[-1]).lower())
+
     def read_assignment(self, scopes: Scopes, node: Base) -> None:
         lookup = scopes.names.look_at(node)
         left = get_assignment_target(node)
         if kind_of(left) == "Data_Pointer_Object":
-            receiver = list_reference_parts(left)[0]
-            name = read_receiver_type_name(receiver, node, scopes)
-            if name is None:
-                return
-            key = self.resolve(lookup, name, type_name=True)
-            pointer = self.find_binding(key, get_bound_name(left))
+            pointer = self.find_component(scopes, left, node)
         else:
             pointer = self.find_interface(lookup, str(left).lower())
-        if pointer is None:
-            return
-        self.associate(lookup, pointer, get_pointer_target(node), node)
+        if pointer is not None:
+            self.associate(
+                lookup, pointer, get_pointer_target(node), node, scopes
+            )
 
     def associate(
-        self, lookup: VisibleNames, pointer: Base, value: Base, node: Base
+        self,
+        lookup: VisibleNames,
+        pointer: Base,
+        value: Base,
+        node: Base,
+        scopes: Scopes | None = None,
     ) -> None:
+        if scopes and kind_of(value) == "Data_Ref":
+            component = self.find_component(scopes, value, node)
+            if component is not None:
+                self.match(pointer, component)
+            return
+
         name = str(value).lower()
         target = self.resolve(lookup, name)
         if target is not None and target in self.interfaces:
@@ -290,20 +371,15 @@ class _Targets:
         self,
         scopes: Scopes,
         node: Base,
-        call: Call,
         body: Base,
-        target: Callee | None,
+        arguments: Mapping[str, Base],
     ) -> None:
-        for value, name in pair_call_arguments(
-            list_dummy_names(body), call.actuals, target
-        ):
-            if name is None:
-                continue
+        for name, value in arguments.items():
             slot = _Name(id(body), name)
             interface = self.interfaces.get(slot)
             if interface is not None:
                 self.associate(
-                    scopes.names.look_at(node), interface, value, node
+                    scopes.names.look_at(node), interface, value, node, scopes
                 )
             elif actual := _find_dummy(scopes, value, node):
                 self.edges[slot].add(actual)
@@ -321,14 +397,7 @@ class _Targets:
             return
 
         method = call.binding
-        if method in {
-            "bind",
-            "bind_field",
-            "bind_integer32",
-            "bind_real32",
-            "bind_real64",
-            "bind_logical32",
-        } or (kind_of(node) == "Part_Ref" and read_base_name(node) == "c_loc"):
+        if _registers_array(call, node, scopes):
             values = next(
                 (
                     arg
@@ -340,7 +409,22 @@ class _Targets:
             self.require(scopes, values, node)
             return
 
-        for target in call.callees.routines:
+        matches = list(match_calls(call, self.model.routines))
+        if call.receiver is None and len(matches) > 1:
+            # One specific routine of a generic interface can accept the
+            # argument types. Keep all candidates if the types are unknown.
+            matches = [
+                match
+                for match in matches
+                if takes_arguments(
+                    match.callee.routine,
+                    match.arguments,
+                    node,
+                    scopes,
+                    self.model.routines,
+                )
+            ] or matches
+        for target, arguments in matches:
             callee = self.model.scopes.get(target.routine)
             if callee:
                 if target.routine.startswith("$external::") and method is None:
@@ -355,7 +439,7 @@ class _Targets:
                             node,
                             f"{node} needs an explicit interface for {name}",
                         )
-                self.forward(scopes, node, call, callee.routine.node, target)
+                self.forward(scopes, node, callee.routine.node, arguments)
 
         if call.callees.reason or call.callees.dummies:
             if method is None and kind_of(node) != "Data_Ref":
@@ -364,8 +448,16 @@ class _Targets:
                     scopes.names.look_at(node), name
                 )
                 if interface is not None:
-                    self.forward(scopes, node, call, interface, None)
-                    return
+                    arguments = {
+                        name: value
+                        for value, name in pair_call_arguments(
+                            list_dummy_names(interface), call.actuals, None
+                        )
+                        if name is not None
+                    }
+                    self.forward(scopes, node, interface, arguments)
+                    if not call.callees.missing:
+                        return
 
             # An opaque call may forward any of its actual arguments.
             for value in call.actuals:
@@ -404,19 +496,25 @@ class _Targets:
 
 
 def find_required_targets(
-    texts: Sequence[str],
-    trees: Mapping[Path, Base],
+    sources: Sequence[TargetSource],
     outside_code: Sequence[str],
-    name_lines: Mapping[Path, Callable[[int], str]],
 ) -> dict[int, set[str]]:
-    """Read bindings in Entry calls and explicit registrations."""
-    model = read_call_model(texts, list(trees.values()), outside_code)
+    """
+    Find required dummy arguments by scope identity in the expanded sources.
+
+    Keep the trees alive through writing. Equal nodes in different scopes
+    can describe different dummy arguments.
+    """
+    trees = [source.tree for source in sources]
+    model = read_call_model(
+        [source.text for source in sources], trees, outside_code
+    )
     targets = _Targets(model)
-    units = map_units(trees.values())
-    for unit in units.values():
-        chain = list_unit_chain(unit, units)
-        if chain:
-            targets.index_scope(VisibleNames.look_in_unit(chain, model.modules))
+    units = map_units(trees)
+    for lookup in list_scope_lookups(
+        units, model.scopes.values(), model.modules
+    ):
+        targets.index_scope(lookup)
 
     for scopes in model.scopes.values():
         routine = scopes.routine
@@ -434,13 +532,6 @@ def find_required_targets(
                 targets.interfaces[_Name(id(routine.hosts[0]), name)] = (
                     routine.node
                 )
-        targets.index_scope(scopes.names)
-        for node in walk(find_part(routine.node, "Execution_Part")):
-            if kind_of(node) == "Block_Construct":
-                spec = find_part(node, "Specification_Part")
-                if spec is not None:
-                    targets.index_scope(scopes.names.look_at(spec))
-
     targets.read_declarations()
     targets.match_overrides()
     for scopes in model.scopes.values():
@@ -452,7 +543,7 @@ def find_required_targets(
             for node in walk_ancestors(statement)
             if kind_of(node) == "Program"
         )
-        path = next(path for path, tree in trees.items() if tree is root)
+        source = next(source for source in sources if source.tree is root)
         if not kind_of(statement).endswith("_Stmt"):
             statement = next(
                 node
@@ -460,6 +551,6 @@ def find_required_targets(
                 if kind_of(node).endswith("_Stmt")
             )
         line, _ = get_item_span(statement)
-        return name_lines[path](line)
+        return source.name_line(line)
 
     return targets.collect(locate)

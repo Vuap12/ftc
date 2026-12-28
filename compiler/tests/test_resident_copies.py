@@ -19,14 +19,12 @@ from textwrap import dedent, indent
 import pytest
 
 from compiler.tests.resident_application_support import (
+    list_resident_modules,
     prepare_sources,
     read_routine_text,
     require_fortran,
 )
 from compiler.tests.source_paths import RESIDENT
-
-RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
-
 
 # scale doubles an array with an entry; middle hands its dummy on whole, as
 # PostPoisson hands Phi to the masked velocity correction in ELMM.
@@ -122,12 +120,7 @@ def dump_compiled_tree(result, tmp_path, name):
     the resident source, such as work.f90.
     """
     fortran = shutil.which("gfortran-11") or require_fortran()
-    units = [
-        RUNTIME / "scoped_memory.f90",
-        RUNTIME / "resident_domain.f90",
-        RUNTIME / "resident_application.f90",
-        *(Path(entry) / "shared_interface.f90" for entry in result["entries"]),
-    ]
+    units = list_resident_modules(result["entries"])
     build = tmp_path / "build"
     build.mkdir()
     for index, unit in enumerate(units):
@@ -610,10 +603,26 @@ def test_where_no_temporary_can_stand_in_stay_ends_where_test_fails(
     dump_compiled_tree(result, tmp_path, "work.f90")
 
 
-@pytest.mark.parametrize("target", [", target", ""])
+@pytest.mark.parametrize(
+    ("target", "reasons"),
+    [
+        (
+            ", target",
+            ["the statement cannot be written in a branch of its own"] * 2,
+        ),
+        (
+            "",
+            [
+                "v is neither a pointer nor a target",
+                "w is neither a pointer nor a target",
+            ],
+        ),
+    ],
+)
 def test_statement_with_two_references_that_hand_copies_is_not_tested(
     tmp_path,
     target,
+    reasons,
 ):
     # Each reference would be written anew in a branch of its own: the statement
     # stays, and the stay ends before it once.
@@ -636,17 +645,7 @@ def test_statement_with_two_references_that_hand_copies_is_not_tested(
         more=more,
         routines=("work::total_of", "work::two"),
     )
-    reasons = [row["untested"] for row in result["copies"]]
-    if target:
-        assert (
-            reasons
-            == ["the statement cannot be written in a branch of its own"] * 2
-        )
-    else:
-        assert reasons == [
-            "v is neither a pointer nor a target",
-            "w is neither a pointer nor a target",
-        ]
+    assert [row["untested"] for row in result["copies"]] == reasons
     two = read_routine_text(text, "two")
     assert two.count("call resident%end_epoch()") == 1
     assert "is_contiguous" not in two

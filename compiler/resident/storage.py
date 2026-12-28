@@ -870,6 +870,7 @@ def _collect_bindable_names(
         if name in dummies:
             if required is not None and name not in required:
                 return False
+
             # Without project information an external definition can have
             # callers with no explicit interface.
             return allocatable or (

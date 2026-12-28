@@ -22,6 +22,7 @@ from compiler.resident.project import (
     Selection,
     prepare,
 )
+from compiler.runtime import RESIDENT_SOURCES
 from compiler.tests.native_support import detect_compute_capability
 from compiler.tests.source_paths import resolve_source
 
@@ -59,6 +60,15 @@ BOX_SELECTION = Selection(
     ),
     minimum_nests=16,
 )
+
+
+def list_resident_modules(entries: Sequence[str]) -> list[Path]:
+    """List runtime and Entry modules in compilation order."""
+    runtime = Path(__file__).resolve().parents[1] / "runtime"
+    return [
+        *(runtime / name for name in RESIDENT_SOURCES if name.endswith(".f90")),
+        *(Path(entry) / "shared_interface.f90" for entry in entries),
+    ]
 
 
 def find_fortran_compiler():
