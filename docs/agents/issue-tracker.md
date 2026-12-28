@@ -9,7 +9,41 @@ Use `gh` on **mntjams/ftc** only. This repository is a fork.
 
 If the target differs, confirm it with the user before proceeding.
 
+## Scope
+
+1. Identify the rule behind the example.
+2. Check equivalent inputs, other paths that make the same decision and code that uses the result.
+3. Look for a nearby case the change should leave alone.
+4. Choose the smallest scope that satisfies the rule.
+
+In the **triage recommendations**, summarize the results of these four checks alongside the category and state.
+If the issue or PR already has an agent brief, flag any gaps in its
+acceptance criteria.
+
+> **Example — Adding `TARGET` to arrays**
+>
+> Suppose preparation adds `TARGET` to both arrays below. The second line makes `p` a pointer,
+> and Fortran forbids combining `POINTER` and `TARGET`.
+>
+> ```fortran
+> integer, intent(in) :: p(:), q(:)
+> pointer :: p
+> ```
+>
+> - (DON'T) **Fix the reported error only.** Skip the whole declaration. The error disappears,
+>   but `q` loses the `TARGET` it needs.
+> - (DO) **Apply the rule.** Decide for each variable using all its declarations in the same scope.
+>   Only `q` gains `TARGET`, just as it would if the arrays were declared separately.
+
+- **Issues, specs and agent briefs** — Describe the rule and its limits. For bugs, reproduce representative
+  cases and distinguish confirmed failures from suspected ones.
+- **Tickets** — Give each ticket independently testable acceptance criteria. When splitting work,
+  check that the tickets together cover the rule and its limits.
+- **PRs** — Check the diff and tests against the agreed scope. Flag missing cases and unrelated changes.
+
 ## Writing issues, agent briefs and PR descriptions
+
+Follow the [Markdown guidance](../../CODING_STANDARDS.md#markdown).
 
 When a comparison helps, lead with one concrete example. Reuse it across the issue, brief and PR.
 Give the input or setup once, then compare the results in a table.
