@@ -250,6 +250,104 @@ def test_receiver_reads_type_from_scope_that_declares_it():
     ]
 
 
+@pytest.mark.parametrize("routine", ["parent::run", "parent::make"])
+def test_module_procedure_reads_receiver_type_from_interface(routine):
+    # Its body gives the name of the type another meaning.
+    source = (RESIDENT / "receivers/module_procedure.f90").read_text()
+    assert resolve_in(routine, BOXES, source).routines == ["boxes::plane_fill"]
+
+
+def test_module_procedure_reads_type_of_local_from_body():
+    source = (RESIDENT / "receivers/module_procedure.f90").read_text()
+    source = source.replace(
+        "call p%fill()", "type(plane) :: local\ncall local%fill()"
+    )
+    assert resolve_in("parent::run", BOXES, source).routines == [
+        "boxes::record_fill"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("uses", "parent", "outside_code"),
+    [
+        pytest.param("use lib, only: frame", "frame", (), id="listed"),
+        pytest.param(
+            "use lib, only: other => frame", "other", (), id="renamed"
+        ),
+        pytest.param("use lib", "frame", ("frame",), id="described"),
+        pytest.param(
+            "use lib\nuse boxes", "frame", ("frame",), id="either module"
+        ),
+    ],
+)
+def test_extension_of_unknown_parent_may_override(uses, parent, outside_code):
+    # lib, which no source holds, may bring the frame of boxes.
+    extension = dedent(f"""\
+        module more
+          {indent(uses, " " * 2).lstrip()}
+          implicit none
+          type, extends({parent}) :: ext
+          contains
+            procedure :: fill => ext_fill
+          end type
+          type, extends(ext) :: leaf
+          contains
+            procedure :: fill => leaf_fill
+          end type
+        contains
+          subroutine ext_fill(self)
+            class(ext), intent(inout) :: self
+          end subroutine
+          subroutine leaf_fill(self)
+            class(leaf), intent(inout) :: self
+          end subroutine
+        end module
+        """)
+    user = write_user("class(frame), allocatable :: p\ncall p%fill()")
+    assert resolve_in(
+        "$external::user", BOXES, extension, user, outside_code=outside_code
+    ).routines == ["boxes::plane_fill", "more::ext_fill", "more::leaf_fill"]
+
+    # An object of exactly this type is none of the extensions.
+    user = write_user("type(plane) :: p\ncall p%fill()")
+    assert resolve_in(
+        "$external::user", BOXES, extension, user, outside_code=outside_code
+    ).routines == ["boxes::plane_fill"]
+
+
+def test_generic_name_joins_bindings_of_parent_types():
+    source = dedent("""\
+        module work
+          implicit none
+          type :: base
+          contains
+            procedure, nopass :: put_one
+            generic :: put => put_one
+          end type
+          type, extends(base) :: child
+          contains
+            procedure, nopass :: put_two
+            generic :: put => put_two
+          end type
+        contains
+          subroutine put_one(n)
+            integer :: n
+          end subroutine
+          subroutine put_two(x)
+            real :: x
+          end subroutine
+          subroutine step(c)
+            type(child) :: c
+            call c%put(1)
+          end subroutine
+        end module
+        """)
+    assert resolve_in("work::step", source).routines == [
+        "work::put_one",
+        "work::put_two",
+    ]
+
+
 @pytest.mark.parametrize(
     ("binding", "dummies", "actual", "passed"),
     [

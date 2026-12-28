@@ -39,6 +39,7 @@ from compiler.frontend.resolver import (
 )
 from compiler.frontend.syntax import (
     declares_routine_pointers,
+    find_header,
     find_kind_selector,
     find_parent_begun_by,
     find_parent_of_kind,
@@ -49,6 +50,7 @@ from compiler.frontend.syntax import (
     get_keyword_argument,
     get_literal_kind,
     get_module_name,
+    get_parent,
     get_reference_name,
     get_result_name,
     kind_of,
@@ -61,6 +63,7 @@ from compiler.frontend.syntax import (
     read_generic_binding,
     read_specific_binding,
     require_part,
+    walk_ancestors,
 )
 from compiler.frontend.uses import UseStatement, read_use_statement
 from compiler.resident.openmp_directives import list_threadprivate_names
@@ -68,6 +71,7 @@ from compiler.resident.routines import (
     Declaration,
     Routine,
     collect_escaping_names,
+    is_unit,
     list_dummy_names,
     list_names_in,
     list_written_in,
@@ -1367,6 +1371,34 @@ class VisibleNames:
     def enter_declaring(self, origin: Declared) -> VisibleNames:
         """Look up names where a declaration gets its meaning."""
         return self.enter(self.modules.resolver.find_declaring_node(origin))
+
+    def enter_declaration(self, origin: Declared) -> VisibleNames:
+        """
+        Look up names where the declaration of a variable is written.
+
+        That is where it gets its meaning, except in the body of ``module
+        procedure run``: an interface declares its dummy arguments and result,
+        and the body may give their type names another meaning.
+        """
+        declaring = self.enter_declaring(origin)
+        node = declaring.list_scopes()[0]
+        header = find_header(node)
+
+        # The body shares the **Header** with the interface that holds it.
+        if header is None or (interface := get_parent(header)) is node:
+            return declaring
+
+        inherited = {*list_dummy_names(node)}
+        if kind_of(header) == "Function_Stmt":
+            inherited.add(get_result_name(header))
+        if interface is None or origin.name not in inherited:
+            return declaring
+
+        unit = next(filter(is_unit, walk_ancestors(interface)))
+        host = declaring.enter(unit)
+        return VisibleNames(
+            (interface, *host.chain), host.qualified, self.modules
+        )
 
     def enter(self, node: Base) -> VisibleNames:
         """Look up names from an enclosing scope or a module."""

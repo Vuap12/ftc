@@ -164,15 +164,6 @@ class ObjectType(NamedTuple):
         )
 
 
-class _TypeMeaning(NamedTuple):
-    """The definitions in the sources that a type name may mean."""
-
-    candidates: tuple[SourceType, ...]
-
-    # Whether it can mean nothing else than the one candidate.
-    certain: bool
-
-
 class SourceTypes:
     """The derived types of the sources, each by its definition."""
 
@@ -183,33 +174,35 @@ class SourceTypes:
             if each.derived.parent is None:
                 continue
 
-            meaning = self._find_meaning(each.derived.parent, each.lookup)
-            if meaning.certain:
-                (each.parent,) = meaning.candidates
+            each.parent = self._find_type(each.derived.parent, each.lookup)
 
-            # An uncertain parent may still make this type an extension.
-            for candidate in meaning.candidates:
-                candidate.extensions.append(each)
+            # A module that no source holds may bring any type of the sources,
+            # so an unknown parent may be each of them.
+            for parent in self if each.parent is None else (each.parent,):
+                parent.extensions.append(each)
 
     def __iter__(self) -> Iterator[SourceType]:
         return iter(self._types.values())
 
-    def _find_meaning(self, name: str, lookup: VisibleNames) -> _TypeMeaning:
-        """Find what a type name means to a scope."""
-        origins = lookup.find_origins(name, type_name=True)
-        if origins is None:
-            return _TypeMeaning((), certain=False)
+    def _find_type(self, name: str, lookup: VisibleNames) -> SourceType | None:
+        """
+        Find the type that a name means to a scope.
 
-        candidates: list[SourceType] = []
-        for found in origins.declared:
-            defined = lookup.modules.read_declaring(found).types.get(found.name)
-            if defined is not None and id(defined.definition) in self._types:
-                candidates.append(self._types[id(defined.definition)])
-        return _TypeMeaning(
-            tuple(candidates),
-            certain=len(candidates) == len(origins.declared) == 1
-            and not origins.outside_names
-            and not origins.intrinsic_names,
+        Returns None where the sources do not show it, or show several.
+        """
+        origins = lookup.find_origins(name, type_name=True)
+        if (
+            origins is None
+            or len(origins.declared) != 1
+            or origins.outside_names
+            or origins.intrinsic_names
+        ):
+            return None
+
+        (found,) = origins.declared
+        derived = lookup.modules.read_declaring(found).types.get(found.name)
+        return (
+            None if derived is None else self._types.get(id(derived.definition))
         )
 
     def read_object_type(
@@ -226,12 +219,12 @@ class SourceTypes:
         if named is None:
             return None
 
-        meaning = self._find_meaning(named[1], lookup)
-        if not meaning.certain:
-            return None
-
-        (found,) = meaning.candidates
-        return ObjectType(found, polymorphic=written.startswith("class("))
+        found = self._find_type(named[1], lookup)
+        return (
+            None
+            if found is None
+            else ObjectType(found, polymorphic=written.startswith("class("))
+        )
 
     def select_component(
         self, object_type: ObjectType, name: str

@@ -1066,7 +1066,7 @@ class Scopes:
 
         return DeclaredStart(
             origin,
-            self.names.look_at(start.at).enter_declaring(origin),
+            self.names.look_at(start.at).enter_declaration(origin),
             start.components,
         )
 

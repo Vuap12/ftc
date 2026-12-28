@@ -133,6 +133,7 @@ types of one name in two scopes stay apart. Keywords then filter the bindings th
 | `self%frame` in an extension of `frame` | Those of `type(frame)` |
 
 The declared type also decides which specific bindings a generic name stands for.
+A type whose parent the sources do not show may extend any of them, so `class(frame)` keeps its bindings too.
 A `PRIVATE` binding stays possible beside one of its name in another module, which GNU Fortran
 lets override it although the standard does not.
 
