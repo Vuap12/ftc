@@ -427,6 +427,83 @@ def test_maximum_of_dummy_called_with_section_is_reduction_on_device(
     ]
 
 
+MASKED_SOURCE = RESIDENT / "section_operations/masked.f90"
+MASKED = MASKED_SOURCE.read_text()
+
+# The assignments that WHERE and FORALL constructs keep, by routine and line.
+MASKED_ASSIGNMENTS = [
+    {
+        "routine": f"masked::{routine}",
+        "line": line,
+        "reason": f"it stands in a {construct} construct, which allows no loop",
+    }
+    for routine, line, construct in (
+        ("where_section", 10, "WHERE"),
+        ("elsewhere_section", 21, "WHERE"),
+        ("elsewhere_section", 23, "WHERE"),
+        ("where_sum", 34, "WHERE"),
+        ("forall_sum", 45, "FORALL"),
+        ("forall_section", 56, "FORALL"),
+        ("forall_where", 68, "WHERE"),
+    )
+]
+
+# The assignments under a block IF and a one-line IF.
+CONDITIONAL_ASSIGNMENTS = [
+    {"routine": f"masked::{routine}", "line": line, "loops": ["assignment"]}
+    for routine, line in (("if_construct", 109), ("if_statement", 119))
+]
+
+
+def test_where_and_forall_constructs_keep_their_assignments(tmp_path):
+    text, records = lower_section_operations(MASKED, ["masked::*"])
+    assert records == MASKED_ASSIGNMENTS + CONDITIONAL_ASSIGNMENTS
+
+    # Neither a loop nor a declaration is added.
+    # One-line forms and whole sections stay too, without a record.
+    for routine in (
+        "where_section",
+        "elsewhere_section",
+        "where_sum",
+        "forall_sum",
+        "forall_section",
+        "forall_where",
+        "where_statement",
+        "forall_statement",
+        "where_whole",
+    ):
+        assert read_routine_text(text, routine) == read_routine_text(
+            MASKED, routine
+        )
+
+    # The same section under an IF becomes its loop.
+    for number, routine in enumerate(("if_construct", "if_statement"), 1):
+        variable = f"fort_aop{number}_1"
+        assert f"""\
+      if (b(1, j) > 0) then
+        do {variable} = 1, n
+          a({variable}, j) = b({variable}, j)
+        end do
+      end if
+""" in read_routine_text(text, routine)
+
+    before, after = run_before_and_after(
+        tmp_path,
+        MASKED,
+        RESIDENT / "section_operations/masked_main.f90",
+        text,
+    )
+    assert after == before
+
+
+def test_preparation_completes_with_where_and_forall_constructs(tmp_path):
+    prepared, _ = prepare_sources(tmp_path, (MASKED_SOURCE,), ("masked::*",))
+    assert prepared["section_operations"] == [
+        {**record, "source": str(MASKED_SOURCE)}
+        for record in MASKED_ASSIGNMENTS + CONDITIONAL_ASSIGNMENTS
+    ]
+
+
 PLANE = RESIDENT / "section_operations/plane.f90"
 
 MAIN = RESIDENT / "section_operations/main.f90"

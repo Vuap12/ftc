@@ -151,6 +151,7 @@ Inside loops, a section adds a dimension. Small fixed extents can snapshot the r
 Supported operations include `SUM`, `MAXVAL` and `MINVAL` with optional `MASK`, `DOT_PRODUCT`, `COUNT`,
 `ANY`, `ALL` and `SPREAD` along a constant dimension.
 **FTC rewrites REAL `MAXVAL` and `MINVAL` only outside Nests.** Calls in the loop can prevent this rewrite.
+Assignments in `WHERE` and `FORALL` constructs stay as written, since Fortran allows no loop there.
 
 ### Scratch storage
 

@@ -85,7 +85,7 @@ from compiler.resident.routines import (
     normalize,
     read_line_span,
 )
-from compiler.scopes.resident_syntax import is_whole_axis
+from compiler.scopes.resident_syntax import MANY_ASSIGNING, is_whole_axis
 
 from .forms import Form, parse_strict_form
 from .names import (
@@ -1726,6 +1726,23 @@ def _is_in_nest(node: Base, top: Base) -> bool:
     )
 
 
+def _require_loops_allowed(node: Base, top: Base) -> None:
+    """
+    Raise ``Unchanged`` for a statement in a WHERE or FORALL below ``top``.
+
+    Fortran allows no loop there.
+    """
+    for above in takewhile(
+        lambda above: above is not top, walk_ancestors(node)
+    ):
+        kind = kind_of(above)
+        if kind in MANY_ASSIGNING:
+            name = kind.partition("_")[0].upper()
+            raise Unchanged(
+                f"it stands in a {name} construct, which allows no loop"
+            )
+
+
 def lower_section_operations(
     text: str, routines: RoutinePatterns, sources: Sequence[str] = ()
 ) -> tuple[str, list[SectionOperationRecord]]:
@@ -1765,7 +1782,8 @@ def lower_section_operations(
     ALL, and a SUM or DOT_PRODUCT of integers), a ``!$fort reduction`` line
     before the nest says so; the order of a sum of reals is the source's to
     leave free. An array assignment there is ``lower_array_statements``'s,
-    and a loop that calls a routine is host code.
+    and a loop that calls a routine is host code. WHERE and FORALL constructs
+    allow no loop, so their assignments stay.
 
     Only the selected routines of the source ``text`` are rewritten:
     ``routines`` are ``module::name`` values or globs, as in a selection.
@@ -1822,13 +1840,14 @@ def lower_section_operations(
                     indent + (INDENT if condition is not None else ""),
                     nested,
                 )
-                if written is not None and (
-                    getattr(node.item, "label", None) is not None
-                    or shares_lines(lines[first - 1 : last])
-                ):
-                    raise Unchanged(
-                        "it is labelled or shares its line with another statement"
-                    )
+                if written is not None:
+                    _require_loops_allowed(node, execution)
+                    if getattr(
+                        node.item, "label", None
+                    ) is not None or shares_lines(lines[first - 1 : last]):
+                        raise Unchanged(
+                            "it is labelled or shares its line with another statement"
+                        )
             except Unchanged as reason:
                 # The numbers that the statement took are free again.
                 # It is recorded only where it holds such an operation.
