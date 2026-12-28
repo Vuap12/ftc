@@ -495,6 +495,13 @@ def write_assignment_bindings(
         generic{access} :: assignment(=){arrow}add_to""")
 
 
+def write_assignment(target, rhs, explicit_call):
+    """Write the assignment or its equivalent call."""
+    if explicit_call:
+        return f"call add_to({target}, {rhs})"
+    return f"{target} = {rhs}"
+
+
 def check_access_in_add_to(host, access, value):
     """Only add_to performs the handover before reading l%c."""
     caller, callee = host.split("subroutineadd_to(l,r)")
@@ -553,11 +560,7 @@ class Assignment(NamedTuple):
 def test_defined_assignment_leaves_access_to_callee(
     tmp_path, case, explicit_call, target, arrow
 ):
-    statement = (
-        f"call add_to({target}, {case.rhs})"
-        if explicit_call
-        else f"{target} = {case.rhs}"
-    )
+    statement = write_assignment(target, case.rhs, explicit_call)
     interface = "" if arrow else write_assignment_interface("add_to")
     bindings = write_assignment_bindings(arrow) if arrow else ""
     left = "class(holder)" if arrow else "type(holder)"
@@ -818,7 +821,7 @@ def test_parent_component_access(tmp_path, statement, access, name):
     host = extract_host_code(
         prepare_step(tmp_path, statement, array="ext%c", extra=EXTENSION)
     )
-    assert host.index(access(name)) < host.index(statement.replace(" ", ""))
+    check_access_before(host, statement, name, access)
     if access != release:
         assert release("ext%c") not in host
         assert release("ext%holder%c") not in host
@@ -943,7 +946,7 @@ def test_assignment_reads_through_receiver(tmp_path, target, component):
 @pytest.mark.parametrize("rhs", ["other", "ext_other"])
 @pytest.mark.parametrize("explicit_call", [False, True])
 def test_assignment_of_extended_type(tmp_path, rhs, explicit_call):
-    statement = f"call add_to(ext, {rhs})" if explicit_call else f"ext = {rhs}"
+    statement = write_assignment("ext", rhs, explicit_call)
     routine = write_add_to("class(holder)", "class(holder)")
     extra = dedent(f"""\
         {EXTENSION}
@@ -1250,6 +1253,11 @@ def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
         "values(:)",
         "values(idx)",
         "values([1, 2])",
+        "values(3 - idx)",
+        "values(abs(idx))",
+        "values(pack(idx, idx > 0))",
+        "values(indices())",
+        "merge(other, other, idx > 0)",
         "merge(values, values, n > 1)",
         "merge(mask=n > 1, fsource=values, tsource=values)",
     ],
@@ -1262,10 +1270,13 @@ def test_array_expression_selects_defined_assignment(
         type(holder) :: values(2)
         integer :: idx(2) = [1, 2]
         {write_assignment_interface("add_to")}""")
-    routine = write_add_to(
-        "type(holder)", "type(holder), dimension(:)", "r(1)%c"
-    )
-    statement = f"call add_to(obj, {rhs})" if explicit_call else f"obj = {rhs}"
+    routine = dedent(f"""\
+        {write_add_to("type(holder)", "type(holder), dimension(:)", "r(1)%c")}
+        function indices() result(res)
+          integer :: res(2)
+          res = [1, 2]
+        end function""")
+    statement = write_assignment("obj", rhs, explicit_call)
     host = extract_host_code(
         prepare_step(
             tmp_path, statement, array="obj%c", extra=extra, routines=routine

@@ -50,6 +50,7 @@ from compiler.frontend.syntax import (
     get_keyword,
     get_literal_kind,
     get_operator,
+    get_reference_name,
     get_result_name,
     get_routine_interface,
     get_routine_name,
@@ -79,6 +80,7 @@ from compiler.resident.associations import Scopes, calls_function
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
     DERIVED_TYPE,
+    ELEMENTAL,
     Entity,
     Modules,
     Names,
@@ -1773,11 +1775,40 @@ def excludes_scalar_object(
     operand: Base, scopes: Scopes, is_array: Callable[[Base], bool]
 ) -> bool:
     """Tell whether the value cannot be a scalar of derived type."""
+
+    def has_array_rank(argument: Base) -> bool:
+        """A vector subscript or array mask need not have a known kind."""
+        argument = unwrap_parentheses(argument)
+        typed = _read_operand_type(argument, argument, scopes)
+        if typed is not None:
+            return typed.rank > 0
+        if kind_of(argument) == "Intrinsic_Function_Reference":
+            name = str(get_designator(argument)).lower()
+            if means_intrinsic(name, argument, scopes):
+                return name == "pack" or (
+                    name in ELEMENTAL
+                    and any(
+                        has_array_rank(get_actual_value(item))
+                        for item in list_actual_arguments(argument)
+                    )
+                )
+        return is_array(argument)
+
     value = unwrap_parentheses(operand)
     if kind_of(value) == "Array_Constructor":
         return True
     if _read_operand_type(value, value, scopes) is not None:
         return True
+    if kind_of(value) == "Part_Ref":
+        array = _find_declaration(get_reference_name(value), value, scopes)
+        return bool(
+            array
+            and _read_rank(array.declaration)
+            and any(
+                kind_of(index) == "Subscript_Triplet" or has_array_rank(index)
+                for index in list_subscripts(value)
+            )
+        )
     if kind_of(value) != "Intrinsic_Function_Reference":
         return False
 
@@ -1791,7 +1822,7 @@ def excludes_scalar_object(
     # produce a scalar of derived type.
     if name == "merge":
         return any(
-            is_array(argument)
+            has_array_rank(argument)
             or (
                 dummy in {"tsource", "fsource"}
                 and excludes_scalar_object(argument, scopes, is_array)

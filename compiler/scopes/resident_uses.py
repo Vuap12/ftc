@@ -809,7 +809,7 @@ class _ArrayUses:
             scopes = self.facts.get_call_model().scopes[self.routine.qualified]
 
             def is_array(argument: Base) -> bool:
-                """Any array argument gives an elemental MERGE array rank."""
+                """Use declared types, including results of source functions."""
                 actual = self._find_operand_type(argument)
                 return actual is not None and actual.rank > 0
 

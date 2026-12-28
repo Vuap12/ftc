@@ -23,6 +23,7 @@ class AssignmentReceiver(NamedTuple):
     # Identity of the Derived_Type_Def, which may extend the type that
     # declares the specific Routine.
     owner: int
+
     dummy: str
 
 
