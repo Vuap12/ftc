@@ -260,6 +260,14 @@ def test_malformed_statements_fail_parsing(statement):
         parse_fortran(source)
 
 
+def check_rank_rejection(tmp_path, prepared):
+    """Check that the only Nest stays on the host with a reason."""
+    assert prepared["selection"]["entries"] == 0
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]
+    check_prepared_fortran(tmp_path, prepared)
+
+
 @pytest.mark.parametrize("alias", ["v", "resident"])
 def test_rank_dependent_branch_keeps_entire_nest_on_host(tmp_path, alias):
     source = dedent(f"""\
@@ -284,10 +292,7 @@ def test_rank_dependent_branch_keeps_entire_nest_on_host(tmp_path, alias):
         end module
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    assert prepared["selection"]["entries"] == 0
-    (rejected,) = prepared["selection"]["rejected"]
-    assert "assumed-rank" in rejected["reason"]
-    check_prepared_fortran(tmp_path, prepared)
+    check_rank_rejection(tmp_path, prepared)
 
 
 @pytest.mark.parametrize("function", ["resident", "amount"])
@@ -315,10 +320,30 @@ def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
         end module
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    assert prepared["selection"]["entries"] == 0
-    (rejected,) = prepared["selection"]["rejected"]
-    assert "assumed-rank" in rejected["reason"]
-    check_prepared_fortran(tmp_path, prepared)
+    check_rank_rejection(tmp_path, prepared)
+
+
+@pytest.mark.parametrize("target", ["v(i)", "a(i)"])
+def test_pure_routine_keeps_rank_access_at_caller(tmp_path, target):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        pure subroutine fill(x, a)
+          real, intent(inout) :: x(..), a(:)
+          integer :: i
+          select rank (v => x)
+          rank (1)
+            do i = 1, size(v)
+              {target} = v(i) + 1
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert "use fort_resident_application" not in texts["m.f90"].lower()
+    check_rank_rejection(tmp_path, prepared)
 
 
 def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):

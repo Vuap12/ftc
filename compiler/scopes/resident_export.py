@@ -549,6 +549,14 @@ class _RoutineScan:
         Which of them count is decided where the selected and the kept arrays
         are known.
         """
+        if self.routine.qualified not in self.asking:
+            # The caller handles all Host access for a PURE Routine.
+            return {
+                "arrays": [],
+                "calls": [],
+                **build_statement_form(nodes, conditional_access=False),
+            }
+
         uses = self._collect_array_uses(nodes)
         records = [
             record
@@ -832,6 +840,13 @@ class _SelectedRoutine(_RoutineScan):
             return
 
         group = self._make_candidate(nodes, sequence, outer)
+        if self.routine.qualified not in self.asking:
+            self._record_rejection(
+                group,
+                "PURE Routine with assumed-rank data requires host execution",
+            )
+            return
+
         if len(group.loops) > 1:
             self.setting.groups.setdefault(
                 _GroupKey(self.routine.qualified, group.first, group.last),

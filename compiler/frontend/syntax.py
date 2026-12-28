@@ -1861,6 +1861,7 @@ def get_array_specs(statement: Base) -> dict[str, Base | None]:
 ARRAY_ATTRIBUTES = frozenset(
     {"Dimension_Stmt", "Target_Stmt", "Allocatable_Stmt", "Pointer_Stmt"}
 )
+
 _DUMMY_ATTRIBUTES = frozenset(
     {
         "Asynchronous_Stmt",

@@ -903,6 +903,7 @@ def build_host_routine_records(
             "outside": outside,
             "inside": inside,
         }
+
         # No actual argument gives the caller a handle for data that
         # an internal Routine reaches through host association.
         host_scope = routine.scope.parent
