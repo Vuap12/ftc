@@ -832,6 +832,18 @@ def prepare_column_entry(tmp_path, source):
     return prepared
 
 
+def compare_columns(tmp_path, source, rewritten):
+    """Compare every element of the three columns before and after lowering."""
+    before, after = run_before_and_after(
+        tmp_path,
+        source,
+        RESIDENT / "section_operations/columns_main.f90",
+        rewritten,
+    )
+    assert after == before
+    return list(map(int, after))
+
+
 @pytest.mark.parametrize(
     ("statement", "loops", "first_column"),
     [
@@ -875,19 +887,23 @@ def test_section_assignment_with_reduction_becomes_one_entry(
     ]
 
     text, _ = lower_section_operations(source, ["columns::step"])
-    before, after = run_before_and_after(
-        tmp_path, source, RESIDENT / "section_operations/columns_main.f90", text
-    )
-    assert after == before
-    assert list(map(int, after[:3])) == first_column
+    assert compare_columns(tmp_path, source, text)[:3] == first_column
 
 
 @pytest.mark.parametrize(
     ("statement", "reason"),
     [
         (
+            "a(a(1, j):n, j) = b(:, j) + sum(a(:, j))",
+            "it reads scalar elements of a while assigning to it",
+        ),
+        (
             "a(2:n, j) = sum(b(:, j)) + a(1:n-1, j)",
             "it reads other elements of a than it assigns",
+        ),
+        (
+            "a(1:n, j) = b(1:n+0_missing, j) * sum(b(:, j))",
+            "missing is not declared in the project's sources with all its attributes",
         ),
         (
             "a(1:n, j) = sum(b(:, j)) + b(1:missing, j)",
@@ -953,7 +969,23 @@ def test_column_reduction_preserves_names_from_module(tmp_path):
     assert records == [
         {"routine": "columns::step", "line": 10, "loops": ["sum", "assignment"]}
     ]
-    before, after = run_before_and_after(
-        tmp_path, source, RESIDENT / "section_operations/columns_main.f90", text
+    compare_columns(tmp_path, source, text)
+
+
+def test_column_reduction_preserves_names_imported_from_another_file(tmp_path):
+    kinds = dedent("""\
+        module kinds
+          integer, parameter :: fort_aop1 = 4, fort_aop3_1 = 7
+        end module
+        """)
+    source = write_column_source(COLUMN_PRODUCT + " + 1_fort_aop1").replace(
+        "  integer, intent(in)",
+        """\
+  use kinds
+  integer, intent(in)""",
     )
-    assert after == before
+    text, records = lower_section_operations(source, ["columns::step"], [kinds])
+    assert records == [
+        {"routine": "columns::step", "line": 10, "loops": ["sum", "assignment"]}
+    ]
+    compare_columns(tmp_path, kinds + source, kinds + text)

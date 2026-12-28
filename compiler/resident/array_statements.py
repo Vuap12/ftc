@@ -56,13 +56,16 @@ from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import map_actual_arguments
+from compiler.frontend.resolver import list_whole_uses
 from compiler.frontend.syntax import (
+    get_literal_kind,
     get_reference_name,
     kind_of,
     list_actual_arguments,
     list_children,
     parse_alone,
     walk_ancestors,
+    walk_nodes,
     walk_parent_pairs,
 )
 from compiler.resident.editing import (
@@ -84,6 +87,7 @@ from compiler.resident.routines import (
     Rewrite,
     RoutinePatterns,
     collapse_blanks,
+    list_referenced_names,
     normalize,
     read_line_span,
 )
@@ -454,13 +458,16 @@ def write_nest(
 
     # An element of the target, read anywhere in the value or the mask, a
     # subscript included, would be read after the nest has changed it.
+    # A combined assignment can also reread its own lower bound to find
+    # the matching source element, as in a(a(1):n) = b(:) + sum(a).
+    subscripts = target.items[1] if reductions and kind == "Part_Ref" else None
     if name in scalar_arrays or any(
         str(reference.items[0]).lower() == name
         and not any(
             kind_of(item) == "Subscript_Triplet"
             for item in list_subscripts(reference)
         )
-        for part in (value, mask)
+        for part in (value, mask, subscripts)
         if part is not None
         for reference in walk(part, Fortran2003.Part_Ref)
     ):
@@ -1647,7 +1654,7 @@ def _list_outermost_reductions(value: Base) -> list[Base]:
     ]
 
 
-def _list_section_numbers(tree: Base) -> set[int]:
+def _list_section_numbers(source_names: Iterable[str]) -> set[int]:
     """
     Reserve the numbers of source names like fort_aop1 and fort_aop1_1.
 
@@ -1657,9 +1664,27 @@ def _list_section_numbers(tree: Base) -> set[int]:
     pattern = re.compile(rf"{Prefix.SECTION_LOOP}(\d+)(?:_\d+)?", re.IGNORECASE)
     return {
         int(match[1])
-        for name in walk(tree, Fortran2003.Name)
-        if (match := pattern.fullmatch(str(name)))
+        for name in source_names
+        if (match := pattern.fullmatch(name))
     }
+
+
+def _check_section_bounds(statement: Base, names: Names) -> None:
+    """
+    Check names in the original bounds before combining the loops.
+
+    A loop can drop a bound, as in b(1:m) assigned to a(1:n). Check m even
+    when only n will appear in the loop. A literal like 1_wp also names wp.
+    """
+    for triplet in walk(statement, Fortran2003.Subscript_Triplet):
+        other = collect_other_names(triplet)
+        for node in walk_nodes(triplet):
+            if kind_of(node) == "Name" and id(node) not in other:
+                names.read_rank(str(node))
+
+            kind = get_literal_kind(node)
+            if kind is not None and not kind.isdigit():
+                names.read_rank(kind)
 
 
 def _write_section_statement(
@@ -1756,14 +1781,8 @@ def _write_section_statement(
         )
     ]
     if partial and _runs_long(partial, names):
-        # The loops can drop a bound, as in b(1:m) assigned to a(1:n).
-        # Check the source bounds before combining the loops.
         if reductions:
-            for triplet in walk(statement, Fortran2003.Subscript_Triplet):
-                other = collect_other_names(triplet)
-                for name in walk(triplet, Fortran2003.Name):
-                    if id(name) not in other:
-                        names.read_rank(str(name))
+            _check_section_bounds(statement, names)
 
         skip_reserved()
         try:
@@ -1890,10 +1909,17 @@ def lower_section_operations(
     lines, edits = rewrite.lines, rewrite.edits
     records: list[SectionOperationRecord] = []
     numbers = Numbered(Prefix.SECTION_LOOP)
-    reserved = _list_section_numbers(rewrite.tree)
+    reserved = _list_section_numbers(list_referenced_names(rewrite.tree))
     modules = Modules.read(text, sources)
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
+
+        # A USE without ONLY can bring names absent from the source text.
+        imports = modules.resolver.find_scope_names(scope.node).imports
+        for module in list_whole_uses(imports):
+            reserved.update(
+                _list_section_numbers(modules.resolver.list_offered(module))
+            )
 
         # The statements outside every nest, by their ids.
         # Those in WHERE and FORALL constructs are kept apart.
