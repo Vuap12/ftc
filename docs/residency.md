@@ -182,6 +182,10 @@ For example, after `p => work`, a binding of `work(x)` also requires `TARGET` on
 argument of the interface of `p`. If `p => z` gives the same pointer an external Routine with only
 an implicit interface, preparation reports the conflict. Give `z` an explicit interface that can agree.
 
+FTC leaves external `BIND(C)` interface bodies unchanged. It can match a local implementation by its
+binding label. If FTC cannot evaluate a label expression, it preserves the interface and reports a
+conflict if the interface needs a new `TARGET`. A literal label makes the match explicit.
+
 ### Array copies
 
 A noncontiguous actual passed to a `CONTIGUOUS`, explicit-shape or assumed-size dummy may be packed.

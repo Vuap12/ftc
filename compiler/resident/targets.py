@@ -38,9 +38,9 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_attributes,
-    list_children,
     list_declared_names,
     list_operands,
+    list_parts,
     list_reference_parts,
     read_base_name,
     walk_ancestors,
@@ -284,7 +284,7 @@ class _Targets:
             )
 
     def index_scope(self, lookup: VisibleNames) -> None:
-        scope = lookup.list_scopes()[0]
+        scope = lookup.innermost
         self.scopes[id(scope)] = lookup
         for body, header in list_interface_bodies(scope):
             name = get_routine_name(header)
@@ -436,7 +436,7 @@ class _Targets:
         """Resolve initializers once their targets are known."""
         initializers: list[_Initializer] = []
         for lookup in self.scopes.values():
-            scope = lookup.list_scopes()[0]
+            scope = lookup.innermost
             for statement in list_specification_statements(scope):
                 if kind_of(statement) != "Procedure_Declaration_Stmt":
                     continue
@@ -495,7 +495,7 @@ class _Targets:
         self, lookup: VisibleNames, name: str, derived: DerivedType
     ) -> None:
         """Index components and bindings in the scope that defines a type."""
-        scope = lookup.list_scopes()[0]
+        scope = lookup.innermost
         key = ScopedName(id(scope), name)
         if derived.parent:
             parent = self.resolve(lookup, derived.parent, type_name=True)
@@ -544,7 +544,7 @@ class _Targets:
     def match_overrides(self) -> None:
         """Match a binding to the nearest ancestor that declares it."""
         for lookup in self.scopes.values():
-            scope = lookup.list_scopes()[0]
+            scope = lookup.innermost
             for name, derived in self.model.modules.read_scope(
                 scope
             ).types.items():
@@ -783,7 +783,7 @@ class _Targets:
         if not self.bindings:
             return
         for lookup in self.scopes.values():
-            scope = lookup.list_scopes()[0]
+            scope = lookup.innermost
             for statement in list_specification_statements(scope):
                 if kind_of(statement) not in {
                     "Type_Declaration_Stmt",
@@ -952,7 +952,7 @@ class _Targets:
             owner = self.scopes[dummy.scope]
             self.required[dummy] = _Binding(
                 f"{owner.qualified}({dummy.name})",
-                read_header(owner.list_scopes()[0]),
+                read_header(owner.innermost),
             )
 
     def forward_interface(
@@ -1246,9 +1246,8 @@ class _Targets:
     def read_body(self, scopes: Scopes) -> None:
         for part in list_specifications(scopes.routine.node):
             self.read_calls(scopes, part)
-        for execution in list_children(scopes.routine.node):
-            if kind_of(execution) == "Execution_Part":
-                self.read_execution(scopes, execution)
+        for execution in list_parts(scopes.routine.node, "Execution_Part"):
+            self.read_execution(scopes, execution)
 
     def read_execution(self, scopes: Scopes, execution: Base) -> None:
         for node in walk(execution):
@@ -1300,8 +1299,8 @@ class _Targets:
                 if before is None:
                     continue
                 self.record_pointer_conflicts(
-                    self.scopes[scope].list_scopes()[0],
-                    other.scopes[before].list_scopes()[0],
+                    self.scopes[scope].innermost,
+                    other.scopes[before].innermost,
                 )
                 for name in self.dummies[scope] & other.dummies[before]:
                     self.connect_dummies(

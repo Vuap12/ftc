@@ -674,11 +674,14 @@ def walk_nodes(node: NodeOrSequence) -> Iterator[Base]:
             yield from walk_nodes(child)
 
 
+def list_parts(node: NodeOrSequence | None, name: str) -> Iterator[Base]:
+    """List all children of a kind, even after a statement function."""
+    return (child for child in list_children(node) if kind_of(child) == name)
+
+
 def find_part(node: NodeOrSequence | None, name: str) -> Base | None:
     """Find the first child of the given kind, or None."""
-    return next(
-        (child for child in list_children(node) if kind_of(child) == name), None
-    )
+    return next(list_parts(node, name), None)
 
 
 def require_part(node: Base, name: str) -> Base:

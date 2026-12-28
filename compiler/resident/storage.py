@@ -27,7 +27,11 @@ from typing import NamedTuple
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import SHAPING, list_scope_statements
+from compiler.frontend.resolver import (
+    SHAPING,
+    list_entries,
+    list_scope_statements,
+)
 from compiler.frontend.syntax import (
     Separate_Module_Subprogram,
     find_header,
@@ -741,9 +745,8 @@ def collect_dummy_names(scope: Base) -> set[str]:
         return set()
 
     found = set(list_dummy_names(scope))
-    for statement in list_scope_statements(scope):
-        if kind_of(statement) == "Entry_Stmt":
-            found.update(get_entry_names(statement).dummy_arguments)
+    for statement in list_entries(scope):
+        found.update(get_entry_names(statement).dummy_arguments)
     return found
 
 

@@ -36,6 +36,7 @@ from compiler.frontend.resolver import (
     Unknown,
     list_brought_from,
     list_listed_names,
+    list_specification_statements,
 )
 from compiler.frontend.syntax import (
     declares_routine_pointers,
@@ -59,6 +60,7 @@ from compiler.frontend.syntax import (
     list_entity_names,
     list_equivalence_objects,
     list_equivalence_sets,
+    list_parts,
     read_generic_binding,
     read_specific_binding,
     require_part,
@@ -545,7 +547,7 @@ def _read_elsewhere(node: Base) -> dict[str, dict[str, Base | None]]:
     The name of a COMMON block names no variable.
     """
     found: dict[str, dict[str, Base | None]] = {}
-    for statement in list_children(find_part(node, "Specification_Part")):
+    for statement in list_specification_statements(node):
         kind = kind_of(statement)
         if kind in SHAPING:
             given = get_array_specs(statement)
@@ -612,7 +614,7 @@ def read_derived_types(node: Base) -> dict[str, DerivedType]:
     They are those its specifications define.
     """
     found: dict[str, DerivedType] = {}
-    for definition in list_children(find_part(node, "Specification_Part")):
+    for definition in list_specification_statements(node):
         if kind_of(definition) != "Derived_Type_Def":
             continue
 
@@ -658,7 +660,7 @@ def _collect_procedure_pointers(node: Base) -> frozenset[str]:
     """
     return frozenset(
         name
-        for statement in list_children(find_part(node, "Specification_Part"))
+        for statement in list_specification_statements(node)
         if declares_routine_pointers(statement)
         for name in list_declared_names(statement)
     )
@@ -686,11 +688,11 @@ def _read_exposures(
         if (match := _EXPOSING_ATTRIBUTE.search(declaration.attributes))
     }
 
-    specification = find_part(node, "Specification_Part")
-    found.update(
-        dict.fromkeys(list_threadprivate_names(specification), "THREADPRIVATE")
-    )
-    for statement in list_children(specification):
+    for part in list_parts(node, "Specification_Part"):
+        found.update(
+            dict.fromkeys(list_threadprivate_names(part), "THREADPRIVATE")
+        )
+    for statement in list_specification_statements(node):
         kind = kind_of(statement)
         if kind == "Common_Stmt":
             # A COMMON member may also be VOLATILE.
@@ -717,7 +719,7 @@ def _read_common_blocks(node: Base) -> dict[str, str]:
     blocks: dict[str, str] = {}
     aliases: dict[str, set[str]] = {}
 
-    for statement in list_children(find_part(node, "Specification_Part")):
+    for statement in list_specification_statements(node):
         if kind_of(statement) == "Common_Stmt":
             for block in list_common_blocks(statement):
                 for item in block.objects:
@@ -748,8 +750,10 @@ def _read_scope(node: Base, names: ScopeNames) -> _Scope:
     elsewhere = _read_elsewhere(node)
     return _Scope(
         saves_all=kind_of(node) == "Main_Program"
-        or find_part(find_part(node, "Specification_Part"), "Save_Stmt")
-        is not None,
+        or any(
+            kind_of(item) == "Save_Stmt"
+            for item in list_specification_statements(node)
+        ),
         declarations=declared,
         variables={
             **dict.fromkeys(names.named),
@@ -1052,8 +1056,7 @@ class Modules:
         bindings of derived types count.
         """
         redefinitions = Redefinitions()
-        specification = find_part(node, "Specification_Part")
-        for item in walk(specification) if specification is not None else ():
+        for item in walk(list(list_parts(node, "Specification_Part"))):
             kind = kind_of(item)
             if kind == "Use_Stmt":
                 statement = read_use_statement(item)
@@ -1266,6 +1269,11 @@ class VisibleNames:
         """Look in a module, or a submodule and its ancestors."""
         return VisibleNames(tuple(chain), read_unit_name(chain[0]), modules)
 
+    @property
+    def innermost(self) -> Base:
+        """The current BLOCK if any, otherwise the routine or unit."""
+        return (self.blocks or self.chain)[0]
+
     def list_scopes(self) -> tuple[Base, ...]:
         """List scopes, innermost first."""
         return self.blocks + self.chain
@@ -1395,7 +1403,8 @@ def list_statement_functions(routine: Routine) -> set[str]:
         get_reference_name(target)
         for node in routine.chain
         if kind_of(node) != "Module"
-        for statement in list_children(find_part(node, "Execution_Part"))
+        for part in list_parts(node, "Execution_Part")
+        for statement in list_children(part)
         if kind_of(statement) == "Assignment_Stmt"
         and kind_of(target := get_assignment_target(statement)) == "Part_Ref"
     }

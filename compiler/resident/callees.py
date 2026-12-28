@@ -75,6 +75,7 @@ from compiler.frontend.syntax import (
     list_declared_names,
     list_entity_names,
     list_operands,
+    list_parts,
     list_prefix_specs,
     list_procedure_statement_names,
     list_reference_parts,
@@ -918,7 +919,8 @@ def list_scope_lookups(
         *(
             scopes.names.look_at(part)
             for scopes in routines
-            for block in walk(find_part(scopes.routine.node, "Execution_Part"))
+            for execution in list_parts(scopes.routine.node, "Execution_Part")
+            for block in walk(execution)
             if kind_of(block) == "Block_Construct"
             if (part := find_part(block, "Specification_Part")) is not None
         ),
@@ -948,8 +950,8 @@ def _read_derived_types(
     finalizes = False
 
     for lookup in lookups:
-        part = find_part(lookup.list_scopes()[0], "Specification_Part")
-        for item in walk(part) if part is not None else ():
+        parts = list_parts(lookup.innermost, "Specification_Part")
+        for item in walk(list(parts)):
             kind = kind_of(item)
             if kind == "Derived_Type_Def":
                 header = require_part(item, "Derived_Type_Stmt")
@@ -1130,7 +1132,8 @@ def _evaluate_selector(text: str, lookup: VisibleNames | None) -> int | None:
             elif isinstance(origin, Declared):
                 owner = lookup.modules.resolver.find_declaring_node(origin)
                 declaring = KindScope(
-                    find_part(owner, "Specification_Part"), integer_literal=True
+                    list(list_specification_statements(owner)),
+                    integer_literal=True,
                 )
                 kinds.values[name] = declaring.evaluate_constant(
                     origin.name, location
@@ -1192,7 +1195,7 @@ def _read_source_label(
             if not isinstance(origin, Declared):
                 return None
             declared = visible.enter_declaring(origin)
-            owner = declared.list_scopes()[0]
+            owner = declared.innermost
             key = ScopedName(id(owner), origin.name)
             if key not in constants:
                 # A cycle leaves the name unknown while it is evaluated.
@@ -1581,7 +1584,8 @@ def resolve_end(scopes: Scopes, routines: SourceRoutines) -> Call:
     routine = scopes.routine
     blocks = [
         block
-        for block in walk(find_part(routine.node, "Execution_Part"))
+        for execution in list_parts(routine.node, "Execution_Part")
+        for block in walk(execution)
         if kind_of(block) == "Block_Construct"
     ]
 
@@ -1748,12 +1752,14 @@ def list_lifetime_and_io_sites(
 ) -> Iterator[Base]:
     """Yield potential finalization and defined I/O sites for Lent storage."""
     routine = scopes.routine
-    part = find_part(routine.node, "Execution_Part")
-    blocks = (node for node in walk(part) if kind_of(node) == "Block_Construct")
+    parts = list(list_parts(routine.node, "Execution_Part"))
+    blocks = (
+        node for node in walk(parts) if kind_of(node) == "Block_Construct"
+    )
     visible = read_redefinitions(scopes, blocks, routines)
     if visible.finalizes:
         yield read_header(routine.node)
-    for node in walk(part):
+    for node in walk(parts):
         if (visible.finalizes and getattr(node, "item", None) is not None) or (
             routines.defines_io and kind_of(node) in TRANSFERRING
         ):
@@ -2450,7 +2456,7 @@ def has_type_mismatch(
     An INTEGER flag excludes a REAL overload, even when both accept a
     callback whose characteristics are unknown. Kinds can be aliases.
     """
-    body = callee.list_scopes()[0]
+    body = callee.innermost
     declared = callee.modules.read_scope(body).variables
     missing = set(dummies) - arguments.keys()
     if missing and missing.difference(_list_optional_names(body)):
@@ -3159,7 +3165,7 @@ def _resolve_generic(
     ``lookup`` looks names up in that scope.
     """
     resolver = lookup.modules.resolver
-    node = lookup.list_scopes()[0]
+    node = lookup.innermost
     found_here = [
         _resolve_name(name, lookup, routines, specific=True)
         for block in list_specification_statements(node)

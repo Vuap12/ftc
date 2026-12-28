@@ -410,8 +410,19 @@ def test_recursive_external_matches_own_interface(tmp_path, use):
 
 
 @pytest.mark.parametrize("position", ["before", "after"])
-def test_statement_function_keeps_pointer_association(tmp_path, position):
-    declaration = "procedure(work_i), pointer :: p"
+@pytest.mark.parametrize("component", [False, True])
+def test_statement_function_keeps_pointer_association(
+    tmp_path, position, component
+):
+    declaration = (
+        dedent("""\
+            type box
+            procedure(work_i), pointer, nopass :: p
+            end type
+            type(box) :: obj""")
+        if component
+        else "procedure(work_i), pointer :: p"
+    )
     module = dedent("""\
         module client
         use api
@@ -422,11 +433,12 @@ def test_statement_function_keeps_pointer_association(tmp_path, position):
         {before}
         twice(z)=2*z
         {after}
-        p => work
+        {pointer} => work
         end subroutine
         end module
         """).format(
         work=WORK,
+        pointer="obj%p" if component else "p",
         before=declaration if position == "before" else "",
         after=declaration if position == "after" else "",
     )
@@ -1463,8 +1475,9 @@ def test_c_implementation_must_match_pointer_interface(
 
 
 @pytest.mark.parametrize("optional", [False, True])
+@pytest.mark.parametrize("split", [False, True])
 def test_generic_call_accepts_separate_dimension_and_optional_callback(
-    tmp_path, optional
+    tmp_path, optional, split
 ):
     module = dedent(f"""\
         module client
@@ -1475,6 +1488,8 @@ def test_generic_call_accepts_separate_dimension_and_optional_callback(
         contains
         subroutine work(x{",cb" if optional else ""})
         integer, intent(in) :: x
+        {"real twice,z" if split else ""}
+        {"twice(z)=2*z" if split else ""}
         dimension :: x(3)
         {"procedure(work_i), optional :: cb" if optional else ""}
         !$fort observe(x)
@@ -1489,7 +1504,9 @@ def test_generic_call_accepts_separate_dimension_and_optional_callback(
         end module
         """)
     _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+        tmp_path,
+        {"api.f90": API, "client.f90": module},
+        ("client::choose" if split else "client::work",),
     )
     assert "TARGET :: y(3)" in texts["client.f90"]
     check_syntax(tmp_path, texts)

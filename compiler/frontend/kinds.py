@@ -21,6 +21,7 @@ from compiler.frontend.resolver import (
     Unknown,
 )
 from compiler.frontend.syntax import (
+    NodeOrSequence,
     find_dimension,
     find_entity_initializer,
     find_kind_selector,
@@ -335,7 +336,7 @@ class KindScope:
 
     def __init__(
         self,
-        specification: Base | None = None,
+        specification: NodeOrSequence | None = None,
         parent: KindScope | None = None,
         *,
         direct: DirectKinds | None = None,
