@@ -57,6 +57,7 @@ from compiler.resident.editing import (
     read_indent,
     wrap_statement,
 )
+from compiler.resident.element_versions import OPENMP_ONLY_LINE
 from compiler.resident.named_constants import NO_CONSTANTS, IntegerConstants
 from compiler.resident.routines import (
     LOOP,
@@ -1030,5 +1031,12 @@ def write_targets(
             )
 
         changes += _declare_targets(scope, bindable)
+
+    # Keep conditional declarations conditional, including split lines.
+    for index, change in enumerate(changes):
+        if OPENMP_ONLY_LINE.match(lines[change.first - 1]):
+            changes[index] = change._replace(
+                lines=["!$ " + line for line in change.lines]
+            )
 
     return "".join(apply_edits(lines, changes, ties_by_text=True))

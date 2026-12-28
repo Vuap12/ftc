@@ -16,19 +16,24 @@ from enum import Enum
 from fnmatch import fnmatchcase
 from typing import Literal, NamedTuple
 
-from fparser.two.Fortran2003 import Data_Ref
-from fparser.two.utils import Base, walk
+from fparser.two.Fortran2003 import Data_Ref, Expr
+from fparser.two.utils import Base, NoMatchError, walk
 
 from compiler.frontend.arguments import (
     Actual,
     list_explicit_dummies,
     pair_actuals,
 )
-from compiler.frontend.kinds import is_double_literal
+from compiler.frontend.kinds import (
+    KindScope,
+    find_imported_kind,
+    is_double_literal,
+)
 from compiler.frontend.openmp import list_directives
 from compiler.frontend.resolver import (
     Declared,
     Resolver,
+    list_specification_statements,
 )
 from compiler.frontend.syntax import (
     INTRINSIC_FUNCTIONS,
@@ -80,6 +85,7 @@ from compiler.frontend.syntax import (
     walk_nodes,
 )
 from compiler.frontend.uses import read_use_statement
+from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.kinds import DEFAULT_KIND, DOUBLE_KIND
 from compiler.resident.associations import Scopes, calls_function
 from compiler.resident.names import (
@@ -92,6 +98,7 @@ from compiler.resident.names import (
     Variable,
     VisibleNames,
     declaration_keeps_value,
+    list_kind_names,
     list_path_parts,
     list_subscripts,
     read_generic_specs,
@@ -579,7 +586,7 @@ def may_mean_intrinsic(
 def _list_interface_scopes(node: Base, name: str) -> Iterator[Base]:
     """Look in the interface body, then in its hosts where IMPORT allows."""
     yield node
-    for statement in _list_specification_statements(node):
+    for statement in list_specification_statements(node):
         if kind_of(statement) != "Import_Stmt":
             continue
         names = list_names_in(statement)
@@ -1007,7 +1014,7 @@ def _list_bound_variables(unit: Base) -> Iterator[Variable]:
     for variable, declared in read_declarations(unit).items():
         if "bind(" in normalize(declared.attributes):
             yield Variable(name, variable)
-    for statement in _list_specification_statements(unit):
+    for statement in list_specification_statements(unit):
         if kind_of(statement) == "Bind_Stmt":
             for variable in list_entity_names(statement):
                 if not variable.startswith("/"):
@@ -1037,6 +1044,38 @@ def is_external_label(label: str | None, routines: SourceRoutines) -> bool:
     )
 
 
+def _evaluate_selector(text: str, lookup: VisibleNames | None) -> int | None:
+    """Evaluate a kind or length in the scope that declares it."""
+    if text.isdigit():
+        return int(text)
+    if lookup is None:
+        return None
+
+    location = SourceLocation(FileLine(lookup.qualified), ())
+    try:
+        expression = parse_alone(Expr, text)
+        kinds = KindScope(integer_literal=True)
+        for name in set(list_kind_names(expression)):
+            origin = find_imported_kind(
+                lookup.find_origins(name), integer_literal=True
+            )
+            if isinstance(origin, int):
+                kinds.values[name] = origin
+            elif isinstance(origin, Declared):
+                owner = lookup.modules.resolver.find_declaring_node(origin)
+                declaring = KindScope(
+                    find_part(owner, "Specification_Part"), integer_literal=True
+                )
+                kinds.values[name] = declaring.evaluate_constant(
+                    origin.name, location
+                )
+            else:
+                return None
+        return kinds.evaluate_constant(expression, location)
+    except (CompilationError, NoMatchError):
+        return None
+
+
 class _CharacterValue(NamedTuple):
     initializer: Base
     length: str
@@ -1052,7 +1091,7 @@ def _find_label_value(owner: Base, name: str) -> _CharacterValue | None:
             if length is None:
                 spec = normalize(declaration.dtype)
                 found = re.fullmatch(
-                    r"character(?:\((?:len=)?(\*|\d+)\)|\*(\d+))?", spec
+                    r"character(?:\((?:len=)?(.+)\)|\*(\d+))?", spec
                 )
                 if found is None:
                     return None
@@ -1061,7 +1100,7 @@ def _find_label_value(owner: Base, name: str) -> _CharacterValue | None:
                 declared = str(length)
             initial = find_entity_initializer(entity)
             if initial is None:
-                for statement in _list_specification_statements(owner):
+                for statement in list_specification_statements(owner):
                     if kind_of(statement) == "Parameter_Stmt":
                         initial = read_constant_definitions(statement).get(name)
                         if initial is not None:
@@ -1095,16 +1134,17 @@ def read_source_label(
                     )
                     if text is None or initial.length == "*":
                         return text
-                    if initial.length.isdigit():
-                        return text[: int(initial.length)]
+                    length = _evaluate_selector(initial.length, declared)
+                    if length is not None:
+                        return text[: max(0, length)]
             return None
-        if (
-            kind_of(value) == "Intrinsic_Function_Reference"
-            and str(get_designator(value)).lower() == "trim"
-        ):
+        if kind_of(value) == "Intrinsic_Function_Reference" and str(
+            get_designator(value)
+        ).lower() in {"trim", "adjustl", "adjustr"}:
             (arg,) = list_actual_arguments(value)
             text = evaluate(get_actual_value(arg), visible, seen)
-            return None if text is None else text.rstrip()
+            # A C binding label has no leading or trailing blanks.
+            return None if text is None else text.strip()
         if kind_of(value) == "Level_3_Expr" and get_operator(value) == "//":
             parts = []
             for part in list_operands(value):
@@ -1479,7 +1519,7 @@ def _may_have_implicit_objects(chain: Iterable[Base]) -> bool:
         kind_of(statement) == "Implicit_Stmt"
         and _IMPLICIT_DERIVED.search(normalize(statement))
         for node in chain
-        for statement in walk(_list_specification_statements(node))
+        for statement in list_specification_statements(node)
     )
 
 
@@ -1875,6 +1915,7 @@ def _read_operand_type(
 class _ReferenceType(NamedTuple):
     dtype: str
     rank: int
+    owner: VisibleNames
 
 
 def _read_reference_type(
@@ -1891,6 +1932,8 @@ def _read_reference_type(
         return None
 
     declared = found.declaration
+    lookup = scopes.names.look_at(at)
+    owner = lookup.enter_declaring(found.origin)
     rank = _read_rank(declared)
     if kind == "Part_Ref":
         rank = _read_selected_rank(operand, rank, at, scopes)
@@ -1899,11 +1942,15 @@ def _read_reference_type(
         if any(kind_of(part) != "Name" for part in parents):
             return None
         for place in range(2, len(path) + 1):
-            component = scopes.find_selected_declaration(path[:place], at)
+            component = scopes.locate_selected(path[:place], at)
             if component is None or rank is None:
                 return None
-            declared = component
-            component_rank = _read_rank(component)
+            declared = component.declaration
+            if component.module:
+                module = lookup.modules.find_module(component.module)
+                if module is not None:
+                    owner = lookup.enter(module)
+            component_rank = _read_rank(declared)
             if place == len(path) and kind_of(last) == "Part_Ref":
                 component_rank = _read_selected_rank(
                     last, component_rank, at, scopes
@@ -1911,7 +1958,7 @@ def _read_reference_type(
             if component_rank is None:
                 return None
             rank += component_rank
-    return None if rank is None else _ReferenceType(declared.dtype, rank)
+    return None if rank is None else _ReferenceType(declared.dtype, rank, owner)
 
 
 def _read_intrinsic_result(
@@ -2026,7 +2073,9 @@ class _IntrinsicType(NamedTuple):
     kind: int | None
 
 
-def _read_intrinsic_type(dtype: str) -> _IntrinsicType | None:
+def _read_intrinsic_type(
+    dtype: str, lookup: VisibleNames | None
+) -> _IntrinsicType | None:
     """Keep the intrinsic type even where its kind is unknown."""
     spec = normalize(dtype)
     if spec.startswith("character"):
@@ -2046,12 +2095,19 @@ def _read_intrinsic_type(dtype: str) -> _IntrinsicType | None:
         return _IntrinsicType(base, size // 2 if base == "complex" else size)
     if match[2] is None:
         return _IntrinsicType(base, DEFAULT_KIND)
-    return _IntrinsicType(base, int(match[2]) if match[2].isdigit() else None)
+    return _IntrinsicType(base, _evaluate_selector(match[2], lookup))
+
+
+class _ActualType(NamedTuple):
+    rank: int
+    intrinsic: _IntrinsicType | None
+    derived: str | None = None
+    owner: VisibleNames | None = None
 
 
 def _read_actual_type(
     value: Base, at: Base, scopes: Scopes
-) -> _ReferenceType | None:
+) -> _ActualType | None:
     """Read the type and rank of a reference or a signed literal."""
     value = unwrap_parentheses(value)
     while kind_of(value) == "Level_2_Unary_Expr":
@@ -2062,21 +2118,33 @@ def _read_actual_type(
         "Real_Literal_Constant": "real",
         "Logical_Literal_Constant": "logical",
         "Char_Literal_Constant": "character",
-        "Complex_Literal_Constant": "complex(unknown)",
+        "Complex_Literal_Constant": "complex",
     }.get(kind_of(value))
     if base is None:
-        return _read_reference_type(value, at, scopes)
-    kind = get_literal_kind(value)
-    if kind is not None:
-        base += f"({kind})"
+        reference = _read_reference_type(value, at, scopes)
+        if reference is None:
+            return None
+        return _ActualType(
+            reference.rank,
+            _read_intrinsic_type(reference.dtype, reference.owner),
+            read_derived_type_name(reference.dtype),
+            reference.owner,
+        )
+    selector = get_literal_kind(value)
+    if selector is not None:
+        kind = _evaluate_selector(selector, scopes.names.look_at(at))
     elif base == "real" and is_double_literal(str(value)):
-        base = "doubleprecision"
-    return _ReferenceType(base, 0)
+        kind = DOUBLE_KIND
+    elif base in {"character", "complex"}:
+        kind = None
+    else:
+        kind = DEFAULT_KIND
+    return _ActualType(0, _IntrinsicType(base, kind))
 
 
 def _list_optional_names(body: Base) -> Iterator[str]:
     """Include attributes on data and callback declarations alike."""
-    for statement in _list_specification_statements(body):
+    for statement in list_specification_statements(body):
         if kind_of(statement) == "Optional_Stmt":
             yield from list_entity_names(statement)
         elif kind_of(statement) in {
@@ -2126,8 +2194,8 @@ def has_type_mismatch(
         if not elemental and _read_rank(dummy) not in {None, given.rank}:
             return True
 
-        wanted = _read_intrinsic_type(dummy.dtype)
-        supplied = _read_intrinsic_type(given.dtype)
+        wanted = _read_intrinsic_type(dummy.dtype, callee)
+        supplied = given.intrinsic
         if wanted and supplied:
             if supplied.base != wanted.base or (
                 supplied.kind is not None
@@ -2138,26 +2206,23 @@ def has_type_mismatch(
             continue
 
         expected_type = read_derived_type_name(dummy.dtype)
-        actual_type = read_derived_type_name(given.dtype)
+        actual_type = given.derived
         if (expected_type and supplied) or (actual_type and wanted):
             return True
         if (
             expected_type
             and actual_type
-            and kind_of(value) == "Name"
+            and given.owner is not None
             and normalize(dummy.dtype).startswith("type(")
         ):
-            found = scopes.find_declaration(str(value).lower(), at)
-            if found is not None:
-                owner = scopes.names.look_at(at).enter_declaring(found)
-                expected = _find_declared_type(callee, expected_type)
-                received = _find_declared_type(owner, actual_type)
-                if (
-                    expected is not None
-                    and received is not None
-                    and received is not expected
-                ):
-                    return True
+            expected = _find_declared_type(callee, expected_type)
+            received = _find_declared_type(given.owner, actual_type)
+            if (
+                expected is not None
+                and received is not None
+                and received is not expected
+            ):
+                return True
     return False
 
 
@@ -2672,7 +2737,7 @@ def _find_routine_declaration(node: Base, name: str) -> Base | None:
     return next(
         (
             statement
-            for statement in _list_specification_statements(node)
+            for statement in list_specification_statements(node)
             if kind_of(statement) == "Procedure_Declaration_Stmt"
             and name in list_declared_names(statement)
         ),
@@ -2820,7 +2885,7 @@ def _resolve_generic(
     node = lookup.list_scopes()[0]
     found_here = [
         _resolve_name(name, lookup, routines, specific=True)
-        for block in _list_specification_statements(node)
+        for block in list_specification_statements(node)
         if kind_of(block) == "Interface_Block"
         and get_generic_name(block) == found.name
         for name in list_specific_names(block)
@@ -2860,17 +2925,12 @@ def _resolve_generic(
     return join_callees(found_here)
 
 
-def _list_specification_statements(node: Base) -> Sequence[Base]:
-    """List the statements of a scope's specification part."""
-    return list_children(find_part(node, "Specification_Part"))
-
-
 def _declares_intrinsic(found: Declared, node: Base) -> bool:
     """Tell whether an INTRINSIC statement of a scope names a name."""
     return any(
         kind_of(statement) == "Intrinsic_Stmt"
         and found.name in list_declared_names(statement)
-        for statement in _list_specification_statements(node)
+        for statement in list_specification_statements(node)
     )
 
 
@@ -2913,7 +2973,7 @@ def _declares_external(
     return any(
         kind_of(statement) == "External_Stmt"
         and found.name in list_declared_names(statement)
-        for statement in _list_specification_statements(node)
+        for statement in list_specification_statements(node)
     )
 
 

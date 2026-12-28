@@ -16,7 +16,7 @@ from compiler.tests.source_paths import RESIDENT
 
 
 def check_syntax(
-    directory, texts, entries=(), *, dependencies=(), compiler=None
+    directory, texts, entries=(), *, dependencies=(), compiler=None, flags=()
 ):
     """Compile the prepared sources with their runtime and Entry interfaces."""
     units = []
@@ -33,6 +33,7 @@ def check_syntax(
     result = subprocess.run(
         [
             compiler or require_fortran(),
+            *flags,
             "-ffree-line-length-none",
             "-fsyntax-only",
             *units,
@@ -899,6 +900,9 @@ class OverloadCase(NamedTuple):
     ("flag", "dummies", "declaration"),
     [
         OverloadCase("item", "flag", "type(beta) :: flag"),
+        OverloadCase("(item)", "flag", "type(beta) :: flag"),
+        OverloadCase("items(1)", "flag", "type(beta) :: flag"),
+        OverloadCase("box%part", "flag", "type(beta) :: flag"),
         OverloadCase("1", "flag", "real :: flag"),
         OverloadCase("1", "flag", "integer*8 :: flag"),
         OverloadCase("1", "flag", "real*8 :: flag"),
@@ -909,6 +913,8 @@ class OverloadCase(NamedTuple):
         OverloadCase("1", "flag,extra", "integer :: flag\nexternal :: extra"),
         OverloadCase("v(1)", "flag", "real :: flag"),
         OverloadCase("1_4", "flag", "integer(8) :: flag"),
+        OverloadCase("1", "flag", "integer(kind(1_8)) :: flag"),
+        OverloadCase("1", "flag", "integer(int64) :: flag"),
         OverloadCase("n", "flag", "integer(8) :: flag"),
         OverloadCase("-1", "flag", "integer :: flag(3)"),
         OverloadCase("v(1)", "flag", "integer :: flag(3)"),
@@ -925,15 +931,19 @@ def test_generic_callback_excludes_known_argument_mismatch(
         {declaration}
         end subroutine""").format(
         dummies=dummies,
-        imports="import quiet_i,beta" if external else "",
+        imports="import quiet_i,beta,int64" if external else "",
         declaration=declaration,
     )
     module = dedent("""\
         module client
         use api, only: work_i
+        use iso_fortran_env, only: int64
         type :: alpha
         end type
         type :: beta
+        end type
+        type :: wrapper
+        type(alpha) :: part
         end type
         abstract interface
         subroutine quiet_i(b)
@@ -952,7 +962,8 @@ def test_generic_callback_excludes_known_argument_mismatch(
         end subroutine
         {implementation}
         subroutine choose(n)
-        type(alpha) :: item
+        type(alpha) :: item,items(1)
+        type(wrapper) :: box
         integer :: n, v(1)
         procedure(quiet_i),pointer :: p
         external :: z
@@ -963,7 +974,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         """).format(
         work=WORK,
         flag=flag,
-        selected="type(alpha)" if flag == "item" else "integer",
+        selected="type(alpha)" if "beta" in declaration else "integer",
         specific=other if external else "module procedure apply_other",
         implementation="" if external else other,
     )
@@ -1005,6 +1016,9 @@ class LabelCase(NamedTuple):
         LabelCase("'lib'", "'lib'", matches=True),
         LabelCase("local_name", "'lib'", matches=True),
         LabelCase("short_name", "'lib'", matches=True),
+        LabelCase("separate_name", "'lib'", matches=True),
+        LabelCase("named_length", "'lib'", matches=True),
+        LabelCase("adjustl('lib')", "'lib'", matches=True),
         LabelCase("'lib'", "trim('other ')", matches=False),
         LabelCase("trim('lib ')", "'other'", matches=False),
         LabelCase("'l'//'ib'", "'lib'", matches=True),
@@ -1019,6 +1033,10 @@ def test_c_implementation_must_match_pointer_interface(
         module m
         character(*), parameter :: local_name='lib'
         character(3), parameter :: short_name='library'
+        integer, parameter :: n=3
+        character(n),parameter :: named_length='lib'
+        character(3) :: separate_name
+        parameter(separate_name='lib')
         interface
         subroutine alias(a) bind(c, name={alias})
         integer, intent(in) :: a(3)
@@ -1215,3 +1233,30 @@ def test_callback_in_constructor_initializer(tmp_path, local):
     # GNU Fortran 15 rejects the original constructor initializer.
     if compiler := shutil.which("gfortran-16"):
         check_syntax(tmp_path, texts, compiler=compiler)
+
+
+@pytest.mark.parametrize("declaration", ["", "!$ "])
+@pytest.mark.parametrize("conditional", ["", "!$ "])
+def test_openmp_lines_forward_bindings_and_match_interfaces(
+    tmp_path, conditional, declaration
+):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine choose(y)
+        {declaration}integer,intent(in)::y(3)
+        {conditional}procedure(work_i),pointer::p
+        {conditional}p => work
+        {conditional}call work(y)
+        end subroutine
+        end module
+        """).format(conditional=conditional, declaration=declaration, work=WORK)
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "m.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
+    assert f"{declaration}INTEGER, INTENT(IN), TARGET :: y(3)" in texts["m.f90"]
+    assert f"{conditional}p => work" in texts["m.f90"]
+    check_syntax(tmp_path, texts, flags=["-fopenmp"])

@@ -444,7 +444,7 @@ def _list_header_names(node: Base) -> Iterator[str]:
         yield get_result_name(header)
 
 
-def _list_specification_statements(node: Base) -> Iterator[Base]:
+def list_specification_statements(node: Base) -> Iterator[Base]:
     """List the statements of a scope's specification part."""
     for statement in list_children(find_part(node, "Specification_Part")):
         # The parser holds PARAMETER, DATA and ENTRY statements among the
@@ -553,7 +553,7 @@ def _read_scope_names(node: Base) -> ScopeNames:
     undecided: set[str] = set()
     listed: set[str] = set()
     namelists: dict[str, frozenset[str]] = {}
-    for statement in _list_specification_statements(node):
+    for statement in list_specification_statements(node):
         kind = kind_of(statement)
         if kind == "Namelist_Stmt":
             for group in list_namelist_groups(statement):
@@ -602,7 +602,7 @@ def _read_scope_names(node: Base) -> ScopeNames:
         generics=frozenset(generics),
         types=frozenset(
             name
-            for statement in _list_specification_statements(node)
+            for statement in list_specification_statements(node)
             if kind_of(statement) == "Derived_Type_Def"
             for name in _list_named_by(statement)
         ),

@@ -48,6 +48,7 @@ from compiler.resident.callees import (
     find_declared_interface,
     find_passed_dummy,
     has_type_mismatch,
+    is_external_label,
     list_calls,
     list_hidden_calls,
     match_arguments,
@@ -346,7 +347,9 @@ class _Targets:
                 self.forbid(
                     body,
                     declaration,
-                    "its external BIND(C) interface must stay unchanged",
+                    "its external BIND(C) interface must stay unchanged"
+                    if is_external_label(label, self.model.routines)
+                    else "FTC cannot identify a local definition for its BIND(C) label",
                 )
         for implementation in implementations:
             if scopes := self.model.scopes.get(implementation):

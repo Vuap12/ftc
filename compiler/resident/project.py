@@ -33,6 +33,7 @@ from compiler.resident.cache_forms import forward_scratch_arrays, join_strips
 from compiler.resident.change_summaries import (
     ChangeSummaries,
     summarize_changes,
+    write_openmp_source,
 )
 from compiler.resident.configure import configure_sources
 from compiler.resident.constant_arrays import fold_constant_arrays
@@ -2566,10 +2567,14 @@ def _write_sources(
         for original, text in texts.items()
     }
 
-    sources = {
-        path: TargetSource(text, parse_fortran(text), name_lines(path, text))
-        for path, (text, _) in expanded.items()
-    }
+    sources = {}
+    for path, (text, _) in expanded.items():
+        # Include calls and pointer assignments that only OpenMP compiles.
+        # Removing the sentinel for analysis keeps original line locations.
+        active = write_openmp_source(text) or text
+        sources[path] = TargetSource(
+            active, parse_fortran(active), name_lines(path, text)
+        )
     required = find_required_targets(
         list(sources.values()), project.selection.outside_code
     )
