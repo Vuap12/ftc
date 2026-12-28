@@ -8,11 +8,13 @@ import os
 import re
 from pathlib import Path
 from textwrap import dedent
+from typing import Any, NamedTuple
 
 import pytest
 
 from compiler.frontend.source_effects import SourceEffects
 from compiler.ir import CompilationError
+from compiler.scopes import resident_compile
 from compiler.scopes.resident_entries import (
     compile_resident_entries,
     compile_resident_entry,
@@ -27,30 +29,7 @@ from compiler.tests.resident_application_support import (
 )
 from compiler.tests.source_paths import RESIDENT
 
-SOURCE = dedent("""\
-    module grid
-    integer :: nx
-    real(8) :: dx
-    end module
-    module fields
-    use grid
-    contains
-    subroutine step(a,b)
-    real(8),intent(inout)::a(-1:),b(-1:)
-    integer::i
-    do i=1,nx
-    a(i)=a(i)+dx
-    enddo
-    end subroutine
-    subroutine carried(b)
-    real(8),intent(inout)::b(-1:)
-    integer::i
-    do i=2,nx
-    b(i)=b(i-1)+1
-    enddo
-    end subroutine
-    end module
-    """)
+SOURCE = RESIDENT / "entry_compilation/fields.f90"
 
 
 def export(tmp_path, routines=("fields::step", "fields::carried")):
@@ -59,10 +38,8 @@ def export(tmp_path, routines=("fields::step", "fields::carried")):
 
     Nothing of it may be rejected.
     """
-    source = tmp_path / "input.f90"
-    source.write_text(SOURCE)
     result = export_resident_entries(
-        [source], list(routines), tmp_path / "exported"
+        [SOURCE], list(routines), tmp_path / "exported"
     )
     assert not result["rejected"]
     return result
@@ -121,33 +98,199 @@ def test_supported_entries_are_written_and_rejected_span_stays_with_caller(
     ).exists()
 
 
+class _Build(NamedTuple):
+    """The record and the files of compiled entries, the same in any folder."""
+
+    record: dict[str, Any]
+    files: dict[str, str]
+
+
+def compile_serial_and_pooled(tmp_path, exported) -> _Build:
+    """
+    Compile the entries of an export one by one and with a pool.
+
+    Both must give the same record and files. Returns them.
+    """
+
+    def expand(entry_nests):
+        return exported["retry"](
+            entry_nests["routine"],
+            entry_nests["first_line"],
+            entry_nests["last_line"],
+        )
+
+    def build(name, pool) -> _Build:
+        folder = tmp_path / name
+        record = compile_resident_entries(
+            exported, folder, expand=expand, pool=pool
+        )
+        return _Build(
+            json.loads(json.dumps(record).replace(str(folder), "@")),
+            {
+                str(path.relative_to(folder)): path.read_text().replace(
+                    str(folder), "@"
+                )
+                for path in folder.rglob("*")
+                if path.is_file()
+            },
+        )
+
+    serial = build("serial", None)
+    pool = make_compiling_pool(2)
+    assert pool is not None
+    with pool:
+        pooled = build("pooled", pool)
+    assert pooled == serial
+    return serial
+
+
 def test_entries_compiled_at_same_time_are_those_compiled_one_by_one(
     tmp_path,
 ):
-    exported = export(tmp_path)
-    pool = make_compiling_pool(2)
-    assert pool is not None
-    try:
-        records = [
-            compile_resident_entries(exported, tmp_path / name, pool=using)
-            for name, using in (("one", None), ("two", pool))
-        ]
-    finally:
-        pool.shutdown()
-    one, two = (
-        json.dumps(record).replace(str(tmp_path / name), "@")
-        for record, name in zip(records, ("one", "two"), strict=True)
+    build = compile_serial_and_pooled(tmp_path, export(tmp_path))
+    assert len(build.record["entries"]) == 1
+    assert len(build.record["rejected"]) == 1
+
+
+SWEEPS = RESIDENT / "entry_compilation/sweeps.f90"
+
+# The first lines of the nests of ``both`` and ``last``.
+# The second nest of ``both`` does not compile, so neither does their entry.
+FIRST_NEST, SECOND_NEST, LAST_NEST = 8, 11, 18
+
+
+def export_sweeps(tmp_path, *, sharing=(), unused=False):
+    """
+    Export the entries of SWEEPS: one that splits into its two nests, and a
+    later one.
+
+    The nests at the lines ``sharing`` get the ``source_identity`` of the later
+    entry, which names the directory, so they share it.
+    An ``unused`` later entry stands for part of the first nest, which
+    compiles.
+    """
+    exported = export_resident_entries(
+        [SWEEPS], ["sweeps::both", "sweeps::last"], tmp_path / "exported"
     )
-    assert one == two
-    files = [
-        sorted(
-            (path.relative_to(tmp_path / name), path.read_bytes())
-            for path in (tmp_path / name).rglob("*")
-            if path.is_file() and path.name != "device-entries.json"
-        )
-        for name in ("one", "two")
+    both, last = exported["entries"]
+    assert (both["first_line"], last["first_line"]) == (FIRST_NEST, LAST_NEST)
+    if unused:
+        first_span = both["source_loop_spans"][0]
+        last = {**last, "routine": both["routine"]}
+        last["alternative_of"] = [first_span]
+
+    def retry(*span):
+        more = exported["retry"](*span)
+        return {
+            **more,
+            "entries": [
+                {**item, "source_identity": last["source_identity"]}
+                if item["first_line"] in sharing
+                else item
+                for item in more["entries"]
+            ],
+        }
+
+    return {**exported, "entries": [both, last], "retry": retry}
+
+
+def list_kept_lines(build):
+    return [
+        item["entry_nests"]["first_line"] for item in build.record["entries"]
     ]
-    assert files[0] == files[1]
+
+
+def list_directories(build):
+    """List the directories of entries that hold files."""
+    return {
+        Path(path).parts[0]
+        for path in build.files
+        if path != "device-entries.json"
+    }
+
+
+def test_entry_split_into_nests_keeps_source_order(tmp_path):
+    build = compile_serial_and_pooled(tmp_path, export_sweeps(tmp_path))
+    assert list_kept_lines(build) == [FIRST_NEST, LAST_NEST]
+    assert [item["first_line"] for item in build.record["rejected"]] == [
+        SECOND_NEST
+    ]
+    assert list_directories(build) == {
+        item["entry_nests"]["source_identity"][:16]
+        for item in build.record["entries"]
+    }
+
+
+def assert_shared_directory_holds_last(build):
+    """All kept entries share a directory, which must hold the last one."""
+    entries = build.record["entries"]
+    (directory,) = {Path(item["directory"]).name for item in entries}
+    report = json.loads(build.files[f"{directory}/compiler-report.json"])
+    assert report["scoped"] == entries[-1]["entry"]
+    assert report["scoped"] != entries[-2]["entry"]
+
+
+def test_job_of_each_entry_is_prepared_once(tmp_path, monkeypatch):
+    prepared = []
+    make_job = resident_compile._make_job
+
+    def record_job(entry_nests, *arguments):
+        prepared.append(entry_nests["first_line"])
+        return make_job(entry_nests, *arguments)
+
+    monkeypatch.setattr(resident_compile, "_make_job", record_job)
+    exported = export_sweeps(tmp_path)
+    compile_resident_entries(
+        exported,
+        tmp_path / "entries",
+        expand=lambda item: exported["retry"](
+            item["routine"], item["first_line"], item["last_line"]
+        ),
+    )
+
+    # The entry of both nests, the later entry, then each nest on its own.
+    assert prepared == [FIRST_NEST, LAST_NEST, FIRST_NEST, SECOND_NEST]
+
+
+def test_later_of_entries_sharing_directory_leaves_its_files(tmp_path):
+    exported = export_sweeps(tmp_path)
+    last = exported["entries"][1]
+    (other,) = export_resident_entries(
+        [SWEEPS], ["sweeps::other"], tmp_path / "other"
+    )["entries"]
+    shared = {**other, "source_identity": last["source_identity"]}
+
+    # The jobs differ, so neither takes the result of the other.
+    for entries in ([shared, last], [last, shared], [last, shared, last]):
+        folder = tmp_path / "-".join(
+            item["routine"].removeprefix("sweeps::") for item in entries
+        )
+        folder.mkdir()
+        build = compile_serial_and_pooled(
+            folder, {**exported, "entries": entries}
+        )
+        assert [
+            item["entry_nests"]["entry"] for item in build.record["entries"]
+        ] == [item["entry"] for item in entries]
+        assert_shared_directory_holds_last(build)
+
+
+def test_later_entry_leaves_its_files_after_nest_sharing_its_directory(
+    tmp_path,
+):
+    # The pool starts the later entry before the split adds the nest.
+    exported = export_sweeps(tmp_path, sharing=(FIRST_NEST,))
+    build = compile_serial_and_pooled(tmp_path, exported)
+    assert list_kept_lines(build) == [FIRST_NEST, LAST_NEST]
+    assert_shared_directory_holds_last(build)
+
+
+def test_unused_later_entry_leaves_no_files_for_nest_that_fails(tmp_path):
+    exported = export_sweeps(tmp_path, sharing=(SECOND_NEST,), unused=True)
+    build = compile_serial_and_pooled(tmp_path, exported)
+    assert list_kept_lines(build) == [FIRST_NEST]
+    (kept,) = build.record["entries"]
+    assert list_directories(build) == {Path(kept["directory"]).name}
 
 
 def test_in_process_compilation_writes_entry_as_command_line_writes_it(
@@ -257,30 +400,12 @@ def test_helper_whose_array_argument_has_lower_bound_is_copied_from_position_one
     assert "require element references" in rejection["reason"]
 
 
-BOUNDED = dedent("""\
-    module m
-    contains
-    subroutine s(a, n)
-    real(8), intent(inout) :: a(:,:,:)
-    integer, intent(in) :: n(3)
-    integer :: i, j, k
-    do k = 1, n(3)
-      do j = 1, n(2)
-        do i = 1, n(1)
-          a(i,j,k) = a(i,j,k) + 1
-        end do
-      end do
-    end do
-    end subroutine
-    end module
-    """)
+BOUNDED = RESIDENT / "entry_compilation/bounded.f90"
 
 
 def test_element_that_bounds_loop_is_passed_as_scalar(tmp_path):
-    source = tmp_path / "bounded.f90"
-    source.write_text(BOUNDED)
     exported = export_resident_entries(
-        [source], ["m::s"], tmp_path / "exported"
+        [BOUNDED], ["m::s"], tmp_path / "exported"
     )
     assert not exported["rejected"]
     (entry,) = exported["entries"]
@@ -301,44 +426,20 @@ def test_element_that_bounds_loop_is_passed_as_scalar(tmp_path):
 
     # The routine's tree is as it was: a second export finds the same
     # elements.
-    (again,) = export_resident_entries([source], ["m::s"], tmp_path / "again")[
+    (again,) = export_resident_entries([BOUNDED], ["m::s"], tmp_path / "again")[
         "entries"
     ]
     assert again["spelled"] == entry["spelled"]
 
 
-CONSTANTS = dedent("""\
-    module sgs
-    implicit none
-    integer, parameter :: knd = 8
-    contains
-    subroutine model(a, b)
-    real(knd), intent(in) :: a(:)
-    real(knd), intent(out) :: b(:)
-    integer :: i
-    do i = 1, size(a)
-      call third(b(i), a(i))
-    end do
-    end subroutine
-    pure subroutine third(s, x)
-    real(knd), intent(out) :: s
-    real(knd), intent(in) :: x
-    integer, parameter :: wide = 8
-    real(wide), parameter :: pi_s = acos(-1._wide)
-    real(wide), parameter :: third_pi = pi_s / 3
-    s = real(cos(third_pi + x) + pi_s, knd)
-    end subroutine
-    end module
-    """)
+CONSTANTS = RESIDENT / "entry_compilation/constants.f90"
 
 
 def test_named_constant_of_called_routine_is_evaluated_at_entry_call(
     tmp_path,
 ):
-    source = tmp_path / "sgs.f90"
-    source.write_text(CONSTANTS)
     exported = export_resident_entries(
-        [source], ["sgs::model"], tmp_path / "exported"
+        [CONSTANTS], ["sgs::model"], tmp_path / "exported"
     )
     assert not exported["rejected"]
     (entry,) = exported["entries"]
@@ -363,7 +464,7 @@ def test_named_constant_of_called_routine_is_evaluated_at_entry_call(
     # nest on the host.
     shadowed = tmp_path / "shadowed.f90"
     shadowed.write_text(
-        CONSTANTS.replace(
+        CONSTANTS.read_text().replace(
             "integer :: i\n",
             dedent("""\
                 integer :: i
@@ -378,38 +479,12 @@ def test_named_constant_of_called_routine_is_evaluated_at_entry_call(
     assert "not surely intrinsic" in rejection["reason"]
 
 
-BRANCHES = dedent("""\
-    module sgs
-    implicit none
-    integer, parameter :: knd = 8
-    contains
-    subroutine model(visc, strain, n, m)
-    integer, intent(in) :: n, m
-    real(knd), intent(inout) :: visc(n, m)
-    real(knd), intent(in) :: strain(n, m)
-    real(knd) :: d
-    integer :: i, j
-    do j = 1, m  !$fort private(i, j, d)
-      do i = 1, n
-        if (strain(i, j) > 0) then
-          d = strain(i, j) ** 2
-          d = max(1._knd, d)
-        else
-          d = 0
-        end if
-        visc(i, j) = visc(i, j) + d
-      end do
-    end do
-    end subroutine
-    end module
-    """)
+BRANCHES = RESIDENT / "entry_compilation/branches.f90"
 
 
 def test_private_scalar_that_every_branch_sets_needs_no_first_value(tmp_path):
-    source = tmp_path / "sgs.f90"
-    source.write_text(BRANCHES)
     exported = export_resident_entries(
-        [source], ["sgs::model"], tmp_path / "exported"
+        [BRANCHES], ["sgs::model"], tmp_path / "exported"
     )
     assert not exported["rejected"]
     (entry,) = exported["entries"]
@@ -434,7 +509,7 @@ def test_private_scalar_that_every_branch_sets_needs_no_first_value(tmp_path):
     # alone runs in parallel.
     partly = tmp_path / "partly.f90"
     partly.write_text(
-        BRANCHES.replace(
+        BRANCHES.read_text().replace(
             """\
     else
       d = 0
@@ -468,7 +543,7 @@ def test_scalar_that_one_loop_makes_private_keeps_value_another_loop_leaves(
     # iteration left there.
     source = tmp_path / "sgs.f90"
     source.write_text(
-        BRANCHES.replace(
+        BRANCHES.read_text().replace(
             "end do\nend subroutine",
             """end do
 do j = 1, m
@@ -828,31 +903,7 @@ def test_selection_and_export_follow_defined_operator(tmp_path):
 
 
 def test_selection_and_export_follow_block_local_binding(tmp_path):
-    source = tmp_path / "work.f90"
-    source.write_text(
-        dedent("""\
-        module work
-          integer :: a(6)
-        contains
-          subroutine touch()
-            integer :: i
-            do i = 1, size(a)
-              a(i) = a(i) + 1
-            end do
-          end subroutine
-          subroutine step()
-            block
-              type box
-              contains
-                procedure, nopass :: foo => touch
-              end type
-              type(box) :: obj
-              call obj%foo()
-            end block
-          end subroutine
-        end module
-        """)
-    )
+    source = RESIDENT / "entry_compilation/block_binding.f90"
     result, _ = prepare_sources(tmp_path, (source,), (), reach=("work::step",))
     assert result["selection"]["entries"] == 1
     export = export_resident_entries(
@@ -862,32 +913,7 @@ def test_selection_and_export_follow_block_local_binding(tmp_path):
 
 
 def test_separate_dimension_keeps_array_specific_reachable(tmp_path):
-    source = tmp_path / "work.f90"
-    source.write_text(
-        dedent("""\
-        module work
-          integer :: a(10)
-          interface run
-            module procedure scalar, vector
-          end interface
-        contains
-          subroutine scalar(x, y)
-            integer :: x, y
-          end subroutine
-          subroutine vector(x)
-            integer :: x(:), i
-            do i = 1, size(a)
-              a(i) = x(i)
-            end do
-          end subroutine
-          subroutine step()
-            integer :: x
-            dimension x(10)
-            call run(x)
-          end subroutine
-        end module
-        """)
-    )
+    source = RESIDENT / "entry_compilation/separate_dimension.f90"
     result, _ = prepare_sources(tmp_path, (source,), (), reach=("work::step",))
     assert result["selection"]["entries"] == 1
     export = export_resident_entries(

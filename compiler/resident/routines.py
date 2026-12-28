@@ -62,6 +62,7 @@ from compiler.resident.editing import (
     wrap_statement,
 )
 from compiler.scopes.resident_syntax import find_do_variable as find_do_variable
+from compiler.scopes.resident_syntax import write_text_of
 
 
 class Place(TypedDict):
@@ -206,9 +207,10 @@ def normalize(node: Base | str) -> str:
 
 def collapse_blanks(node: Base | str) -> str:
     """
-    Write a node's text with one space wherever it has blanks or a line ends.
+    Write a node's text on one line, with single spaces outside character
+    constants, as ``write_text_of`` does for the export of entries.
     """
-    return " ".join(str(node).split())
+    return write_text_of(node)
 
 
 def find_line_span(node: Base) -> tuple[int, int] | None:

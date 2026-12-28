@@ -15,13 +15,19 @@ from typing import NamedTuple
 import pytest
 
 from scripts import check_standards
-from scripts.tests.git_support import ROOT, read_environment
+from scripts.tests.git_support import (
+    COMMENT_WIDTH,
+    LONG_COMMENT,
+    ROOT,
+    WRAP_MESSAGE,
+    read_environment,
+    write_comment,
+)
 from scripts.tests.git_support import Repository as GitRepository
 
 CHECK_SCRIPT = ROOT / "scripts" / "check_standards.py"
 
 # Each source has one violation of one rule.
-LONG_COMMENT = "# " + "x" * 79 + "\n"
 POSITIONAL_READ = """\
 from fparser.two.utils import Base
 
@@ -90,17 +96,39 @@ def test_all_reads_working_folder(repository: Repository):
     # The staged check reads the index, not the working folder.
     result = repository.run_check()
     assert result.returncode == 1, result.stderr
-    assert result.stdout == "compiler/fixed.py:1: wrap at 80 columns\n"
+    assert result.stdout == f"compiler/fixed.py:1: {WRAP_MESSAGE}\n"
 
     # `--all` ignores STANDARDS_BASE.
     result = repository.run_check("--all", base=base)
 
     assert result.returncode == 1, result.stderr
     assert result.stdout.splitlines() == [
-        "compiler/edited.py:2: wrap at 80 columns",
-        "compiler/new/untracked.py:1: wrap at 80 columns",
-        "compiler/tests/old.py:1: wrap at 80 columns",
+        f"compiler/edited.py:2: {WRAP_MESSAGE}",
+        f"compiler/new/untracked.py:1: {WRAP_MESSAGE}",
+        f"compiler/tests/old.py:1: {WRAP_MESSAGE}",
     ]
+
+
+@pytest.mark.parametrize("limit", [COMMENT_WIDTH, 60, 100])
+def test_boundary_and_message_follow_max_doc_length(
+    repository: Repository, limit: int
+):
+    settings = (ROOT / "pyproject.toml").read_text()
+    setting = f"max-doc-length = {COMMENT_WIDTH}\n"
+    assert settings.count(setting) == 1
+    repository.write(
+        "pyproject.toml",
+        settings.replace(setting, f"max-doc-length = {limit}\n"),
+    )
+
+    repository.stage("compiler/code.py", write_comment(limit))
+    result = repository.run_check()
+    assert (result.returncode, result.stdout) == (0, ""), result.stderr
+
+    repository.stage("compiler/code.py", write_comment(limit + 1))
+    result = repository.run_check()
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == f"compiler/code.py:1: wrap at {limit} columns\n"
 
 
 @pytest.mark.parametrize("arguments", [["--summary"], ["--all", "--summary"]])
@@ -173,7 +201,7 @@ def test_unparsable_module_exits_2(
             result.stdout
         )
     else:
-        assert result.stdout == "compiler/long.py:1: wrap at 80 columns\n"
+        assert result.stdout == f"compiler/long.py:1: {WRAP_MESSAGE}\n"
 
 
 def test_repaired_module_reports_its_findings(repository: Repository):
@@ -184,7 +212,7 @@ def test_repaired_module_reports_its_findings(repository: Repository):
     result = repository.run_check()
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == "compiler/fixed.py:1: wrap at 80 columns\n"
+    assert result.stdout == f"compiler/fixed.py:1: {WRAP_MESSAGE}\n"
     assert result.stderr == ""
 
 
@@ -216,7 +244,7 @@ def test_check_from_subfolder_reads_whole_repository(
     result = repository.run_check(*arguments, folder="compiler/tests")
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == "compiler/tests/long.py:1: wrap at 80 columns\n"
+    assert result.stdout == f"compiler/tests/long.py:1: {WRAP_MESSAGE}\n"
 
 
 @pytest.mark.parametrize("arguments", [[], ["--all"]])
@@ -229,7 +257,7 @@ def test_module_not_utf8_exits_2(repository: Repository, arguments: list[str]):
     assert result.returncode == 2, result.stderr
     assert "compiler/latin.py" in result.stderr
     assert "Traceback" not in result.stderr
-    assert result.stdout == "compiler/long.py:1: wrap at 80 columns\n"
+    assert result.stdout == f"compiler/long.py:1: {WRAP_MESSAGE}\n"
 
 
 @pytest.mark.parametrize("arguments", [[], ["--all"]])
@@ -259,7 +287,7 @@ def test_staged_module_reports_findings_it_already_had(repository: Repository):
         assert result.returncode == 1, result.stderr
         assert result.stdout.splitlines() == [
             "compiler/tests/example.py:5: use get_designator(call)",
-            "compiler/tests/example.py:6: wrap at 80 columns",
+            f"compiler/tests/example.py:6: {WRAP_MESSAGE}",
         ]
 
 
@@ -282,7 +310,7 @@ def test_reports_moved_and_duplicate_findings(
     for result in (staged, ci, committed):
         assert result.returncode == 1, result.stderr
         assert result.stdout.splitlines() == [
-            f"{path}:{line}: wrap at 80 columns" for line in lines
+            f"{path}:{line}: {WRAP_MESSAGE}" for line in lines
         ]
 
 
@@ -315,7 +343,7 @@ def test_commit_checks_revision_without_reading_index_or_working_folder(
     result = repository.run_check("--base", base, "--commit", topic)
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == "compiler/code.py:1: wrap at 80 columns\n"
+    assert result.stdout == f"compiler/code.py:1: {WRAP_MESSAGE}\n"
     assert repository.run_git("diff", "--cached") == cached_before
     assert (repository.folder / "compiler/code.py").read_text() == (
         working_before
@@ -350,7 +378,7 @@ def test_renamed_module_reports_its_findings(repository: Repository):
 
     for result in (staged, committed):
         assert result.returncode == 1, result.stderr
-        assert result.stdout == "compiler/new.py:1: wrap at 80 columns\n"
+        assert result.stdout == f"compiler/new.py:1: {WRAP_MESSAGE}\n"
 
 
 def test_commit_summarizes_and_skips_links(repository: Repository):
@@ -420,7 +448,7 @@ def test_base_flag_checks_staged_and_overrides_env(repository: Repository):
     result = repository.run_check("--base", clean_base, base=with_violation)
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == "compiler/code.py:1: wrap at 80 columns\n"
+    assert result.stdout == f"compiler/code.py:1: {WRAP_MESSAGE}\n"
 
 
 def test_commit_uses_standards_base_env(repository: Repository):
@@ -431,7 +459,7 @@ def test_commit_uses_standards_base_env(repository: Repository):
     result = repository.run_check("--commit", topic, base=base)
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == "compiler/code.py:1: wrap at 80 columns\n"
+    assert result.stdout == f"compiler/code.py:1: {WRAP_MESSAGE}\n"
 
 
 @pytest.mark.parametrize(
@@ -692,7 +720,7 @@ def test_reports_articles_in_test_names(
     assert result.stdout.splitlines() == [
         "compiler/tests/test_first.py:1: drop articles from test name",
         "containers/tests/test_last.py:3: drop articles from test name",
-        "scripts/tests/test_middle.py:1: wrap at 80 columns",
+        f"scripts/tests/test_middle.py:1: {WRAP_MESSAGE}",
         "scripts/tests/test_middle.py:2: drop articles from test name",
     ]
 
@@ -702,7 +730,7 @@ def test_scripts_follow_only_width_rule(repository: Repository):
     repository.stage(path, "answer = 42\n")
     base = repository.commit()
 
-    docstring = '"""' + "x" * 75 + '"""\n'
+    docstring = '"""'.ljust(COMMENT_WIDTH - 2, "x") + '"""\n'
     repository.stage(path, docstring + LONG_COMMENT + POSITIONAL_READ + FORTRAN)
     staged = repository.run_check()
     topic = repository.commit()
@@ -712,8 +740,8 @@ def test_scripts_follow_only_width_rule(repository: Repository):
     for result in (staged, committed):
         assert result.returncode == 1, result.stderr
         assert result.stdout.splitlines() == [
-            f"{path}:1: wrap at 80 columns",
-            f"{path}:2: wrap at 80 columns",
+            f"{path}:1: {WRAP_MESSAGE}",
+            f"{path}:2: {WRAP_MESSAGE}",
         ]
 
 

@@ -2,16 +2,17 @@
 Array assignments outside loops are written as the nests they stand for.
 """
 
-import subprocess
 from textwrap import dedent
 
 import pytest
 
 from compiler.resident.array_statements import lower_array_statements
 from compiler.tests.resident_application_support import (
-    find_fortran_compiler,
     prepare_sources,
+    run_before_and_after,
+    run_fortran_program,
 )
+from compiler.tests.source_paths import RESIDENT
 
 HEAD = """module work
   implicit none
@@ -148,6 +149,40 @@ def test_one_line_if_keeps_its_condition_around_nest():
     )
 
 
+NAMED = dedent("""\
+    module work
+      implicit none
+    contains
+      subroutine step(a, name)
+        real(8), intent(inout) :: a(:,:)
+        character(*), intent(in) :: name
+        a(:,1) = merge(1d0,   2d0, name == 'a  b')
+      end subroutine
+    end module
+    """)
+
+NAMED_MAIN = dedent("""\
+    program main
+      use work
+      implicit none
+      real(8) :: a(2,1)
+      call step(a, 'a  b')
+      print '(2f4.1)', a
+      call step(a, 'a b')
+      print '(2f4.1)', a
+    end program
+    """)
+
+
+def test_nest_keeps_blanks_of_character_constant(tmp_path):
+    text, _records = lower_array_statements(NAMED, ["work::step"])
+    assert "a(fort_arr1_1, 1) = MERGE(1D0, 2D0, name == 'a  b')\n" in text
+    assert (
+        run_before_and_after(tmp_path, NAMED, NAMED_MAIN, text)
+        == [["1.0", "1.0", "2.0", "2.0"]] * 2
+    )
+
+
 def test_where_statement_asks_its_mask_of_each_element():
     body, records = lower_statement(
         "where (b(1:2, :) > w) a(3:4, :) = 2 * a(3:4, :)"
@@ -267,23 +302,7 @@ def test_copy_between_sections_of_one_array_is_nest_where_they_share_no_element(
 def test_such_copy_gives_what_statement_gives_where_sections_overlap_too(
     tmp_path,
 ):
-    fortran = find_fortran_compiler()
-    assert fortran is not None, "the test needs GNU Fortran"
-    main = dedent("""\
-        program main
-          use work
-          implicit none
-          real(8) :: a(6,3), b(0:5,0:2)
-          integer :: list(1), k, j
-          do k = 2, 5
-            n = k
-            a = reshape([(real(j, 8), j = 1, 18)], [6, 3])
-            call step(a, b, 2d0, list)
-            print '(18f6.1)', a
-          end do
-        end program
-        """)
-    printed = []
+    main = RESIDENT / "array_statements/overlap.f90"
     source = (
         HEAD
         + """\
@@ -292,28 +311,14 @@ def test_such_copy_gives_what_statement_gives_where_sections_overlap_too(
 """
         + TAIL
     )
-    for name, text in (
-        ("before", source),
-        ("after", lower_array_statements(source, ["work::step"])[0]),
-    ):
-        directory = tmp_path / name
-        directory.mkdir()
-        (directory / "all.f90").write_text(text + main)
-        subprocess.run(
-            [fortran, "all.f90", "-o", "run"], cwd=directory, check=True
-        )
-        printed.append(
-            subprocess.run(
-                ["./run"],
-                cwd=directory,
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-        )
+    text, _records = lower_array_statements(source, ["work::step"])
     assert "fort_arr2_apart" in text
-    assert printed[0] == printed[1]
-    assert len(set(printed[0].splitlines())) == 4
+    before, after = (
+        run_fortran_program(tmp_path / name, [version], main=main)
+        for name, version in (("before", source), ("after", text))
+    )
+    assert before == after
+    assert len(set(before.splitlines())) == 4
 
 
 def test_allocatable_array_that_source_declares_with_its_bounds_keeps_its_shape():
@@ -503,34 +508,10 @@ def test_name_from_another_module_is_looked_up_where_it_is_declared():
 
 
 def test_module_declarations_after_type_bindings_are_found():
-    fields = dedent("""\
-        module fields
-          integer, parameter :: m = 4
-          real(8) :: grid(m, m)
-          type frame
-            integer :: count = 0
-          contains
-            procedure :: next
-          end type
-          real(8) :: late(m, m)
-        contains
-          subroutine next(self)
-            class(frame), intent(inout) :: self
-            self%count = self%count + 1
-          end subroutine
-        end module
-        """)
-    source = dedent("""\
-        module work
-          use fields, only: grid, late
-        contains
-          subroutine step(a)
-            real(8), intent(inout) :: a(:,:)
-            a = grid
-            a = late
-          end subroutine
-        end module
-        """)
+    fields, source = (
+        (RESIDENT / "array_statements/late_declarations" / name).read_text()
+        for name in ("fields.f90", "work.f90")
+    )
 
     # The CONTAINS of the type does not end the module's declarations: late is
     # declared after it.
@@ -560,36 +541,13 @@ def test_other_statements_and_routines_stay_unchanged():
     )
 
 
-MASKED = dedent("""\
-    module masked
-      implicit none
-      integer, parameter :: knd = kind(1.0d0)
-      real(knd), allocatable :: p(:,:,:), z(:,:,:), phi(:,:,:), stages(:,:,:,:)
-      logical :: saved(3) = .false.
-    contains
-      subroutine solve(stage)
-        integer, intent(in) :: stage
-        integer :: i, j, k
-        p = z
-        if (saved(stage)) phi = stages(:,:,:,stage)
-        do k = 1, size(p, 3)
-          do j = 1, size(p, 2)
-            do i = 1, size(p, 1)
-              p(i,j,k) = 2 * p(i,j,k)
-            end do
-          end do
-        end do
-      end subroutine
-    end module
-    """)
+MASKED = RESIDENT / "array_statements/masked.f90"
 
 
 def test_assignment_that_may_allocate_its_array_anew_is_entry_where_shape_holds(
     tmp_path,
 ):
-    prepared, _ = prepare_sources(
-        tmp_path, {"masked.f90": MASKED}, ("masked::solve",)
-    )
+    prepared, _ = prepare_sources(tmp_path, (MASKED,), ("masked::solve",))
     row = prepared["selection"]
 
     # Both statements are nests that compile, beside the routine's own.
