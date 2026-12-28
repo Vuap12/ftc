@@ -798,6 +798,7 @@ def _read_variables(
             item.split("(")[0].strip().lower()
             for item in declaration.attributes
         }
+
         for entity in declaration.entities:
             name = read_entity_name(entity)
             attributes = inline | separate.get(name, set())
@@ -817,7 +818,7 @@ def _read_variables(
         # An included file may declare the name otherwise, so variables other
         # than dummy arguments stay out.
         # A dummy argument has to agree with interfaces that show its type.
-        # Few arrays are of a type that no domain binds.
+        # One of unknown type counts as REAL, since a domain binds most types.
         if any(
             kind_of(statement) == "Include_Stmt"
             for host in _list_typing_scopes(scope)
@@ -975,6 +976,7 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     tree = parse_fortran(text)
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
+
     # A scope can have several specification parts (see ``_list_statements``).
     # Nodes compare by content, so ``id`` tells the scopes apart.
     parts = walk(tree, Fortran2003.Specification_Part)

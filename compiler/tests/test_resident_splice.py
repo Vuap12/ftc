@@ -400,7 +400,7 @@ CONFORMING = dedent("""\
 
 
 def check_syntax(directory, texts):
-    """Compile named source texts in order, for their diagnostics only."""
+    """Check that GNU Fortran accepts named source texts, in order."""
     fortran = require_fortran()
     for name, text in texts.items():
         (directory / name).write_text(text)
@@ -412,6 +412,12 @@ def check_syntax(directory, texts):
             check=False,
         )
         assert result.returncode == 0, result.stderr
+
+
+def check_changed(directory, changed):
+    """Check that a changed text compiles and that a new pass leaves it."""
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(directory, {"m.f90": changed})
 
 
 def test_dummy_array_gets_target_from_its_declaration_in_whichever_source(
@@ -525,8 +531,7 @@ def test_only_variables_that_need_target_gain_it_in_each_scope(tmp_path):
         end subroutine
         end module
         """)
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 def test_allocatable_dummy_gets_target_beside_local_of_unbound_source(
@@ -628,8 +633,7 @@ def test_callback_agrees_with_interface_that_declares_it_differently(
     targets = [line for line in changed.splitlines() if "TARGET" in line]
     names = [line.split(" :: ")[1].removesuffix("(:)") for line in targets]
     assert names == ["a", "a"]
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 # Sources whose interface bodies must agree with another declaration of ``a``.
@@ -678,8 +682,7 @@ def test_interface_body_agrees_with_routine_it_describes(tmp_path, text):
     assert changed == text.replace(
         "integer, intent(in) :: a(:)", "INTEGER, INTENT(IN), TARGET :: a(:)"
     )
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 class SameTypes(NamedTuple):
@@ -733,8 +736,7 @@ def test_callback_agrees_with_interface_that_gives_types_differently(
     )
     changed = make_arrays_addressable(text)
     assert changed.count("TARGET") == types.targets
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 @pytest.mark.parametrize(
@@ -797,8 +799,7 @@ def test_declarations_around_statement_function_are_read(tmp_path, dummies):
     )
     changed = make_arrays_addressable(text)
     assert changed.count("TARGET") == 2
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 def test_implicitly_typed_arrays_around_statement_function_get_target(
@@ -821,8 +822,7 @@ def test_implicitly_typed_arrays_around_statement_function_get_target(
     assert changed == text.replace(
         "dimension y(3)", "TARGET :: y\ndimension y(3)"
     ).replace("dimension v(3)", "TARGET :: v\ndimension v(3)")
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 @pytest.mark.parametrize(
@@ -849,8 +849,7 @@ def test_written_declaration_fits_line_length_limit(tmp_path, form):
     changed = make_arrays_addressable(text)
     assert changed.count("TARGET") == 1
     assert max(map(len, changed.splitlines())) <= 132
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 @pytest.mark.parametrize(
@@ -914,9 +913,9 @@ def test_routine_before_unnamed_main_program_agrees_with_its_interface(
         callback => work
         end
         """).format(interface=write_interface("work_i", INTENT_FORMS["inline"]))
-    prepared = make_arrays_addressable(text)
-    assert prepared.count("TARGET :: a(:)") == 2
-    check_syntax(tmp_path, {"p.f90": prepared})
+    changed = make_arrays_addressable(text)
+    assert changed.count("TARGET :: a(:)") == 2
+    check_changed(tmp_path, changed)
 
 
 def test_untyped_dummy_beside_include_line_still_agrees(tmp_path):
@@ -927,8 +926,27 @@ def test_untyped_dummy_beside_include_line_still_agrees(tmp_path):
     (tmp_path / "d.inc").write_text("integer a, n\n")
     changed = make_arrays_addressable(text)
     assert changed.count("TARGET") == 2
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
+
+
+def test_implicit_none_beside_include_line_hides_type_of_host():
+    # What the included file gives the dummy argument is unknown, so it counts
+    # as an array that a domain can bind.
+    text = dedent("""\
+        module m
+        implicit complex (a)
+        contains
+        subroutine work(a)
+        implicit none
+        include 'd.inc'
+        dimension a(3)
+        intent(in) a
+        end subroutine
+        end module
+        """)
+    assert make_arrays_addressable(text) == text.replace(
+        "dimension a(3)", "TARGET :: a\ndimension a(3)"
+    )
 
 
 def test_dummy_of_entry_statement_gets_target(tmp_path):
@@ -940,8 +958,7 @@ def test_dummy_of_entry_statement_gets_target(tmp_path):
     )
     changed = make_arrays_addressable(text)
     assert "INTEGER, INTENT(IN), TARGET :: b(:)" in changed
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 def test_allocatable_result_typed_by_its_header_gets_target(tmp_path):
@@ -1000,8 +1017,7 @@ def test_implicit_type_comes_from_nearest_scope(tmp_path):
         end subroutine
         end module
         """)
-    assert make_arrays_addressable(changed) == changed
-    check_syntax(tmp_path, {"m.f90": changed})
+    check_changed(tmp_path, changed)
 
 
 def test_arrays_of_submodule_and_unnamed_program_get_target(tmp_path):
