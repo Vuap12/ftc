@@ -764,28 +764,24 @@ def write_generated(folder, files, entries=None, sources=()):
     side = Side(folder.name, "0" * 40, folder)
     side.preparation.mkdir(parents=True)
     records = {
-        "packages.json": [
-            {
-                "entries": [
-                    {
-                        **make_entry(key.routine, *key.spans),
-                        "directory": str(side.preparation / directory),
-                    }
-                    for directory, key in (entries or {}).items()
-                ]
-            }
-        ],
+        "resident/entries/device-entries.json": {
+            "entries": [
+                {
+                    **make_entry(key.routine, *key.spans),
+                    "directory": str(side.preparation / directory),
+                }
+                for directory, key in (entries or {}).items()
+            ]
+        },
         "prepared.json": {
             "sources": [{"original": str(folder / path)} for path in sources]
         },
     }
-    for path, text in files.items():
+    texts = {path: json.dumps(record) for path, record in records.items()}
+    for path, text in {**files, **texts}.items():
         file = side.preparation / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
-
-    for path, record in records.items():
-        (side.preparation / path).write_text(json.dumps(record))
 
     return side
 
@@ -1246,8 +1242,8 @@ def test_entry_of_record_with_old_key_is_named(tmp_path, capsys, key, old):
     base = write_generated(
         tmp_path / "base", {f"{STEP}/shared_entry.cu": ONE}, STEP_ENTRY
     )
-    packages = base.preparation / "packages.json"
-    packages.write_text(packages.read_text().replace(f'"{key}"', f'"{old}"'))
+    record = base.preparation / "resident/entries/device-entries.json"
+    record.write_text(record.read_text().replace(f'"{key}"', f'"{old}"'))
     head = write_generated(
         tmp_path / "head", {f"{STEP}/shared_entry.cu": TWO}, STEP_ENTRY
     )
@@ -1264,16 +1260,20 @@ def test_entry_of_record_with_old_key_is_named(tmp_path, capsys, key, old):
     [
         ("prepared.json", '{"sources": [{"original": null}]}'),
         ("prepared.json", "{}"),
-        ("packages.json", '[{"entries": [{}]}]'),
+        ("resident/entries/device-entries.json", '{"entries": [{}]}'),
+        ("resident/entries/device-entries.json", None),
     ],
 )
 def test_record_that_does_not_name_files_cannot_be_compared(
     tmp_path, record, text
 ):
     side = write_generated(tmp_path / "base", {})
-    (side.preparation / record).write_text(text)
+    if text is None:
+        (side.preparation / record).unlink()
+    else:
+        (side.preparation / record).write_text(text)
 
-    with pytest.raises(SetupError, match=f"base .* {record}"):
+    with pytest.raises(SetupError, match=f"of base .*{record}"):
         compare_files(side, side)
 
 

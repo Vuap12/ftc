@@ -122,6 +122,9 @@ COPY_PATH = re.compile(
 NESTS_MODULE = "resident/extracted/fort_inline_*.f90"
 INTERFACE = "resident/entries/*/shared_interface.f90"
 
+# The record of every **Entry** that compiled, by its folder.
+ENTRIES_RECORD = "resident/entries/device-entries.json"
+
 # The kind of the files of **Entries** and of their **Entry nests**.
 # It sorts before all other kinds, which are paths or file names.
 ENTRY_KIND = ""
@@ -769,18 +772,17 @@ def read_entry_keys(preparation: Path) -> dict[str, EntryKey]:
     """Read which **Entry** each folder in `resident/entries` holds."""
     from compiler.resident.yields import EntryKey
 
+    # `packages.json` leaves out **Entries** that no package has.
+    record = json.loads((preparation / ENTRIES_RECORD).read_text())
+
     keys = {}
-    for package in json.loads((preparation / "packages.json").read_text()):
-        for item in package["entries"]:
-            # Earlier compilers wrote `region` and `procedure`.
-            # The compiler's own reader takes only the current names.
-            nests = item.get("entry_nests") or item["region"]
-            keys[Path(item["directory"]).name] = EntryKey(
-                nests.get("routine") or nests["procedure"],
-                tuple(
-                    (first, last) for first, last in nests["source_loop_spans"]
-                ),
-            )
+    for item in record["entries"]:
+        # An earlier head also accepts records with `region` and `procedure`.
+        nests = item.get("entry_nests") or item["region"]
+        keys[Path(item["directory"]).name] = EntryKey(
+            nests.get("routine") or nests["procedure"],
+            tuple((first, last) for first, last in nests["source_loop_spans"]),
+        )
 
     return keys
 
@@ -875,10 +877,16 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
     try:
         entries = read_entry_keys(preparation)
         sources = read_copied_sources(preparation, side_root)
-    except (AttributeError, KeyError, TypeError, ValueError) as error:
+    except (
+        AttributeError,
+        KeyError,
+        OSError,
+        TypeError,
+        ValueError,
+    ) as error:
         raise SetupError(
-            f"the preparation of {side.describe()} has a packages.json or "
-            f"prepared.json that does not name its files: {error!r}"
+            f"cannot tell the generated files of {side.describe()} apart by "
+            f"{ENTRIES_RECORD} and prepared.json: {error!r}"
         ) from None
 
     entry_hashes = {
