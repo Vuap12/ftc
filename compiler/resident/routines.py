@@ -64,6 +64,12 @@ from compiler.resident.editing import (
 from compiler.scopes.resident_syntax import find_do_variable as find_do_variable
 from compiler.scopes.resident_syntax import write_text_of
 
+# An END or END PROGRAM statement without a name, for an unnamed main program.
+_NAMELESS_END = re.compile(
+    r"^[ \t]*(?:\d+[ \t]*)?end(?:[ \t]*program)?[ \t]*(?:[&!;]|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 
 class Place(TypedDict):
     """
@@ -703,6 +709,22 @@ def list_routines(
             )
             yield scope
             yield from list_internal(scope)
+
+
+def find_unnamed_program(text: str) -> Base | None:
+    """Find the main program of a source that has no PROGRAM statement."""
+    # It ends without a name, unlike most units, so few sources are parsed.
+    if _NAMELESS_END.search(text) is None:
+        return None
+
+    return next(
+        (
+            unit
+            for unit in parse_fortran(text).content
+            if kind_of(unit) == "Main_Program0"
+        ),
+        None,
+    )
 
 
 def list_unit_chain(

@@ -60,7 +60,11 @@ from compiler.frontend.syntax import (
     get_source_line,
     parse_fortran,
 )
-from compiler.resident.routines import list_routines, read_line_span
+from compiler.resident.routines import (
+    find_unnamed_program,
+    list_routines,
+    read_line_span,
+)
 from compiler.scopes.resident_followed import Stays
 from compiler.scopes.resident_splice import write_observe_field
 from compiler.scopes.segments import FORT_LINE, parse_license
@@ -465,7 +469,21 @@ def find_stay_holders(texts: Iterable[str]) -> Stays:
     The result keeps those that hold an ``enter`` apart from those that hold a
     ``stay``. A directive belongs to the innermost routine (or main program)
     around it; one outside every routine belongs to none.
+
+    Raises ``ValueError`` where a stay could go on in a main program without a
+    PROGRAM statement, whose host code nothing would look at.
     """
+    texts = list(texts)
+    if any(_OPENING.search(text) for text in texts):
+        for text in texts:
+            program = find_unnamed_program(text)
+            if program is not None:
+                first = text.splitlines()[read_line_span(program)[0] - 1]
+                raise ValueError(
+                    "Where a source opens a stay, the main program needs a "
+                    "PROGRAM statement: one begins with " + first.strip()
+                )
+
     entering: set[str] = set()
     staying: set[str] = set()
     for text in texts:

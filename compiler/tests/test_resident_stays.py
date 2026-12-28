@@ -90,6 +90,47 @@ def test_host_code_of_caller_runs_in_stay_its_callee_opened(tmp_path):
     )
 
 
+@pytest.mark.parametrize("together", [False, True], ids=["apart", "together"])
+def test_host_code_of_unnamed_main_program_runs_in_stay(tmp_path, together):
+    unnamed = MAIN.removeprefix("program main\n")
+    texts = (
+        {"all.f90": WORK + unnamed}
+        if together
+        else {"work.f90": WORK, "main.f90": unnamed}
+    )
+    prepared, _ = prepare_sources(tmp_path, texts, ("work::scale",))
+    (finding,) = [
+        item for item in prepared["audit"] if item["text"].startswith("x(1")
+    ]
+    assert finding["routine"].startswith("$program::")
+    assert (finding["access"], finding["arrays"]) == ("arrays", ["x"])
+
+
+def test_stay_needs_name_of_main_program_that_begins_with_include_line(
+    tmp_path,
+):
+    # The included file could end a unit or declare variables of the program,
+    # so the place of a PROGRAM statement is unknown.
+    main = MAIN.replace("program main\n", "include 'start.inc'\n")
+    with pytest.raises(ValueError, match="PROGRAM statement.*start.inc"):
+        prepare_sources(
+            tmp_path, {"work.f90": WORK, "main.f90": main}, ("work::scale",)
+        )
+
+    # Without a stay, nothing has to know the program.
+    prepared, _ = prepare_sources(
+        tmp_path / "without_stay",
+        {
+            "work.f90": WORK.replace("!$fort enter\n", ""),
+            "main.f90": main.replace("!$fort leave\n", "").replace(
+                "!$fort close\n", ""
+            ),
+        },
+        ("work::scale",),
+    )
+    assert prepared["selection"]["entries"] == 1
+
+
 def test_host_code_runs_in_stay_that_edit_opens(tmp_path):
     def insert_enter_directive(texts):
         return {
@@ -124,15 +165,21 @@ def test_host_code_outside_every_stay_is_not_looked_at(tmp_path):
 
 
 @pytest.mark.cuda
+@pytest.mark.parametrize(
+    "main",
+    [MAIN_SOURCE, MAIN.removeprefix("program main\n")],
+    ids=["named", "unnamed"],
+)
 def test_host_code_in_stay_opened_by_callee_sees_and_leaves_newest_values(
     tmp_path,
     resident_builder,
+    main,
 ):
     _, binaries = build_programs(
         tmp_path,
         resident_builder,
         (WORK_SOURCE,),
-        {"main": MAIN_SOURCE},
+        {"main": main},
         ("work::scale",),
         minimum_nests=1,
     )

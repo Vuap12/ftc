@@ -1,9 +1,11 @@
 """Routines outside modules are selected under prefixes of their own."""
 
+from pathlib import Path
 from textwrap import dedent
 
 import pytest
 
+from compiler.resident.configure import configure_sources
 from compiler.resident.reductions import lower_reductions
 from compiler.scopes.resident_entries import export_resident_entries
 from compiler.tests.resident_application_support import (
@@ -11,6 +13,7 @@ from compiler.tests.resident_application_support import (
     RELAX_SELECTION,
     find_fortran_compiler,
     prepare_sources,
+    require_fortran,
 )
 from compiler.tests.source_paths import RESIDENT
 
@@ -125,6 +128,48 @@ def test_main_program_with_its_time_loop_is_prepared(tmp_path):
     damp = text[text.index("subroutine damp") :]
     assert "TARGET" not in damp.split("integer :: i, j")[0]
     assert "ALLOCATABLE, TARGET :: u" in text
+
+
+def test_unnamed_main_programs_get_names_that_no_source_uses(tmp_path):
+    module = dedent("""\
+        module m
+        integer :: fort_main_1
+        end module
+        """)
+    program = dedent("""\
+        ! Print a number.
+        use m
+        print *, 1; end
+        """)
+    first, second = tmp_path / "first.f90", tmp_path / "second.f90"
+    first.write_text(module + program)
+    second.write_text(program)
+    record = configure_sources(
+        [first, second],
+        [],
+        tmp_path / "configured",
+        fortran=require_fortran(),
+    )
+    # The preprocessor begins with empty lines.
+    texts = [
+        Path(item["prepared"]["path"]).read_text().lstrip("\n")
+        for item in record["sources"]
+    ]
+    assert texts == [
+        before
+        + dedent("""\
+            ! Print a number.
+            program {name}
+            use m
+            print *, 1
+            end
+            """).format(name=name)
+        for before, name in ((module, "fort_main_2"), ("", "fort_main_3"))
+    ]
+
+    # The statement comes from the line it stands before.
+    places = record["sources"][1]["line_map"][-5:]
+    assert [place.line for place in places] == [1, 2, 2, 3, 3]
 
 
 def test_call_in_main_program_finds_its_routine(tmp_path):
