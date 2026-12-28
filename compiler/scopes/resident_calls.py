@@ -15,7 +15,6 @@ from typing import NamedTuple
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import (
-    Actual,
     MisplacedArgument,
     match_actuals_to_dummies,
 )
@@ -424,20 +423,30 @@ def calls_pure_scalar_function(
     return True
 
 
+class BoundActual(NamedTuple):
+    """An actual argument and what its corresponding dummy declares."""
+
+    value: Base
+    dummy: Binding | None
+    assumed_rank: bool
+
+
 def bind_actuals(
     callee: Routine | None,
     actuals: Iterable[Base],
     target: Callee | None = None,
-) -> Iterator[Actual[Binding]]:
+) -> Iterator[BoundActual]:
     """Look up each actual argument's dummy binding, including unknown calls."""
     dummies = callee.arguments if callee is not None else ()
     for value, name in pair_call_arguments(dummies, actuals, target):
-        dummy = (
-            callee.scope.bindings.get(name)
-            if callee is not None and name is not None
-            else None
-        )
-        yield Actual(value, dummy)
+        if callee is None or name is None:
+            yield BoundActual(value, None, False)
+        else:
+            yield BoundActual(
+                value,
+                callee.scope.bindings.get(name),
+                name in callee.scope.assumed_rank,
+            )
 
 
 def may_change_actual(
@@ -464,9 +473,9 @@ def list_writable_actuals(
     facts: ExportFacts, callee: Routine | None, actuals: Iterable[Base]
 ) -> Iterator[Base]:
     """Yield actual arguments the callee may change, including unknown calls."""
-    for value, dummy in bind_actuals(callee, actuals):
-        if may_change_actual(facts, callee, dummy):
-            yield value
+    for actual in bind_actuals(callee, actuals):
+        if may_change_actual(facts, callee, actual.dummy):
+            yield actual.value
 
 
 def _list_calls(facts: ExportFacts, name: str, node: Base) -> list[CallSite]:

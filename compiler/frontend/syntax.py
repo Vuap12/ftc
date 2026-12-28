@@ -36,6 +36,8 @@ from fparser.common.readfortran import (
     FortranStringReader,
     Line,
 )
+from fparser.common.splitline import splitquote
+from fparser.two import Fortran2003 as F
 from fparser.two.Fortran2003 import (
     Dummy_Arg_Name_List,  # pyright: ignore[reportAttributeAccessIssue]
     End_Select_Stmt,
@@ -214,7 +216,24 @@ def list_associations(header: Base) -> list[Association]:
     return [Association(selector if name is None else name, selector)]
 
 
-class Select_Rank_Stmt(StmtBase, ScopingRegionMixin):
+class _AssociationScope(ScopingRegionMixin):
+    """Give each set of associate names its own fparser symbol table."""
+
+    def get_scope_name(self) -> str:
+        # Distinguish even unnamed constructs in this parse.
+        # The table lives only for the parse and ':' cannot occur in a name.
+        return f"associate:{id(self)}"
+
+
+class Associate_Stmt(F.Associate_Stmt, _AssociationScope):
+    """Open the scope of the aliases after reading their selectors."""
+
+
+class Select_Type_Stmt(F.Select_Type_Stmt, _AssociationScope):
+    """Open the scope of the type associate."""
+
+
+class Select_Rank_Stmt(StmtBase, _AssociationScope):
     """Select the rank of a Dummy argument, optionally under another name."""
 
     @staticmethod
@@ -225,11 +244,6 @@ class Select_Rank_Stmt(StmtBase, ScopingRegionMixin):
         if match:
             return Name(match[1]) if match[1] else None, Name(match[2])
         return None
-
-    def get_scope_name(self) -> str:
-        # Distinguish even unnamed constructs in this parse.
-        # The table lives only for the parse and ':' cannot occur in a name.
-        return f"rank:{id(self)}"
 
     def get_start_name(self) -> str | None:
         return get_construct_name(self)
@@ -267,13 +281,17 @@ class Select_Rank_Case_Stmt(StmtBase):
             return "*"
 
         value = unwrap_parentheses(rank)
-        while kind_of(value) == "Level_2_Unary_Expr" and value.items[0] == "+":
-            value = unwrap_parentheses(value.items[1])
-        if kind_of(value) == "Name":
-            return str(value).lower()
+        while (
+            kind_of(value) == "Level_2_Unary_Expr"
+            and get_operator(value) == "+"
+        ):
+            (operand,) = list_operands(value)
+            value = unwrap_parentheses(operand)
         if kind_of(value) == "Int_Literal_Constant":
-            return value.items[0].lstrip("0") or "0"
-        return str(value)
+            digits, _ = value.items
+            return digits.lstrip("0") or "0"
+        parts, _ = splitquote(str(value), lower=True)
+        return "".join(parts)
 
     def get_end_name(self) -> str | None:
         name = self.items[-1]
@@ -751,11 +769,13 @@ def _declare_in_scopes(
         enter_scope(name, node)
         scope = SYMBOL_TABLES.current_scope
         assert scope is not None
-        if isinstance(node, Select_Rank_Stmt):
-            # In SELECT RANK (abs => x), abs(i) indexes the array even
-            # when its subscripts would be valid arguments of ABS.
-            (association,) = list_associations(node)
-            scope.add_data_symbol(str(association.name), "variable")
+        if isinstance(
+            node, (Select_Rank_Stmt, Associate_Stmt, Select_Type_Stmt)
+        ):
+            # An alias such as abs => x shadows ABS even when its
+            # subscripts would be valid arguments of the intrinsic.
+            for association in list_associations(node):
+                scope.add_data_symbol(str(association.name), "variable")
             return
 
         declared = declarations.get(_read_scope_names(scope), _Declarations())
@@ -773,11 +793,16 @@ def _declare_in_scopes(
         if extends or inherits or (cut_from_module and top_routine):
             _use_unknown_module(scope)
 
+    # fparser looks up both opening statements in the module directly.
+    # Its own rules do not open scopes for these associate names.
+    associate, select_type = F.Associate_Stmt, F.Select_Type_Stmt
+    F.Associate_Stmt, F.Select_Type_Stmt = Associate_Stmt, Select_Type_Stmt
     SYMBOL_TABLES.enter_scope = enter_declaring
     try:
         yield
     finally:
         del SYMBOL_TABLES.enter_scope
+        F.Associate_Stmt, F.Select_Type_Stmt = associate, select_type
 
 
 def _read_scope_names(scope: SymbolTable) -> _ScopeNames:
@@ -1844,8 +1869,8 @@ class AttributeStatements:
     names_by_kind: dict[str, set[str]] = field(default_factory=dict)
     assumed_rank: dict[str, Base] = field(default_factory=dict)
 
-    @property
-    def contiguous(self) -> set[str]:
+    def get_contiguous_names(self) -> set[str]:
+        """Get the names given CONTIGUOUS in this scope."""
         return self.names_by_kind.get("Contiguous_Stmt", set())
 
 

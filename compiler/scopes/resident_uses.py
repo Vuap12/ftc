@@ -513,7 +513,14 @@ class _ArrayUses:
         """
         analysis = self.analysis
         callee = find_routine(analysis, target.routine) if target else None
-        for value, dummy in bind_actuals(callee, arguments, target):
+        for actual in bind_actuals(callee, arguments, target):
+            value, dummy = actual.value, actual.dummy
+            if actual.assumed_rank:
+                # The callee cannot request Host access without a known
+                # rank, so the caller takes the array before handing it on.
+                self.elsewhere.update(self._note_written_argument(value))
+                continue
+
             if may_change_actual(self.facts, callee, dummy):
                 self._note_written_argument(value)
             if kind_of(value) == "Name":
@@ -564,12 +571,14 @@ class _ArrayUses:
                 self.passed.add(id(named))
                 self.sectioned.add(id(named))
 
-    def _note_written_argument(self, value: Base) -> None:
-        """Note what a callee may change through one actual argument."""
+    def _note_written_argument(self, value: Base) -> set[str]:
+        """Record and return the arrays this argument may change."""
         self.changed.add(id(value))
-        self.written.update(
-            self.collect_named_arrays(value) | self.find_component_array(value)
+        arrays = self.collect_named_arrays(value) | self.find_component_array(
+            value
         )
+        self.written.update(arrays)
+        return arrays
 
     def _find_held_array(self, reference: Base) -> Binding | None:
         """
@@ -674,8 +683,8 @@ class _ArrayUses:
 
         for target in found.routines:
             if target.routine.startswith(INTRINSIC):
-                for value, _dummy in bind_actuals(None, call.actuals):
-                    self._note_written_argument(value)
+                for actual in bind_actuals(None, call.actuals):
+                    self._note_written_argument(actual.value)
                 continue
             self.note_arguments(call.actuals, target)
             if target.passed and call.receiver is not None:

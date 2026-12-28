@@ -2,7 +2,7 @@
 The scopes of the analysed sources: what their names are declared as, and what a
 name means in a scope.
 
-A scope is a module, a routine or a BLOCK, ASSOCIATE or SELECT RANK construct.
+A scope is a module, a routine, a BLOCK or a construct with associate names.
 Which scope gives a name its meaning is what ``resolver.Resolver`` says.
 """
 
@@ -171,11 +171,11 @@ class Scope:
     kinds: KindScope = field(default_factory=KindScope)
     bindings: dict[str, Binding] = field(default_factory=lambda: {})
 
-    # Dummy arguments of unknown rank and their SELECT RANK associates.
+    # Dummy arguments of unknown rank and aliases that depend on them.
     # Neither has a fixed-rank Binding that an Entry could use.
     assumed_rank: set[str] = field(default_factory=set)
 
-    # The aliases of an ASSOCIATE whose selectors are not followed: inside it
+    # Aliases of ASSOCIATE or SELECT TYPE that are not followed: inside it
     # they name nothing, neither what the enclosing scopes call so nor a
     # routine.
     hidden: set[str] = field(default_factory=lambda: set())

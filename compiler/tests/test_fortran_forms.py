@@ -17,11 +17,14 @@ from compiler.resident.routines import (
 )
 from compiler.tests.frontend_support import write_module
 from compiler.tests.resident_application_support import (
+    build_and_run,
+    count_launches,
     list_prepared_fortran,
     prepare_sources,
     read_entry_source,
     require_fortran,
 )
+from compiler.tests.source_paths import RESIDENT
 
 
 @pytest.mark.parametrize(
@@ -321,6 +324,7 @@ def test_malformed_select_rank_fails_parsing(opening, guard):
         ("(*)", "(*)"),
         ("(1)", "(1)"),
         ("(k)", "(K)"),
+        ("(k + 1)", "(K + 1)"),
         ("(1)", "(01)"),
         ("(1)", "(+1)"),
     ],
@@ -338,6 +342,19 @@ def test_duplicate_rank_guards_fail_parsing(first, second):
         """)
     with pytest.raises(FortranSyntaxError):
         parse_fortran(source)
+
+
+def test_rank_guards_preserve_case_of_character_literals():
+    source = dedent("""\
+        subroutine read_values(x)
+        real :: x(..)
+        select rank (x)
+        rank (index('A', 'a'))
+        rank (index('A', 'A'))
+        end select
+        end subroutine
+        """)
+    parse_fortran(source)
 
 
 def test_contiguous_statement_allows_inlining(tmp_path):
@@ -420,8 +437,18 @@ def test_lowering_checks_contiguous_shape(
         lower_file(write_module(tmp_path, routine), "fill")
 
 
-@pytest.mark.parametrize("selector", ["v(:)", "(v)"])
-def test_section_of_rank_associate_keeps_nest_on_host(tmp_path, selector):
+@pytest.mark.parametrize(
+    ("selector", "alias", "rank", "indices"),
+    [
+        ("v(:)", "w", 1, "i"),
+        ("(v)", "w", 1, "i"),
+        ("v(:)", "abs", 1, "i"),
+        ("v(:, :)", "abs", 2, "i, 1"),
+    ],
+)
+def test_section_of_rank_associate_keeps_nest_on_host(
+    tmp_path, selector, alias, rank, indices
+):
     source = dedent(f"""\
         module m
         implicit none
@@ -431,10 +458,10 @@ def test_section_of_rank_associate_keeps_nest_on_host(tmp_path, selector):
           real, intent(out) :: a(:)
           integer :: i
           select rank (v => x)
-          rank (1)
-            associate (w => {selector})
+          rank ({rank})
+            associate ({alias} => {selector})
               do i = 1, 10
-                a(i) = w(i)
+                a(i) = {alias}({indices})
               end do
             end associate
           end select
@@ -461,22 +488,33 @@ def test_separate_attribute_on_mixed_ranks_keeps_fixed_rank_check(tmp_path):
     assert "specification effect unavailable: Intent_Stmt" in fill.issues
 
 
-def test_select_type_keeps_rank_rejection(tmp_path):
-    source = dedent("""\
+@pytest.mark.parametrize(
+    ("dtype", "association", "array", "depends"),
+    [
+        ("real", "w => obj", "v", True),
+        ("class(*)", "w => v", "w", True),
+        ("class(*)", "abs => v", "abs", True),
+        ("real", "v => obj", "v", False),
+    ],
+)
+def test_select_type_keeps_rank_rejection(
+    tmp_path, dtype, association, array, depends
+):
+    source = dedent(f"""\
         module m
         implicit none
         contains
         subroutine fill(x, a, obj)
-          real :: x(..)
+          {dtype} :: x(..)
           real, intent(out) :: a(:)
-          class(*) :: obj
+          class(*) :: obj(:)
           integer :: i
           select rank (v => x)
           rank (1)
-            select type (w => obj)
+            select type ({association})
             type is(real)
-              do i = 1, size(v)
-                a(i) = v(i)
+              do i = 1, size({array})
+                a(i) = {array}(i)
               end do
             end select
           end select
@@ -485,5 +523,40 @@ def test_select_type_keeps_rank_rejection(tmp_path):
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     assert prepared["selection"]["entries"] == 0
-    (rejected,) = prepared["selection"]["rejected"]
-    assert "assumed-rank" in rejected["reason"]
+    if depends:
+        (rejected,) = prepared["selection"]["rejected"]
+        assert "assumed-rank" in rejected["reason"]
+    else:
+        assert prepared["selection"]["rejected"] == []
+
+
+ASSUMED_RANK = RESIDENT / "assumed_rank"
+
+
+@pytest.mark.parametrize("selection", [("m::fill",), ("m::fill", "m::update")])
+def test_caller_takes_array_before_assumed_rank_call(tmp_path, selection):
+    prepared, texts = prepare_sources(
+        tmp_path, (ASSUMED_RANK / "m.f90",), selection
+    )
+    assert prepared["selection"]["entries"] == 2
+    before, _ = texts["m.f90"].lower().split("call update(")
+    # Exclude the first Entry's own fallback on the host.
+    _, access = before.rsplit("end do", 1)
+    assert "call resident%host_takes(" in access
+    assert "resident%held(x)" in access
+
+
+@pytest.mark.cuda
+def test_assumed_rank_call_between_entries_sees_device_values(
+    tmp_path, resident_builder
+):
+    device, native = build_and_run(
+        tmp_path,
+        resident_builder,
+        ASSUMED_RANK / "m.f90",
+        ASSUMED_RANK / "main.f90",
+        "m::fill",
+        "m::update",
+    )
+    assert device.output == native.output
+    assert count_launches(device.trace) == 2

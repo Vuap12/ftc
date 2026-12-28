@@ -1062,7 +1062,7 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
     """
     spec = find_part(node, "Specification_Part")
     separate = read_attribute_statements(spec)
-    contiguous = separate.contiguous
+    contiguous = separate.get_contiguous_names()
     found: dict[str, Declaration] = {}
     for declaration in (
         *list_type_declarations(node),
@@ -1070,7 +1070,7 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
     ):
         dimension = declaration.dimension
         dimension_text = str(dimension)
-        common = ", ".join(
+        common_attributes = ", ".join(
             attr.lower()
             for attr in declaration.attributes
             if attr != dimension_text
@@ -1081,9 +1081,11 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
             bounds = separate.assumed_rank.get(name) or find_entity_shape(
                 entity, dimension
             )
-            attributes = common
+            attributes = common_attributes
             if name in contiguous:
-                attributes = f"{common}, contiguous" if common else "contiguous"
+                attributes = (
+                    f"{attributes}, contiguous" if attributes else "contiguous"
+                )
             found[name] = Declaration(
                 declaration.dtype,
                 attributes,

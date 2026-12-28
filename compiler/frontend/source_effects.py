@@ -801,7 +801,7 @@ class SourceEffects:
             ):
                 issues.append(f"specification effect unavailable: {kind}")
 
-        for name in attributes.contiguous:
+        for name in attributes.get_contiguous_names():
             if name in scope.bindings:
                 scope.bindings[name].attributes |= {"contiguous"}
 
