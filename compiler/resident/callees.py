@@ -80,7 +80,7 @@ from compiler.ir.intrinsics import INTRINSICS
 from compiler.resident.associations import (
     BOUND_INTRINSICS,
     ELEMENTAL_INTRINSICS,
-    SCALAR_REDUCTIONS,
+    SELECTOR_REDUCTIONS,
     Scopes,
     calls_function,
     find_dim_argument,
@@ -225,6 +225,15 @@ _LITERAL_CATEGORIES = {
     "Complex_Literal_Constant": _Category.COMPLEX,
     "Logical_Literal_Constant": _Category.LOGICAL,
     "Char_Literal_Constant": _Category.CHARACTER,
+}
+
+# Reductions with a scalar result in the absence of DIM.
+_SCALAR_REDUCTIONS = SELECTOR_REDUCTIONS | {
+    "iall",
+    "iany",
+    "iparity",
+    "norm2",
+    "parity",
 }
 
 # Location functions return one index per dimension when DIM is absent.
@@ -1910,7 +1919,7 @@ class OperandRanks(NamedTuple):
         actuals = list_actual_arguments(argument)
         if name in BOUND_INTRINSICS:
             return OperandRank(int(find_dim_argument(actuals) is None))
-        if name in _LOCATIONS or name in SCALAR_REDUCTIONS:
+        if name in _LOCATIONS or name in _SCALAR_REDUCTIONS:
             return self._infer_reduction_rank(name, actuals)
         if name in {"shape", "pack"}:
             return OperandRank(1)

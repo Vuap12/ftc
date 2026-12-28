@@ -2232,7 +2232,6 @@ def test_construct_whose_selector_has_vector_subscript_stays():
             "  30  30\n",
         ),
         ("sum(idx) - 3", "a(SUM(idx) - 3)", "  10  10\n"),
-        ("iall(idx)", "a(IALL(idx))", "  10  10\n"),
         ("len_trim('ab')", "a(LEN_TRIM('ab'))", "  20  20\n"),
         ("ichar('3') - 48", "a(ICHAR('3') - 48)", "  30  30\n"),
         ("kind(1) - 3", "a(KIND(1) - 3)", "  10  10\n"),

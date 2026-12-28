@@ -158,22 +158,10 @@ _INQUIRIES = frozenset(
     {"size", "len", "kind", "huge", "digits", "bit_size", "dot_product"}
 )
 
-# Reductions with a scalar result in the absence of DIM.
-SCALAR_REDUCTIONS = frozenset(
-    {
-        "all",
-        "any",
-        "count",
-        "iall",
-        "iany",
-        "iparity",
-        "maxval",
-        "minval",
-        "norm2",
-        "parity",
-        "product",
-        "sum",
-    }
+# Reductions eligible for writing out an ASSOCIATE selector when their
+# only argument is the array.
+SELECTOR_REDUCTIONS = frozenset(
+    {"sum", "product", "minval", "maxval", "count", "any", "all"}
 )
 
 # The intrinsic functions that give the scalar bound of one dimension where
@@ -841,8 +829,8 @@ class Scopes:
         A scope that names the function makes it an array, whose element at
         scalar subscripts is a scalar, or a routine, which
         ``calls_function`` tells.
-        Inquiries, reductions without DIM, bounds with DIM and elemental
-        functions of scalars can give scalar subscripts.
+        Inquiries, single-argument reductions, bounds with DIM and
+        elemental functions of scalars can give scalar subscripts.
         """
         name = get_reference_name(reference)
         arguments = list_actual_arguments(reference)
@@ -851,8 +839,11 @@ class Scopes:
 
         if name in _INQUIRIES:
             return True
-        if name in SCALAR_REDUCTIONS:
-            return find_dim_argument(arguments) is None
+        if name in SELECTOR_REDUCTIONS:
+            # Writing out a selector repeats its evaluation.
+            # Keep reductions with additional arguments in the construct,
+            # even if assignment analysis can determine their rank.
+            return len(arguments) == 1
         if name in BOUND_INTRINSICS:
             return find_dim_argument(arguments) is not None
         return name in ELEMENTAL_INTRINSICS and all(
