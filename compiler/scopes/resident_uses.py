@@ -539,6 +539,11 @@ class _ArrayUses:
             or DERIVED_TYPE.fullmatch(str(binding.dtype).lower()) is None
         ):
             return []
+        if (
+            kind_of(name) == "Name"
+            and find_stand_in(self.analysis, self.routine, name) is None
+        ):
+            binding = rename_binding_as_written(binding, name)
         return list_array_components(self.analysis, scope, binding, scope)
 
     def collect_named_arrays(self, node: Base) -> set[str]:

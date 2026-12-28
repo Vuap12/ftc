@@ -755,8 +755,8 @@ class SourceRoutines(NamedTuple):
     # Assignment interfaces by declaring scope, subject to USE association.
     assignments: Mapping[int, Callees] = {}
 
-    # Private assignment bindings by declaring scope. Public ones travel
-    # with the object and are listed under None.
+    # Private assignment bindings by declaring scope.
+    # Public ones travel with the object and are listed under None.
     type_assignments: Mapping[int | None, Callees] = {}
 
     # Whether a polymorphic object may have a type with a FINAL binding that
@@ -852,7 +852,7 @@ def read_source_routines(
     )
 
 
-def _as_operation(found: Iterable[Callees]) -> Callees:
+def _join_operation_callees(found: Iterable[Callees]) -> Callees:
     """Pass the operands of an operation by position, even for PASS."""
     return join_callees(
         callees._replace(
@@ -862,6 +862,14 @@ def _as_operation(found: Iterable[Callees]) -> Callees:
         )
         for callees in found
     )
+
+
+class _AssignmentBinding(NamedTuple):
+    """A specific binding of a type's generic assignment."""
+
+    # The declaring scope for a private assignment, None for a public one.
+    scope: int | None
+    name: str
 
 
 def _read_derived_types(
@@ -878,7 +886,7 @@ def _read_derived_types(
     operators: dict[str, list[Callees]] = {}
     assignments: dict[int, list[Callees]] = {}
     type_assignments: dict[int | None, list[Callees]] = {}
-    inherited: list[tuple[int | None, str]] = []
+    inherited: list[_AssignmentBinding] = []
     pointer_components: set[str] = set()
     pointer_targets: set[str] = set()
 
@@ -898,7 +906,7 @@ def _read_derived_types(
                 (name,) = list_declared_names(header)
                 parents[name] = get_extended_type(header)
                 specific_bindings: dict[str, Callees] = {}
-                assignment_bindings: list[tuple[int | None, str]] = []
+                assignment_bindings: list[_AssignmentBinding] = []
                 default = "public"
                 for binding in walk(item):
                     if kind_of(binding) == "Binding_Private_Stmt":
@@ -932,7 +940,9 @@ def _read_derived_types(
                                     listed.access or default
                                 ) == "private"
                                 assignment_bindings.extend(
-                                    (id(owner) if private else None, each)
+                                    _AssignmentBinding(
+                                        id(owner) if private else None, each
+                                    )
                                     for each in listed.bindings
                                 )
                             generic.setdefault(spec, set()).update(
@@ -940,13 +950,14 @@ def _read_derived_types(
                             )
                     elif kind_of(binding) == "Proc_Component_Def_Stmt":
                         pointer_components.update(list_declared_names(binding))
-                for scope, target in assignment_bindings:
-                    if target in specific_bindings:
-                        type_assignments.setdefault(scope, []).append(
-                            specific_bindings[target]
-                        )
+
+                for assignment in assignment_bindings:
+                    if assignment.name in specific_bindings:
+                        type_assignments.setdefault(
+                            assignment.scope, []
+                        ).append(specific_bindings[assignment.name])
                     else:
-                        inherited.append((scope, target))
+                        inherited.append(assignment)
             elif kind == "Proc_Decl":
                 target = get_initial_target(item)
                 if kind_of(target) == "Name":
@@ -970,14 +981,20 @@ def _read_derived_types(
                         assignments.setdefault(id(owner), []).append(targets)
 
     bindings = {name: join_callees(found) for name, found in bound.items()}
+
     # For inherited and deferred bindings, keep all possible implementations.
-    for scope, target in inherited:
-        if target in bindings:
-            type_assignments.setdefault(scope, []).append(bindings[target])
+    for assignment in inherited:
+        if assignment.name in bindings:
+            type_assignments.setdefault(assignment.scope, []).append(
+                bindings[assignment.name]
+            )
+
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
         if read_generic_specs(name):
-            operators.setdefault(name, []).append(_as_operation(found))
+            operators.setdefault(name, []).append(
+                _join_operation_callees(found)
+            )
         else:
             bindings[name] = join_callees(
                 [bindings.get(name, Callees()), *found]
@@ -1002,7 +1019,8 @@ def _read_derived_types(
             key: join_callees(group) for key, group in assignments.items()
         },
         type_assignments={
-            key: _as_operation(group) for key, group in type_assignments.items()
+            key: _join_operation_callees(group)
+            for key, group in type_assignments.items()
         },
         defines_final=finalizes,
         # A polymorphic object of a type without FINAL may be of an

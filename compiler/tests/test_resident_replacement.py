@@ -47,14 +47,19 @@ def prepare_step(
     update_b=False,
     bindings="",
     component=ALLOCATABLE,
+    modules="",
+    imports="",
 ):
     """Prepare an Entry that changes the array before the host statement."""
     if entry is None:
         entry = write_increment(array, update_b)
+    declarations = "" if imports else write_declarations(component, bindings)
     source = dedent(f"""\
+        {modules}
         module m
+        {imports}
         implicit none
-        {write_declarations(component, bindings)}
+        {declarations}
         {extra}
         contains
         subroutine step(n)
@@ -106,6 +111,8 @@ REPLACEMENTS = [
     ("obj%c", "obj = other"),
 ]
 
+INCLUDING_NESTED = [*REPLACEMENTS, ("out%in%c", "out%in = other")]
+
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
 @pytest.mark.parametrize(
@@ -136,9 +143,7 @@ def test_replacement_when_allocated_releases(tmp_path, array, action, guard):
     check_access_before(host, statement, array, release)
 
 
-@pytest.mark.parametrize(
-    ("array", "action"), [*REPLACEMENTS, ("out%in%c", "out%in = other")]
-)
+@pytest.mark.parametrize(("array", "action"), INCLUDING_NESTED)
 @pytest.mark.parametrize("suffix", ["", "; print *, n"])
 def test_replacement_releases_inside_if(tmp_path, array, action, suffix):
     statement = f"if (n > 3) {action}{suffix}"
@@ -172,9 +177,7 @@ def test_block_if_observes_before_test_and_releases_inside(
     assert host.count(release(array)) == 1
 
 
-@pytest.mark.parametrize(
-    ("array", "action"), REPLACEMENTS + [("out%in%c", "out%in = other")]
-)
+@pytest.mark.parametrize(("array", "action"), INCLUDING_NESTED)
 @pytest.mark.parametrize("conditional", [True, False])
 def test_replacement_in_host_loop_takes_if_loop_runs(
     tmp_path, array, action, conditional
@@ -483,6 +486,13 @@ def write_assignment_bindings(
         generic{access} :: assignment(=){arrow}add_to""")
 
 
+def check_access_in_add_to(host, access, value):
+    """Check that add_to alone performs the handover before reading l%c."""
+    caller, callee = host.split("subroutineadd_to(l,r)")
+    assert "resident%" not in caller
+    assert callee.index(access) < callee.index(f"l%c=l%c+{value}")
+
+
 class Assignment(NamedTuple):
     """The right operand, its dummy, the term added and the callee access."""
 
@@ -561,9 +571,7 @@ def test_defined_assignment_leaves_access_to_callee(
             routines=add_to,
         )
     )
-    caller, callee = host.split("subroutineadd_to(l,r)")
-    assert "resident%" not in caller
-    assert callee.index(case.access) < callee.index(f"l%c=l%c+{case.value}")
+    check_access_in_add_to(host, case.access, case.value)
 
 
 @pytest.mark.parametrize(
@@ -769,12 +777,11 @@ def test_array_operand_of_defined_assignment(tmp_path, rhs, defined, separate):
         )
     )
     _, body = host.split("subroutineassign()")
-    caller, callee = body.split("subroutineadd_to(l,r)")
-    if not defined:
-        assert caller.index(release("obj%c")) < caller.index(f"obj={rhs}")
+    if defined:
+        check_access_in_add_to(body, take("l%c"), "r(1)")
     else:
-        assert "resident%" not in caller
-        assert callee.index(take("l%c")) < callee.index("l%c=l%c+r(1)")
+        caller = body.split("subroutineadd_to(l,r)")[0]
+        check_access_before(caller, f"obj={rhs}", "obj%c", release)
 
 
 def test_shadowed_allocation_test_does_not_guarantee_release(tmp_path):
@@ -930,9 +937,7 @@ def test_assignment_of_extended_type(tmp_path, rhs, explicit_call):
             tmp_path, statement, array="ext%c", extra=extra, routines=routine
         )
     )
-    caller, callee = host.split("subroutineadd_to(l,r)")
-    assert "resident%" not in caller
-    assert callee.index(take("l%c")) < callee.index("l%c=l%c+r%c")
+    check_access_in_add_to(host, take("l%c"), "r%c")
 
 
 def test_shadowed_inquiry_reads_component(tmp_path):
@@ -960,26 +965,18 @@ def prepare_imported_step(
     bindings="",
 ):
     """Update an imported array before the host statement."""
-    source = dedent(f"""\
+    sources = dedent(f"""\
         module data
           {write_declarations(bindings=bindings)}
           {interface}
           {routines}
         end module
-        {modules}
-        module m
-          {imports}
-          implicit none
-        contains
-          subroutine step(n)
-            integer, intent(in) :: n
-            integer :: i
-            {write_increment(array)}
-            {statement}
-          end subroutine
-        end module""")
-    _, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::step",))
-    return extract_host_code(texts["m.f90"].lower())
+        {modules}""")
+    return extract_host_code(
+        prepare_step(
+            tmp_path, statement, array=array, modules=sources, imports=imports
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -1085,7 +1082,9 @@ def test_assignment_uses_accessible_bindings(
             "obj%c",
             statement,
             bindings=bindings,
-            routines=f"contains\n{routine}",
+            routines=dedent(f"""\
+                contains
+                {routine}"""),
         )
     else:
         host = extract_host_code(
@@ -1102,3 +1101,22 @@ def test_assignment_uses_accessible_bindings(
         assert "resident%" not in caller
     else:
         check_access_before(caller, statement, "obj%c", release)
+
+
+@pytest.mark.parametrize(
+    ("owner", "array", "statement", "access"),
+    [
+        ("obj", "x%c", "x = other", release),
+        ("obj", "x%c", "x = x", take),
+        ("obj", "x%c", "other = x", observe),
+        ("out", "x%in%c", "x = outer_t(x%in)", take),
+        ("out", "x%in%c", "x%in = other", release),
+    ],
+)
+def test_whole_object_uses_imported_name(
+    tmp_path, owner, array, statement, access
+):
+    imports = f"use data, only: x => {owner}, other, outer_t"
+    host = prepare_imported_step(tmp_path, imports, array, statement)
+    check_access_before(host, statement, array, access)
+    assert f"({owner}%" not in host
