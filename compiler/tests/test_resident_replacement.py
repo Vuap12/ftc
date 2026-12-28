@@ -50,7 +50,7 @@ def prepare_step(
     return texts["m.f90"].lower()
 
 
-def after_entry(text):
+def extract_host_code(text):
     """Skip the Entry's native fallback and join continued calls."""
     entry, _, host = text.partition("end do")
     assert "fort_device_run(" in entry
@@ -87,7 +87,7 @@ def test_conditional_replacement_takes_before_test(
 ):
     label = "20 " if guard == "n > 3" else ""
     statement = f"{label}if ({guard.format(x=array)}) {action}"
-    host = after_entry(prepare_step(tmp_path, statement, array=array))
+    host = extract_host_code(prepare_step(tmp_path, statement, array=array))
     assert host.index(take(array)) < host.index(statement.replace(" ", ""))
     assert release(array) not in host
 
@@ -99,7 +99,7 @@ def test_conditional_replacement_takes_before_test(
 )
 def test_replacement_when_allocated_releases(tmp_path, array, action, guard):
     statement = f"if ({guard.format(x=array)}) {action}" if guard else action
-    host = after_entry(prepare_step(tmp_path, statement, array=array))
+    host = extract_host_code(prepare_step(tmp_path, statement, array=array))
     assert host.index(release(array)) < host.index(statement.replace(" ", ""))
     assert take(array) not in host
 
@@ -108,7 +108,7 @@ def test_replacement_when_allocated_releases(tmp_path, array, action, guard):
 @pytest.mark.parametrize("suffix", ["", "; print *, n"])
 def test_replacement_releases_inside_if(tmp_path, array, action, suffix):
     statement = f"if (n > 3) {action}{suffix}"
-    host = after_entry(prepare_step(tmp_path, statement, array=array))
+    host = extract_host_code(prepare_step(tmp_path, statement, array=array))
     assert (
         host.index("if(n>3)then")
         < host.index(release(array))
@@ -128,7 +128,7 @@ def test_block_if_observes_before_test_and_releases_inside(
         if ({array}(1) > 3) then
           {action}
         end if""")
-    host = after_entry(prepare_step(tmp_path, statement, array=array))
+    host = extract_host_code(prepare_step(tmp_path, statement, array=array))
     assert (
         host.index(observe(array))
         < host.index(f"if({array}(1)>3)then")
@@ -151,7 +151,7 @@ def test_replacement_in_host_loop_takes_if_loop_runs(
           {"if (i == n) " if conditional else ""}{action}
           {"continue" if conditional else "exit"}
         end do""")
-    host = after_entry(prepare_step(tmp_path, statement, array=array))
+    host = extract_host_code(prepare_step(tmp_path, statement, array=array))
     assert (
         host.index("resident%active.and.((n)>=(1))")
         < host.index(take(array))
@@ -161,7 +161,7 @@ def test_replacement_in_host_loop_takes_if_loop_runs(
 
 
 def test_deallocate_with_status_releases(tmp_path):
-    host = after_entry(prepare_step(tmp_path, "deallocate(a, stat=ierr)"))
+    host = extract_host_code(prepare_step(tmp_path, "deallocate(a, stat=ierr)"))
     assert host.index(release("a")) < host.index("deallocate(a,stat=ierr)")
 
 
@@ -175,7 +175,7 @@ def test_allocation_test_covers_only_one_object(tmp_path, objects):
         if (allocated(a)) deallocate({objects})""")
     text = prepare_step(tmp_path, statement, guard="if (allocated(a)) then")
     assert text.count("fort_device_run(") == 2
-    host = after_entry(text[text.index("end do") + len("end do") :])
+    host = extract_host_code(text[text.index("end do") + len("end do") :])
     test = host.index("if(allocated(a))deallocate")
     assert host.index(release("a")) < test
     assert host.index(take("b")) < test
@@ -186,7 +186,7 @@ def test_allocation_test_covers_only_one_object(tmp_path, objects):
 def test_deallocate_two_arrays(tmp_path, conditional):
     guard = "if (a(1) > 3) " if conditional else ""
     statement = guard + "deallocate(a, b)"
-    host = after_entry(prepare_step(tmp_path, statement, both=True))
+    host = extract_host_code(prepare_step(tmp_path, statement, both=True))
     for array in ("a", "b"):
         access = take if conditional else release
         assert host.index(access(array)) < host.index(
@@ -202,7 +202,7 @@ def test_deallocate_two_arrays(tmp_path, conditional):
 def test_move_preserves_source(tmp_path, array, arguments, conditional):
     guard = f"if ({array}(1) > 3) " if conditional else ""
     statement = f"{guard}call move_alloc({arguments.format(x=array)})"
-    host = after_entry(
+    host = extract_host_code(
         prepare_step(tmp_path, statement, array=array, both=True)
     )
     access = take if conditional else release
@@ -214,32 +214,17 @@ def test_move_preserves_source(tmp_path, array, arguments, conditional):
 
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
-@pytest.mark.parametrize("loop", [False, True])
-def test_called_replacement_ends_stay_before_loop(
-    tmp_path, array, action, loop
-):
+def test_called_replacement_takes_before_test(tmp_path, array, action):
     drop = dedent(f"""\
         subroutine drop()
           if ({array}(1) > 3) {action}
         end subroutine""")
-    statement = (
-        dedent("""\
-        do i = 1, n
-          print *, i
-          if (i == n) call drop()
-        end do""")
-        if loop
-        else "call drop()"
+    host = extract_host_code(
+        prepare_step(tmp_path, "call drop()", array=array, routines=drop)
     )
-    host = after_entry(
-        prepare_step(tmp_path, statement, array=array, routines=drop)
-    )
-    if loop:
-        assert host.index("resident%end_epoch") < host.index("doi=1,n")
-    else:
-        body = host.split("subroutinedrop()")[1]
-        assert body.index(take(array)) < body.index(f"if({array}(1)>3)")
-        assert release(array) not in host
+    body = host.split("subroutinedrop()")[1]
+    assert body.index(take(array)) < body.index(f"if({array}(1)>3)")
+    assert release(array) not in host
 
 
 SCALE = dedent("""\
@@ -284,7 +269,7 @@ def test_assignment_reads_old_values(tmp_path, rhs, routines, conditional):
         extra="type(holder), pointer :: ptr",
         routines=routines,
     )
-    host = after_entry(text)
+    host = extract_host_code(text)
     assert release("obj%c") not in host
     assert host.index(take("obj%c")) < host.index("obj=")
     if conditional:
@@ -297,11 +282,12 @@ def test_assignment_reads_old_values(tmp_path, rhs, routines, conditional):
         ("holder(b)", ""),
         ("holder(b * size(obj%c))", ""),
         ("holder(b * size(dim=1, array=obj%c))", ""),
+        ("holder(b * sum(shape(source=obj%c)))", ""),
         ("made()", MADE.replace("obj%c * 2", "[1.0d0]")),
     ],
 )
 def test_assignment_without_value_read_releases(tmp_path, rhs, routines):
-    host = after_entry(
+    host = extract_host_code(
         prepare_step(tmp_path, f"obj = {rhs}", array="obj%c", routines=routines)
     )
     assert host.index(release("obj%c")) < host.index("obj=")
@@ -316,7 +302,7 @@ def test_assignment_without_value_read_releases(tmp_path, rhs, routines):
     ],
 )
 def test_constant_size_component(tmp_path, statement, access):
-    host = after_entry(
+    host = extract_host_code(
         prepare_step(
             tmp_path,
             statement,
@@ -349,7 +335,7 @@ def test_nested_object_access(tmp_path, statement, access):
         if statement.startswith("read")
         else "real(8), allocatable :: c(:)"
     )
-    host = after_entry(
+    host = extract_host_code(
         prepare_step(
             tmp_path,
             statement,
@@ -373,7 +359,9 @@ def test_nested_object_replaced_between_entries(tmp_path):
         do i = 1, n
           out%in%c(i) = out%in%c(i) + 2
         end do""")
-    host = after_entry(prepare_step(tmp_path, statement, array="out%in%c"))
+    host = extract_host_code(
+        prepare_step(tmp_path, statement, array="out%in%c")
+    )
     assert (
         host.index(release("out%in%c"))
         < host.index("out%in=other")
@@ -381,18 +369,28 @@ def test_nested_object_replaced_between_entries(tmp_path):
     )
 
 
-def test_nested_object_replaced_by_call_in_loop(tmp_path):
+@pytest.mark.parametrize(
+    ("array", "action"),
+    [
+        *(
+            (array, f"if ({array}(1) > 3) {action}")
+            for array, action in REPLACEMENTS
+        ),
+        ("out%in%c", "out%in = other"),
+    ],
+)
+def test_called_replacement_ends_stay_before_loop(tmp_path, array, action):
     statement = dedent("""\
         do i = 1, n
           print *, i
           if (i == n) call drop()
         end do""")
-    drop = dedent("""\
+    drop = dedent(f"""\
         subroutine drop()
-          out%in = other
+          {action}
         end subroutine""")
-    host = after_entry(
-        prepare_step(tmp_path, statement, array="out%in%c", routines=drop)
+    host = extract_host_code(
+        prepare_step(tmp_path, statement, array=array, routines=drop)
     )
     assert host.index("resident%end_epoch") < host.index("doi=1,n")
 
@@ -411,7 +409,7 @@ def test_defined_assignment_leaves_access_to_callee(tmp_path, statement):
           type(holder), intent(in) :: r
           l%c = l%c + r%c
         end subroutine""")
-    host = after_entry(
+    host = extract_host_code(
         prepare_step(
             tmp_path, statement, array="obj%c", extra=interface, routines=add_to
         )
@@ -421,7 +419,18 @@ def test_defined_assignment_leaves_access_to_callee(tmp_path, statement):
     assert callee.index(take("l%c")) < callee.index("l%c=l%c+r%c")
 
 
-def test_unrelated_defined_assignment_keeps_intrinsic_replacement(tmp_path):
+@pytest.mark.parametrize(
+    ("rhs", "access"),
+    [
+        ("other", release),
+        ("(other)", release),
+        ("holder(b)", release),
+        ("scaled(obj)", take),
+    ],
+)
+def test_unrelated_defined_assignment_keeps_intrinsic_replacement(
+    tmp_path, rhs, access
+):
     interface = dedent("""\
         interface assignment(=)
           module procedure assign_number
@@ -432,19 +441,22 @@ def test_unrelated_defined_assignment_keeps_intrinsic_replacement(tmp_path):
           integer, intent(in) :: r
           l%c = [real(r, 8)]
         end subroutine""")
-    host = after_entry(
+    host = extract_host_code(
         prepare_step(
             tmp_path,
-            "obj = other",
+            f"obj = {rhs}",
             array="obj%c",
             extra=interface,
-            routines=assign,
+            routines=assign + "\n" + SCALE,
         )
     )
-    assert host.index(release("obj%c")) < host.index("obj=other")
+    assert host.index(access("obj%c")) < host.index("obj=")
+    if access == take:
+        assert release("obj%c") not in host
 
 
-def test_read_through_pointer_component_takes_old_values(tmp_path):
+@pytest.mark.parametrize("rhs", ["link%ptr", "made()"])
+def test_read_through_pointer_component_takes_old_values(tmp_path, rhs):
     extra = dedent("""\
         type link_t
           type(holder), pointer :: ptr
@@ -453,15 +465,35 @@ def test_read_through_pointer_component_takes_old_values(tmp_path):
     routines = dedent("""\
         subroutine connect()
           link%ptr => obj
-        end subroutine""")
-    host = after_entry(
+        end subroutine
+        function made() result(to)
+          type(holder) :: to
+          to = link%ptr
+        end function""")
+    host = extract_host_code(
         prepare_step(
             tmp_path,
-            "obj = link%ptr",
+            f"obj = {rhs}",
             array="obj%c",
             extra=extra,
             routines=routines,
         )
     )
     assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=link%ptr")
+    assert host.index(take("obj%c")) < host.index("obj=")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "deallocate(a, stat=errors(int(a(1))))",
+        "if (allocated(a)) deallocate(a, stat=errors(int(a(1))))",
+        "call move_alloc(b, a, stat=errors(int(a(1))))",
+    ],
+)
+def test_status_subscript_reads_old_values(tmp_path, statement):
+    host = extract_host_code(
+        prepare_step(tmp_path, statement, extra="integer :: errors(20)")
+    )
+    assert release("a") not in host
+    assert host.index(take("a")) < host.index(statement.replace(" ", ""))

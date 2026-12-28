@@ -51,14 +51,17 @@ from compiler.frontend.syntax import (
     find_part,
     get_argument_list,
     get_assignment_target,
+    get_assignment_value,
     get_namelist_group,
     get_reference_name,
+    get_result_name,
     get_specifier,
     kind_of,
     list_actual_arguments,
     list_names_given_values,
     list_operands,
     list_reference_parts,
+    require_header,
     unwrap_parentheses,
     unwrap_substring,
 )
@@ -75,6 +78,7 @@ from compiler.scopes.associate_names import (
 )
 from compiler.scopes.numerical import find_known_access
 from compiler.scopes.resident_calls import (
+    DeclaredType,
     bind_actuals,
     calls_pure_scalar_function,
     find_declared_type,
@@ -99,6 +103,7 @@ from compiler.scopes.resident_syntax import (
     LEAVING,
     OPAQUE,
     REENTRANT,
+    SUBSCRIPTS,
     UNRESOLVED,
     collect_allocation_shapes,
     collect_assigned_names,
@@ -340,6 +345,10 @@ class ArrayUses(NamedTuple):
     # ``is_askable_pointer``).
     pointers: set[str]
 
+    # Expressions evaluated before the old allocation goes, including the
+    # right side of an assignment and subscripts in a status specifier.
+    before_release: tuple[Base, ...] = ()
+
 
 class _ArrayUses:
     """
@@ -347,7 +356,15 @@ class _ArrayUses:
     statement.
     """
 
-    def __init__(self, facts: ExportFacts, routine: Routine) -> None:
+    def __init__(
+        self,
+        facts: ExportFacts,
+        routine: Routine,
+        *,
+        checking_reads: bool = False,
+    ) -> None:
+        self.checking_reads = checking_reads
+        self.before_release: list[Base] = []
         self.facts, self.analysis, self.routine = facts, facts.analysis, routine
         self.arrays: dict[str, Binding] = {}
         self.calls: set[str] = set()
@@ -645,6 +662,7 @@ class _ArrayUses:
         for name in ("stat", "errmsg"):
             if name in given:
                 self._note_written_argument(given[name])
+                self.before_release.append(given[name])
 
         self.moved.add(id(given["from"]))
         self.released.update(
@@ -667,28 +685,65 @@ class _ArrayUses:
             and self._find_held_array(node) is not None
         )
 
-    def _may_assign(self, routine: str, operands: Sequence[Base]) -> bool:
-        """Exclude assignment routines for a different declared type."""
+    def _find_operand_type(self, value: Base) -> DeclaredType | None:
+        """Find the type of a variable, a constructor or a function result."""
+        value = unwrap_parentheses(value)
+        for site in list_call_sites(self.facts, self.routine, value):
+            if site.node is not value:
+                continue
+            targets = site.list_source_targets()
+            if len(targets) != 1:
+                return None
+            function = find_routine(self.analysis, targets[0])
+            if (
+                function is None
+                or kind_of(function.scope.node) != "Function_Subprogram"
+            ):
+                return None
+            result = get_result_name(require_header(function.scope.node))
+            binding = function.scope.bindings.get(result)
+            if binding is None:
+                return None
+            return read_declared_type(function.scope, binding.dtype)
+
+        declared = find_declared_type(self.analysis, self.routine, value)
+        if declared is None and kind_of(value) in {
+            "Part_Ref",
+            "Structure_Constructor",
+        }:
+            name = get_reference_name(value)
+            scope = find_source_scope(self.analysis, value, self.routine.scope)
+            if self.analysis.derived_types.resolve(scope, name):
+                return read_declared_type(scope, f"type({name})")
+        return declared
+
+    def _matches_assignment(
+        self, routine: str, operands: Sequence[Base]
+    ) -> bool | None:
+        """Match both operands, leaving uncertain overloads undecided."""
         callee = find_routine(self.analysis, routine)
-        if callee is None:
-            return True
+        if callee is None or len(callee.arguments) != 2:
+            return None
 
         types = self.analysis.derived_types
         for value, dummy in bind_actuals(callee, operands):
-            if dummy is None or dummy.dtype.startswith("class"):
-                continue
-
-            actual = find_declared_type(self.analysis, self.routine, value)
-            if actual is None or actual.name is None:
-                continue
+            actual = self._find_operand_type(value)
+            if dummy is None or actual is None:
+                return None
 
             expected = read_declared_type(callee.scope, dummy.dtype)
-            if expected.name is None:
-                return False
+            if expected.name is None or actual.name is None:
+                if expected.dtype.startswith("class"):
+                    return None
+                if actual.name or expected.name:
+                    return False
+                return None
             given = types.resolve(actual.scope, actual.name)
             wanted = types.resolve(expected.scope, expected.name)
-            if given and wanted and given.node is not wanted.node:
-                return False
+            if not given or not wanted:
+                return None
+            if given.node is not wanted.node:
+                return None if expected.dtype.startswith("class") else False
         return True
 
     def _note_call(self, site: CallSite) -> None:
@@ -699,13 +754,19 @@ class _ArrayUses:
             target = get_assignment_target(site.node)
             if self.list_held_arrays(target):
                 operands = list_operands(site.node)
-                if not (found.reason or found.outside) and not any(
-                    self._may_assign(item.routine, operands)
+                matches = {
+                    self._matches_assignment(item.routine, operands)
                     for item in found.routines
-                ):
+                }
+                if True in matches:
+                    self.defined.add(id(target))
+                    call = call._replace(actuals=operands)
+                elif None in matches or found.reason or found.outside:
+                    # Either the routine or intrinsic assignment can run.
+                    self.before_release.append(target)
+                else:
                     return
-                self.defined.add(id(target))
-                call = call._replace(actuals=operands)
+
         if (
             found.routines == (Callee(INTRINSIC + "move_alloc"),)
             and not found.reason
@@ -850,6 +911,11 @@ class _ArrayUses:
                     reference
                 ):
                     self._note_store(unwrap_substring(reference))
+                    if (
+                        find_parent_of_kind(reference, "Dealloc_Opt")
+                        is not None
+                    ):
+                        self.before_release.append(reference)
             elif kind is ChangeKind.DEALLOCATE:
                 self._note_deallocation(reference)
             elif kind is ChangeKind.ALLOCATE:
@@ -888,6 +954,9 @@ class _ArrayUses:
         ends the stay. To take ``pts`` would not cover the memory of
         ``pts(k)%ip``: the domain would keep its copy of what is freed.
         """
+        self.before_release.extend(
+            item for item in walk(reference) if kind_of(item) == SUBSCRIPTS
+        )
         self.written.update(self.find_component_array(reference))
         self.released.update(
             self.collect_named_arrays(find_leading_name(reference))
@@ -1003,6 +1072,9 @@ class _ArrayUses:
             if id(ref) in inquired or id(ref) in self.moved:
                 continue
 
+            if self.checking_reads and self.is_through_pointer_component(ref):
+                self.calls.add(OPAQUE)
+
             # A reference through an associate name, as the selector writes it.
             stand_in = find_stand_in(self.analysis, self.routine, ref)
             target = stand_in.reference if stand_in is not None else ref
@@ -1104,9 +1176,10 @@ class _ArrayUses:
             target = get_assignment_target(statement)
             if id(target) in self.defined:
                 continue
-            self.released.update(
-                binding.root for binding in self.list_held_arrays(target)
-            )
+            held = self.list_held_arrays(target)
+            if held:
+                self.released.update(binding.root for binding in held)
+                self.before_release.append(get_assignment_value(statement))
 
     def scan(self, node: Base) -> None:
         """
@@ -1146,6 +1219,7 @@ class _ArrayUses:
         )
         return ArrayUses(
             arrays=self.arrays,
+            before_release=tuple(self.before_release),
             calls=self.calls | ({OPAQUE} if unknown else set()),
             elsewhere=self.elsewhere,
             written=self.written & named,
@@ -1258,16 +1332,46 @@ def is_askable_pointer(binding: Binding, assigned: Collection[str]) -> bool:
     )
 
 
-def reads_pointer_component(
-    facts: ExportFacts, routine: Routine, node: Base
-) -> bool:
-    """Tell whether a value may come through a pointer component."""
-    uses = _ArrayUses(facts, routine)
-    inquired = collect_inquired_arguments(node)
-    return any(
-        id(ref) not in inquired and uses.is_through_pointer_component(ref)
-        for ref in walk(node, Data_Ref)
-    )
+def find_replacement_reads(
+    facts: ExportFacts, routine: Routine, uses: ArrayUses
+) -> set[str]:
+    """
+    Find arrays the host may read before replacing them.
+
+    A function can read a module array even when no argument names it.
+    Include followed routines here since their own Host access comes too
+    late to recover a discarded value.
+    """
+    if not uses.released or not uses.before_release:
+        return set()
+
+    def scan(owner: Routine, nodes: Sequence[Base]) -> ArrayUses:
+        reads = _ArrayUses(facts, owner, checking_reads=True)
+        for node in nodes:
+            reads.scan(node)
+        return reads.build_uses()
+
+    def read_body(owner: Routine, body: Base) -> ArrayUses:
+        return facts.answers(
+            "reads before replacement", (body,), lambda: scan(owner, (body,))
+        )
+
+    needed: set[str] = set()
+    seen: set[str] = set()
+    pending = [scan(routine, uses.before_release)]
+    while pending:
+        reads = pending.pop()
+        if OPAQUE in reads.calls or any(
+            "pointer" in binding.attributes for binding in reads.arrays.values()
+        ):
+            return uses.released
+        needed.update(reads.arrays)
+        for name in reads.calls - seen:
+            seen.add(name)
+            callee = find_routine(facts.analysis, name)
+            if callee is not None and callee.execution is not None:
+                pending.append(read_body(callee, callee.execution))
+    return needed
 
 
 def collect_array_uses(

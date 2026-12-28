@@ -46,21 +46,20 @@ DO_STATEMENT = "Nonlabel_Do_Stmt"
 SUBSCRIPTS = "Section_Subscript_List"
 
 # The intrinsic functions that ask about an array without reading a value of it.
-INQUIRIES = frozenset(
-    {
-        "lbound",
-        "ubound",
-        "size",
-        "shape",
-        "allocated",
-        "associated",
-        "present",
-        "kind",
-        "rank",
-        "storage_size",
-        "is_contiguous",
-    }
-)
+_INQUIRY_ARGUMENT = {
+    "lbound": "array",
+    "ubound": "array",
+    "size": "array",
+    "shape": "source",
+    "allocated": "array",
+    "associated": "pointer",
+    "present": "a",
+    "kind": "x",
+    "rank": "a",
+    "storage_size": "a",
+    "is_contiguous": "array",
+}
+INQUIRIES = frozenset(_INQUIRY_ARGUMENT)
 
 # The statements that open the parts of a construct whose own statements are
 # host code.
@@ -464,19 +463,12 @@ def collect_inquired_arguments(
 
     They are asked about, not read: ``a`` in ``size(a, 1)``.
     """
-    found: set[int] = set()
-    for reference in walk(node, Intrinsic_Function_Reference):
-        name = get_reference_name(reference)
-        if name not in inquiries:
-            continue
-
-        arguments = list_actual_arguments(reference)
-        if name in {"size", "lbound", "ubound", "allocated"}:
-            found.update(
-                id(value)
-                for value, dummy in pair_actuals(("array",), arguments)
-                if dummy == "array"
-            )
-        elif arguments:
-            found.add(id(arguments[0]))
-    return found
+    return {
+        id(value)
+        for reference in walk(node, Intrinsic_Function_Reference)
+        if (name := get_reference_name(reference)) in inquiries
+        for value, dummy in pair_actuals(
+            (_INQUIRY_ARGUMENT[name],), list_actual_arguments(reference)
+        )
+        if dummy is not None
+    }

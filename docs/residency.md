@@ -173,9 +173,10 @@ handled at the call. A host OpenMP construct in a Followed routine normally gets
 - Before intrinsic whole-object assignment, `DEALLOCATE` or `MOVE_ALLOC`, FTC can release an array
   when the statement will discard its old values before the host can read them. For example,
   `current = other` can release `current%energy`. For `current = scaled(current)`, the host takes
-  the array first so that `scaled` sees the latest values. The host also takes the array if a condition
-  or loop can skip the replacement. In `if (allocated(a)) deallocate(a, b)`, only `a` is certain
-  to be discarded whenever allocated. The host takes `b` because it may survive.
+  the array first so that `scaled` sees the latest values.
+- In `if (n > 3) deallocate(a)`, FTC can release `a` inside the IF. When Host access must precede
+  a condition or loop, the host takes any array that might survive. For example, before
+  `if (allocated(a)) deallocate(a, b)`, FTC releases `a` and the host takes `b`.
 
 ### Array copies
 
