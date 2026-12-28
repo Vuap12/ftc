@@ -835,7 +835,9 @@ class _Targets:
                 if (
                     origin is None
                     or origin.name
-                    not in self.model.modules.read_declaring(origin).variables
+                    not in self.model.modules.read_declaring(
+                        origin
+                    ).declarations
                 ):
                     return
             target = _Interface(None)

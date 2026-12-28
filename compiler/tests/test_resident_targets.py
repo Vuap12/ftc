@@ -381,7 +381,6 @@ def test_unknown_call_keeps_possible_binding_but_c_interface_stays_unchanged(
     ],
 )
 def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
-    api = (CALLBACKS / "relay.f90").read_text()
     name = "run" if "=>" in imports else "unknown"
     bound = "relay" in imports
     module = dedent(f"""\
@@ -402,7 +401,7 @@ def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
         """)
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
     assert "TARGET :: x(3)" in texts["m.f90"]
-    check_syntax(tmp_path, {"api.f90": api, **texts})
+    check_syntax(tmp_path, texts, dependencies=[CALLBACKS / "relay.f90"])
 
 
 @pytest.mark.parametrize("use", ["p => work", "call apply(work)"])
@@ -1890,9 +1889,8 @@ def test_separate_module_body_inherits_callback_interface(
     check_syntax(tmp_path, texts)
 
 
-@pytest.mark.parametrize(
-    ("caller_kind", "callee_kind"), [(4, 4), (8, 4), (4, 8), (8, 8)]
-)
+@pytest.mark.parametrize("caller_kind", [4, 8])
+@pytest.mark.parametrize("callee_kind", [4, 8])
 def test_separate_module_overload_uses_kind_from_interface(
     tmp_path, caller_kind, callee_kind
 ):
@@ -1911,9 +1909,9 @@ def test_separate_module_overload_uses_kind_from_interface(
         end submodule
         """)
     _, texts = prepare_sources(
-        tmp_path, {"m.f90": module.read_text(), "impl.f90": body}, ("m::idle",)
+        tmp_path, {module.name: module, "impl.f90": body}, ("m::idle",)
     )
-    assert "TARGET :: y(3)" in texts["m.f90"]
+    assert "TARGET :: y(3)" in texts[module.name]
     check_syntax(tmp_path, texts)
 
 
@@ -1996,7 +1994,10 @@ def test_c_label_selects_implementation_by_binding_name(tmp_path, label):
     check_syntax(tmp_path, texts)
 
 
-@pytest.mark.parametrize("imports", ["use other", "use other, only: z"])
+@pytest.mark.parametrize(
+    "imports",
+    ["use other", "use other, only: z", "use other, only: unknown_i"],
+)
 def test_unprepared_import_can_supply_explicit_interface(tmp_path, imports):
     module = dedent("""\
         module client
@@ -2007,27 +2008,41 @@ def test_unprepared_import_can_supply_explicit_interface(tmp_path, imports):
         {work}
         subroutine choose()
         procedure(work_i), pointer :: p
+        {declaration}
         p => work
         p => z
         end subroutine
         end module
-        """).format(work=WORK, imports=imports)
+        """).format(
+        work=WORK,
+        imports=imports,
+        declaration="procedure(unknown_i) :: z"
+        if "unknown_i" in imports
+        else "",
+    )
+    other = dedent("""\
+        module other
+        use api, only: unknown_i => work_i
+        procedure(unknown_i) :: z
+        end module
+        """)
+    check_syntax(
+        tmp_path / "original",
+        {"other.f90": other, "client.f90": module},
+        dependencies=[API],
+    )
     _, texts = prepare_sources(
         tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
     assert "TARGET :: a(3)" in texts["api.f90"]
-    dependency = tmp_path / "other.f90"
-    dependency.write_text(
-        dedent("""\
-        module other
-        contains
-        subroutine z(y)
-        integer, target, intent(in) :: y(3)
-        end subroutine
-        end module
-        """)
+    check_syntax(
+        tmp_path,
+        {
+            "api.f90": texts["api.f90"],
+            "other.f90": other,
+            "client.f90": texts["client.f90"],
+        },
     )
-    check_syntax(tmp_path, texts, dependencies=[dependency])
 
 
 @pytest.mark.parametrize(
