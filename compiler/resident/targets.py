@@ -152,6 +152,7 @@ class _Interface(NamedTuple):
 
     body: Base | None
     passed: str | None = None
+    pointer: bool = False
 
 
 class _Signature(NamedTuple):
@@ -516,7 +517,9 @@ class _Targets:
                     self.read_signature(interface).dummies,
                 )
             for component in list_declared_names(node):
-                self.bindings[key][component] = _Interface(interface, passed)
+                self.bindings[key][component] = _Interface(
+                    interface, passed, pointer=True
+                )
             self.read_initial_targets(lookup, node, interface)
         for generic in members.generics:
             self.generics[key].setdefault(generic.spec.lower(), []).extend(
@@ -825,8 +828,17 @@ class _Targets:
             # An unseen USE association may supply an explicit interface.
             if kind_of(value) != "Name":
                 return
-            if not self.is_implicit(lookup, str(value).lower()):
-                return
+            name = str(value).lower()
+            if not self.is_implicit(lookup, name):
+                # A type declaration alone gives a referenced external
+                # function its result type, but no explicit interface.
+                origin = self.imports.find_declared(lookup.list_scopes(), name)
+                if (
+                    origin is None
+                    or origin.name
+                    not in self.model.modules.read_declaring(origin).variables
+                ):
+                    return
             target = _Interface(None)
 
         if target.body is None:
@@ -851,7 +863,7 @@ class _Targets:
         """Follow a section or an associate name to its dummy argument."""
         if kind_of(value) not in {"Name", "Part_Ref", "Data_Ref"}:
             return None
-        if scopes.through_pointer_component(value, at):
+        if scopes.goes_through_pointer_component(value, at):
             return None
         reference = scopes.find_reference(read_base_name(value), at)
         if not isinstance(reference, Change):
@@ -898,6 +910,7 @@ class _Targets:
         passed: str | None = None,
         *,
         overloaded: bool = False,
+        indirect: bool = True,
     ) -> bool:
         """Forward a call if the visible interface can accept it."""
         signature = self.read_signature(body)
@@ -917,7 +930,10 @@ class _Targets:
         self.forward(scopes, node, signature.scope, arguments)
 
         # An unseen callback can retain an explicitly targeted argument.
-        if kind_of(signature.scope) in {"Function_Body", "Subroutine_Body"}:
+        if indirect or kind_of(signature.scope) in {
+            "Function_Body",
+            "Subroutine_Body",
+        }:
             declared = self.model.modules.read_scope(signature.scope)
             for name in declared.targets & declared.arrays & arguments.keys():
                 self.require(scopes, arguments[name], node)
@@ -1003,7 +1019,12 @@ class _Targets:
             binding = self.find_binding(key, method)
             if binding and binding.body is not None:
                 self.forward_interface(
-                    scopes, node, call, binding.body, binding.passed
+                    scopes,
+                    node,
+                    call,
+                    binding.body,
+                    binding.passed,
+                    indirect=binding.pointer,
                 )
                 return
             generic = self.match_generic(key, method, call)

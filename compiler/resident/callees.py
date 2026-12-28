@@ -2215,6 +2215,22 @@ class _ActualType(NamedTuple):
     owner: VisibleNames | None = None
 
 
+def _read_arithmetic_type(operands: Sequence[_IntrinsicType]) -> _IntrinsicType:
+    """Promote real and complex operands independently of integer kinds."""
+    floating = [item for item in operands if item.base != "integer"]
+    kinds = [item.kind for item in floating or operands]
+    base = "integer"
+    if floating:
+        base = (
+            "complex"
+            if any(item.base == "complex" for item in floating)
+            else "real"
+        )
+    if None in kinds:
+        return _IntrinsicType(base, None)
+    return _IntrinsicType(base, max(kind for kind in kinds if kind is not None))
+
+
 def _read_actual_type(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
@@ -2239,13 +2255,36 @@ def _read_actual_type(
         result = _combine_operand_types(value, operands)
         if result is None:
             return None
-        if len(set(known)) == 1 and get_operator(value) in _ARITHMETIC | {"//"}:
+        operator = get_operator(value)
+        if operator in _ARITHMETIC:
+            return _ActualType(result.rank, _read_arithmetic_type(known))
+        if operator == "//":
             return _ActualType(result.rank, known[0])
         if result.category == _Category.LOGICAL:
             return _ActualType(result.rank, _IntrinsicType("logical", None))
         return None
     if kind_of(value) == "Intrinsic_Function_Reference":
         conversion = str(get_designator(value)).lower()
+        result = _read_intrinsic_result(value, at, scopes)
+        if result is not None:
+            base = (
+                "logical" if result.category == _Category.LOGICAL else "integer"
+            )
+            kind = None
+            if conversion == "size":
+                arguments = map_actual_arguments(
+                    ("array", "dim", "kind"), list_actual_arguments(value)
+                )
+                if arguments:
+                    kind = (
+                        _evaluate_selector(
+                            str(arguments["kind"]), scopes.names.look_at(at)
+                        )
+                        if "kind" in arguments
+                        else DEFAULT_KIND
+                    )
+            return _ActualType(result.rank, _IntrinsicType(base, kind))
+
         if conversion not in {"int", "real", "logical"} or not means_intrinsic(
             conversion, at, scopes
         ):

@@ -924,7 +924,7 @@ class Scopes:
             return None
         return self.names.find_component_of(start.named, start.components)
 
-    def through_pointer_component(self, reference: Base, at: Base) -> bool:
+    def goes_through_pointer_component(self, reference: Base, at: Base) -> bool:
         """Tell whether a reference goes through a known pointer component."""
         start = self._follow_reference(reference, at)
         if start is None or start.named is None:

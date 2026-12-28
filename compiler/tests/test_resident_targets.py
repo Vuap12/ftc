@@ -682,6 +682,40 @@ def test_implicit_external_function_reports_conflict(tmp_path, attribute):
         prepare_sources(tmp_path, {"m.f90": source}, ("m::choose",))
 
 
+@pytest.mark.parametrize("attribute", ["", ", external"])
+def test_function_pointer_requires_explicit_target_interface(
+    tmp_path, attribute
+):
+    source = dedent(f"""\
+        module m
+        abstract interface
+        integer function work_i(a)
+        integer,intent(in)::a(3)
+        end function
+        end interface
+        contains
+        integer function work(x)
+        integer,intent(in)::x(3)
+        !$fort observe(x)
+        work=sum(x)
+        end function
+        subroutine choose()
+        procedure(work_i),pointer :: p
+        integer{attribute} :: z
+        integer :: q
+        q=z([1,2,3])
+        p=>work
+        p=>z
+        end subroutine
+        end module
+        """)
+    with pytest.raises(
+        ValueError,
+        match=r"(?i)work\(x\).*work_i\(a\).*p => z.*explicit interface",
+    ):
+        prepare_sources(tmp_path, {"m.f90": source}, ("m::choose",))
+
+
 def test_matching_routines_match_their_callback_interfaces(tmp_path):
     module = dedent("""\
         module client
@@ -1029,6 +1063,10 @@ OVERLOADS = (
     OverloadCase("(1d0,2d0)", "flag", "complex(4) :: flag", "complex(8)"),
     OverloadCase("(1.,2.)", "flag", "complex(8) :: flag", "complex(4)"),
     OverloadCase("(1,-2._8)", "flag", "complex(4) :: flag", "complex(8)"),
+    OverloadCase("1+2_8", "flag", "real :: flag", "integer(8)"),
+    OverloadCase("1+2.0", "flag", "integer :: flag", "real"),
+    OverloadCase("size(v)", "flag", "real :: flag"),
+    OverloadCase("1**2_8", "flag", "integer(4) :: flag", "integer(8)"),
     OverloadCase("1+2", "flag", "real :: flag"),
     OverloadCase("int(1.)", "flag", "real :: flag"),
     OverloadCase(
@@ -1364,6 +1402,29 @@ def test_local_pointer_does_not_describe_same_named_external(
         tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
     assert "TARGET :: q" not in texts["client.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("attribute", ["", ", pointer"])
+def test_callback_using_module_routine_can_retain_target(tmp_path, attribute):
+    module = dedent(f"""\
+        module m
+        contains
+        subroutine quiet(x)
+        integer,intent(in),target :: x(3)
+        end subroutine
+        subroutine choose(cb,y,z)
+        procedure(quiet){attribute} :: cb
+        integer,intent(in) :: y(3),z(3)
+        call cb(y)
+        call quiet(z)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    text = texts["m.f90"]
+    assert "TARGET :: y(3)" in text
+    assert "TARGET :: z" not in text
     check_syntax(tmp_path, texts)
 
 
@@ -1765,6 +1826,35 @@ def test_alternate_returns_preserve_following_callback_position(
         external=body if external else "",
     )
     check_client(tmp_path, module)
+
+
+@pytest.mark.parametrize(
+    "conditional",
+    ["", "!$ integer :: input", "!$ integer, target :: input, other"],
+)
+def test_openmp_type_keeps_shared_dummy_addressable(tmp_path, conditional):
+    module = dedent(f"""\
+        module client
+        use api
+        contains
+        subroutine work(input)
+        {conditional}
+        dimension :: input(3)
+        intent(in) :: input
+        !$fort observe(input)
+        end subroutine
+        subroutine choose()
+        procedure(work_i), pointer :: p
+        p => work
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
+    check_syntax(tmp_path, texts)
+    check_syntax(tmp_path / "openmp", texts, flags=["-fopenmp"])
 
 
 def test_openmp_block_keeps_outer_pointer_interface(tmp_path):

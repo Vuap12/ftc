@@ -1039,6 +1039,18 @@ def write_targets(
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
 
+    # A conditional type or attribute can hide a missing TARGET in a
+    # build without OpenMP.
+    # Match the two declarations by header lines.
+    unconditional: list[Edit] = []
+    ordinary_scopes = {}
+    if ordinary is not None and required:
+        ordinary_scopes = {
+            get_item_span(read_header(body)): body
+            for body in walk(ordinary)
+            if id(body) in required and kind_of(body) in _WITH_DUMMIES
+        }
+
     # A scope can have several specification parts (see ``_list_statements``).
     # Nodes compare by content, so ``id`` tells the scopes apart.
     parts = walk(tree, Fortran2003.Specification_Part)
@@ -1052,19 +1064,57 @@ def write_targets(
             if required is None
             else required.get(id(scope), set()),
         )
+        common = set()
+        plain = None
+        if ordinary_scopes and required and kind_of(scope) in _WITH_DUMMIES:
+            plain = ordinary_scopes.get(get_item_span(read_header(scope)))
+            if plain is not None:
+                common = collect_dummy_targets(plain) & required[id(plain)]
+                if common:
+                    unconditional.extend(_promote_targets(lines, scope, common))
+
+        separate = set()
         for declaration in _list_declarations(scope):
-            chosen = bindable & {
+            declared = {
                 read_entity_name(entity) for entity in declaration.entities
             }
-            if not chosen:
+            chosen = bindable & declared
+            bindable -= chosen
+            if not chosen and common.isdisjoint(declared):
                 continue
 
-            bindable -= chosen
             first, last = get_item_span(declaration.statement)
+            if common and OPENMP_ONLY_LINE.match(lines[first - 1]):
+                # The ordinary source gives the shape in a separate
+                # statement.
+                # Place TARGET there in both builds.
+                shared = common & declared
+                separate.update(chosen & shared)
+                chosen -= shared
+                if shared and "target" in map(
+                    str.lower, declaration.attributes
+                ):
+                    separate.update(shared)
+                    chosen = declared - shared
+                    declaration = declaration._replace(
+                        attributes=[
+                            attr
+                            for attr in declaration.attributes
+                            if attr.lower() != "target"
+                        ]
+                    )
+                elif not chosen:
+                    continue
+            elif not chosen:
+                continue
             changes.append(
                 Edit(first, last, _write_targets(declaration, chosen))
             )
 
+        if plain is not None:
+            separate.update(bindable & common)
+            bindable -= separate
+            unconditional.extend(_declare_targets(plain, separate))
         changes += _declare_targets(scope, bindable)
 
     # Keep conditional declarations conditional, including split lines.
@@ -1074,19 +1124,5 @@ def write_targets(
                 lines=["!$ " + line for line in change.lines]
             )
 
-    if ordinary is not None and required:
-        # A conditional TARGET statement can hide a missing attribute
-        # on the declaration seen by a build without OpenMP.
-        shared = {
-            get_item_span(read_header(body)): collect_dummy_targets(body)
-            & required[id(body)]
-            for body in walk(ordinary)
-            if id(body) in required and kind_of(body) in _WITH_DUMMIES
-        }
-        for scope in scopes.values():
-            if kind_of(scope) not in _WITH_DUMMIES:
-                continue
-            if names := shared.get(get_item_span(read_header(scope))):
-                changes.extend(_promote_targets(lines, scope, names))
-
+    changes.extend(unconditional)
     return "".join(apply_edits(lines, changes, ties_by_text=True))
