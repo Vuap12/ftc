@@ -5,8 +5,6 @@ it declares for them.
 
 from textwrap import dedent
 
-import pytest
-
 from compiler.tests.resident_application_support import (
     prepare_sources,
     read_entry_source,
@@ -113,36 +111,6 @@ def test_embedded_helper_keeps_contiguous_statement(tmp_path):
     written = read_entry_source(entry)
     assert "CONTIGUOUS :: x" in written
     assert "implicit none (external)" in written.lower()
-
-
-@pytest.mark.parametrize("function", ["length_of", "wrapper"])
-def test_assumed_rank_helper_keeps_calling_nest_on_host(tmp_path, function):
-    source = dedent(f"""\
-        module m
-        implicit none
-        contains
-        pure integer function length_of(x)
-          real, intent(in) :: x(..)
-          length_of = size(x)
-        end function
-        integer function wrapper(x)
-          real, intent(in) :: x(:)
-          wrapper = length_of(x)
-        end function
-        subroutine fill(a, b)
-          real, intent(in) :: a(:)
-          real, intent(out) :: b(:)
-          integer :: i
-          do i = 1, 10
-            b(i) = {function}(a)
-          end do
-        end subroutine
-        end module
-        """)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    assert not prepared["entries"]
-    (rejected,) = prepared["selection"]["rejected"]
-    assert "assumed-rank" in rejected["reason"]
 
 
 def test_later_assumed_rank_call_keeps_independent_entry(tmp_path):

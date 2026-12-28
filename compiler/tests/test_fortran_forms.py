@@ -323,6 +323,37 @@ def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
     check_rank_rejection(tmp_path, prepared)
 
 
+@pytest.mark.parametrize("function", ["length_of", "wrapper"])
+@pytest.mark.parametrize("prefix", ["", "pure "])
+def test_assumed_rank_helper_keeps_calling_nest_on_host(
+    tmp_path, function, prefix
+):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        pure integer function length_of(x)
+          real, intent(in) :: x(..)
+          length_of = size(x)
+        end function
+        {prefix}integer function wrapper(x)
+          real, intent(in) :: x(:)
+          wrapper = length_of(x)
+        end function
+        {prefix}subroutine fill(a, b)
+          real, intent(in) :: a(:)
+          real, intent(out) :: b(:)
+          integer :: i
+          do i = 1, 10
+            b(i) = {function}(a)
+          end do
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    check_rank_rejection(tmp_path, prepared)
+
+
 @pytest.mark.parametrize("target", ["v(i)", "a(i)"])
 def test_pure_rank_access_avoids_runtime_calls(tmp_path, target):
     source = dedent(f"""\
@@ -346,20 +377,30 @@ def test_pure_rank_access_avoids_runtime_calls(tmp_path, target):
     check_rank_rejection(tmp_path, prepared)
 
 
-@pytest.mark.parametrize("actual", ["resident", "fort_host"])
-def test_assumed_rank_call_keeps_actual_visible(tmp_path, actual):
+@pytest.mark.parametrize(
+    ("actual", "argument", "access"),
+    [
+        ("resident", "resident", "publish"),
+        ("fort_host", "fort_host", "publish"),
+        ("a", "a", "host_takes"),
+        ("a", "resident=a", "host_takes"),
+    ],
+)
+def test_assumed_rank_call_keeps_actual_visible(
+    tmp_path, actual, argument, access
+):
     source = dedent(f"""\
         module m
         implicit none
         contains
         subroutine fill({actual})
           real :: {actual}(:)
-          call update({actual})
+          call update({argument})
         end subroutine
-        subroutine update(x)
-          real :: x(..)
+        subroutine update(resident)
+          real :: resident(..)
           integer :: i
-          select rank (v => x)
+          select rank (v => resident)
           rank (1)
             do i = 1, size(v)
               v(i) = v(i) + 1
@@ -372,7 +413,7 @@ def test_assumed_rank_call_keeps_actual_visible(tmp_path, actual):
         tmp_path, {"m.f90": source}, ("m::fill", "m::update")
     )
     before, _ = texts["m.f90"].lower().split("call update(")
-    assert "call resident%publish()" in before
+    assert f"call resident%{access}(" in before
     check_rank_rejection(tmp_path, prepared)
 
 

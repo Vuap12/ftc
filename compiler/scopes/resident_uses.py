@@ -349,7 +349,7 @@ class _ArrayUses:
         self.released: set[str] = set()
         self.changed: set[int] = set()
         self.touches_assumed_rank = False
-        self.hands_assumed_rank = False
+        self.passes_to_assumed_rank_dummy = False
 
         # The names that are whole arrays handed to a routine, by identity.
         self.passed: set[int] = set()
@@ -530,7 +530,7 @@ class _ArrayUses:
             if actual.assumed_rank:
                 # The callee cannot request Host access without a known
                 # rank, so the caller takes the array before handing it on.
-                self.hands_assumed_rank = True
+                self.passes_to_assumed_rank_dummy = True
                 self.elsewhere.update(self._note_written_argument(value))
                 continue
 
@@ -1045,7 +1045,10 @@ class _ArrayUses:
             # A caller can usually take the actual by name.
             # If a runtime import or generated local could hide a name
             # in the call, publish in a separate block instead.
-            if self.hands_assumed_rank:
+            if (
+                self.passes_to_assumed_rank_dummy
+                and id(name) not in self.others
+            ):
                 identifier = str(name).lower()
                 if identifier in {
                     "resident",

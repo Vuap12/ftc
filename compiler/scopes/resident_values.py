@@ -16,7 +16,6 @@ from typing import NamedTuple
 from fparser.two.Fortran2003 import Name, Part_Ref
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.component_bindings import find_assumed_rank_reference
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_index_of,
@@ -31,11 +30,8 @@ from compiler.scopes.numerical import (
     DummyArgument,
     resolve_resource_binding,
 )
-from compiler.scopes.reach import walk_closure
 from compiler.scopes.regions import is_host_only
 from compiler.scopes.resident_calls import (
-    find_routine,
-    list_called,
     list_callees,
 )
 from compiler.scopes.resident_facts import ExportFacts
@@ -408,30 +404,11 @@ class DecidedBranches:
 
     def must_keep_calls(self, statements: Iterable[Base]) -> bool:
         """Keep calls that reach Entries or use assumed-rank data."""
-        called = (
-            name
+        return any(
+            name in self.launching or name in self.facts.rank_dependent
             for statement in statements
             for name in list_callees(self.facts, self.routine, statement)
         )
-        for name in walk_closure(
-            called, lambda key: list_called(self.facts, key)
-        ):
-            if name in self.launching:
-                return True
-
-            helper = find_routine(self.analysis, name)
-            if helper is None:
-                continue
-
-            if helper.scope.assumed_rank or (
-                helper.execution is not None
-                and find_assumed_rank_reference(
-                    self.analysis, helper.scope, helper.execution
-                )
-                is not None
-            ):
-                return True
-        return False
 
     def find_host_only_branches(self) -> list[Base] | None:
         """

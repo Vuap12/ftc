@@ -22,6 +22,7 @@ from compiler.ir import CompilationError
 from compiler.scopes.reach import compute_closure
 from compiler.scopes.resident_callbacks import collect_callbacks
 from compiler.scopes.resident_calls import (
+    find_rank_dependent_routines,
     list_call_sites,
     list_called,
 )
@@ -406,6 +407,8 @@ def export_resident_entries(
     directory.mkdir(parents=True, exist_ok=False)
     facts = ExportFacts(analysis, outside_code)
     requested = _resolve_routines(analysis, routines)
+    facts.finalizations = collect_finalizations(facts)
+    facts.rank_dependent = find_rank_dependent_routines(facts)
 
     # PURE Routines cannot publish assumed-rank data themselves.
     # Report their Nests but handle their effects at the caller.
@@ -413,11 +416,10 @@ def export_resident_entries(
         name
         for name in requested
         if not (
-            (scope := analysis.routines[name].scope).has_assumed_rank()
-            and is_declared_pure(scope.node)
+            name in facts.rank_dependent
+            and is_declared_pure(analysis.routines[name].scope.node)
         )
     ]
-    facts.finalizations = collect_finalizations(facts)
     facts.callbacks = collect_callbacks(facts, selected_routines)
 
     followed, reaching, launching = find_followed_routines(
