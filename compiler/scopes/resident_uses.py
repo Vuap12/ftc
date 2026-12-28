@@ -120,7 +120,6 @@ from compiler.scopes.resident_syntax import (
     collect_pointer_objects,
     find_allocation_test,
     list_subscripts_of,
-    normalize_text_of,
     write_text_of,
 )
 
@@ -204,20 +203,41 @@ def build_statement_form(
     }
     if form["kind"] == "If_Stmt":
         condition, action = nodes[0].items[0], nodes[0].items[1]
+
+        # USE can give the same array two names in one statement.
+        # Include the action spelling when the condition uses an alias.
+        names = {str(name).lower() for name in walk(condition, Name)}
+        scope = find_source_scope(facts.analysis, condition, routine.scope)
+        roots = {
+            binding.root
+            for name in names
+            if (binding := facts.analysis._find_binding(scope, name))
+            is not None
+        }
+        if roots:
+            for name in walk(action, Name):
+                binding = facts.analysis._find_binding(scope, name)
+                if binding is not None and binding.root in roots:
+                    names.add(str(name).lower())
         form.update(
             condition=write_text_of(condition),
             action=write_text_of(action),
-            condition_names=sorted(
-                {str(name).lower() for name in walk(condition, Name)}
-            ),
+            condition_names=sorted(names),
         )
+
         argument = find_allocation_test(condition)
         if argument is not None and means_intrinsic(
             "allocated",
             condition,
             facts.get_call_model().scopes[routine.qualified],
         ):
-            form["allocation_test"] = normalize_text_of(argument)
+            if kind_of(argument) == "Data_Ref":
+                access = find_known_access(facts.analysis, scope, argument)
+                tested = access.binding if access is not None else None
+            else:
+                tested = facts.analysis._find_binding(scope, argument)
+            if tested is not None:
+                form["allocation_test"] = tested.root
     return form
 
 
@@ -495,11 +515,21 @@ class _ArrayUses:
         type-bound routine is called through, ``average`` above (see
         ``note_handed_object``).
         """
+        if (
+            id(name) in self.others
+            or find_parent_begun_by(name, "Data_Ref") is not None
+            or find_parent_of_kind(name, "Procedure_Designator") is not None
+        ):
+            return []
+        return self._list_object_arrays(name)
+
+    def _list_object_arrays(self, name: Base) -> list[Binding]:
+        """Resolve a whole object, including a passed-object receiver."""
         scope = self.routine.scope
         if kind_of(name) == "Data_Ref":
             access = self.find_access(name)
             binding = access.binding if access is not None else None
-        elif kind_of(name) == "Name" and id(name) not in self.others:
+        elif kind_of(name) == "Name":
             binding = self.find_binding(name)
         else:
             return []
@@ -507,8 +537,6 @@ class _ArrayUses:
             binding is None
             or binding.rank
             or DERIVED_TYPE.fullmatch(str(binding.dtype).lower()) is None
-            or find_parent_begun_by(name, "Data_Ref") is not None
-            or find_parent_of_kind(name, "Procedure_Designator") is not None
         ):
             return []
         return list_array_components(self.analysis, scope, binding, scope)
@@ -855,21 +883,7 @@ class _ArrayUses:
 
         The call hands them to the routine. Returns their resources.
         """
-        binding = (
-            self.analysis._find_binding(self.routine.scope, name)
-            if kind_of(name) == "Name"
-            else None
-        )
-        if (
-            binding is None
-            or binding.rank
-            or DERIVED_TYPE.fullmatch(str(binding.dtype).lower()) is None
-        ):
-            return set()
-
-        held = list_array_components(
-            self.analysis, self.routine.scope, binding, self.routine.scope
-        )
+        held = self._list_object_arrays(name)
         for array in held:
             self.arrays.setdefault(array.root, array)
         return {array.root for array in held}

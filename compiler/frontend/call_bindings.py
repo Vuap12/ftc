@@ -25,6 +25,7 @@ from compiler.frontend.component_bindings import (
     _read_typename,
     find_declaring_schema,
     find_source_scope,
+    list_type_hierarchy,
 )
 from compiler.frontend.kinds import PLAIN_TYPES, is_double_literal
 from compiler.frontend.resolver import SHAPING
@@ -773,8 +774,17 @@ def matches_assignment(
         if actual.rank != expected.rank:
             return False
         if actual.schema is not None and expected.schema is not None:
-            if actual.schema.node is not expected.schema.node:
-                return None if dummy.dtype.startswith("class") else False
+            if actual.schema.node is expected.schema.node:
+                continue
+            if not dummy.dtype.startswith("class"):
+                return False
+            if not any(
+                parent.node is expected.schema.node
+                for parent in list_type_hierarchy(
+                    actual.schema, analysis.derived_types.resolve
+                )
+            ):
+                return None
         elif actual.dtype != expected.dtype:
             return False
         elif actual.kind is None or expected.kind is None:

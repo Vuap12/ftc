@@ -16,11 +16,18 @@ def prepare_step(
     extra="",
     routines="",
     before_loop="",
+    entry=None,
     update_b=False,
     bindings="",
     component="real(8), allocatable :: c(:)",
 ):
     """Prepare an Entry that changes the array before the host statement."""
+    if entry is None:
+        entry = dedent(f"""\
+            do i = 1, n
+              {array}(i) = {array}(i) + 1
+              {"b(i) = b(i) + 1" if update_b else ""}
+            end do""")
     source = dedent(f"""\
         module m
         implicit none
@@ -40,10 +47,7 @@ def prepare_step(
           integer, intent(in) :: n
           integer :: i, ierr
           {before_loop}
-          do i = 1, n
-            {array}(i) = {array}(i) + 1
-            {"b(i) = b(i) + 1" if update_b else ""}
-          end do
+          {entry}
           {statement}
         end subroutine
         {routines}
@@ -174,15 +178,17 @@ def test_deallocate_with_status_releases(tmp_path):
 
 @pytest.mark.parametrize("objects", ["a, b", "b, a"])
 def test_allocation_test_covers_only_one_object(tmp_path, objects):
-    statement = dedent(f"""\
+    entry = dedent("""\
+        if (allocated(a)) then
+          do i = 1, n
+            a(i) = a(i) + 1
+          end do
         end if
         do i = 1, n
           b(i) = b(i) + 1
-        end do
-        if (allocated(a)) deallocate({objects})""")
-    text = prepare_step(
-        tmp_path, statement, before_loop="if (allocated(a)) then"
-    )
+        end do""")
+    statement = f"if (allocated(a)) deallocate({objects})"
+    text = prepare_step(tmp_path, statement, entry=entry)
     assert text.count("fort_device_run(") == 2
     host = extract_host_code(text[text.index("end do") + len("end do") :])
     test = host.index("if(allocated(a))deallocate")
@@ -224,10 +230,7 @@ def test_move_preserves_source(tmp_path, array, arguments, conditional):
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
 def test_called_replacement_takes_before_test(tmp_path, array, action):
-    drop = dedent(f"""\
-        subroutine drop()
-          if ({array}(1) > 3) {action}
-        end subroutine""")
+    drop = write_drop(f"if ({array}(1) > 3) {action}")
     host = extract_host_code(
         prepare_step(tmp_path, "call drop()", array=array, routines=drop)
     )
@@ -236,11 +239,27 @@ def test_called_replacement_takes_before_test(tmp_path, array, action):
     assert release(array) not in host
 
 
-SCALE = dedent("""\
-    function scaled(from) result(to)
-      type(holder), intent(in) :: from
-      type(holder) :: to
-      to%c = from%c * 2
+def write_drop(action):
+    return dedent(f"""\
+        subroutine drop()
+          {action}
+        end subroutine""")
+
+
+def write_scale(dtype):
+    return dedent(f"""\
+        function scaled(from) result(to)
+          {dtype}, intent(in) :: from
+          type(holder) :: to
+          to%c = from%c * 2
+        end function""")
+
+
+SCALE = write_scale("type(holder)")
+
+GET_SIZE = dedent("""\
+    pure integer function getsize()
+      getsize = int(obj%c(1))
     end function""")
 
 POINTER = dedent("""\
@@ -403,10 +422,7 @@ def test_called_replacement_ends_stay_before_loop(tmp_path, array, action):
           print *, i
           if (i == n) call drop()
         end do""")
-    drop = dedent(f"""\
-        subroutine drop()
-          {action}
-        end subroutine""")
+    drop = write_drop(action)
     host = extract_host_code(
         prepare_step(tmp_path, statement, array=array, routines=drop)
     )
@@ -645,9 +661,7 @@ def test_function_reads_module_component_in_bound(
     tmp_path, declaration, inquiry, argument
 ):
     made = dedent(f"""\
-        pure integer function getsize()
-          getsize = int(obj%c(1))
-        end function
+        {GET_SIZE}
         function made({argument}) result(to)
           type(holder) :: to
           {declaration}
@@ -846,9 +860,7 @@ def test_outer_assignment_calls_component_assignment(tmp_path, passed):
 def test_result_length_reads_old_values(tmp_path, length, prefix):
     dtype = f"character(len={length})"
     routines = dedent(f"""\
-        pure integer function getsize()
-          getsize = int(obj%c(1))
-        end function
+        {GET_SIZE}
         {dtype if prefix else ""} function chars()
           {"" if prefix else f"{dtype} :: chars"}
           chars = repeat('a', len(chars))
@@ -863,3 +875,101 @@ def test_result_length_reads_old_values(tmp_path, length, prefix):
     )
     assert release("obj%c") not in host
     assert host.index(take("obj%c")) < host.index("obj=holder(")
+
+
+@pytest.mark.parametrize("target", ["obj", "out%in"])
+@pytest.mark.parametrize(
+    "component", ["real(8), allocatable :: c(:)", "real(8) :: c(10)"]
+)
+def test_assignment_reads_passed_object(tmp_path, target, component):
+    statement = f"{target} = {target}%scaled()"
+    bindings = dedent("""\
+        contains
+        procedure :: scaled""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            statement,
+            array=f"{target}%c",
+            component=component,
+            bindings=bindings,
+            routines=write_scale("class(holder)"),
+        )
+    )
+    assert release(f"{target}%c") not in host
+    assert host.index(take(f"{target}%c")) < host.index(
+        statement.replace(" ", "")
+    )
+
+
+@pytest.mark.parametrize("rhs", ["other", "ext_other"])
+@pytest.mark.parametrize("explicit_call", [False, True])
+def test_assignment_of_extended_type(tmp_path, rhs, explicit_call):
+    statement = f"call add_to(ext, {rhs})" if explicit_call else f"ext = {rhs}"
+    routine = dedent("""\
+        subroutine add_to(l, r)
+          class(holder), intent(inout) :: l
+          class(holder), intent(in) :: r
+          l%c = l%c + r%c
+        end subroutine""")
+    extra = "\n".join(
+        (
+            EXTENSION,
+            "type(extended) :: ext_other",
+            write_assignment_interface("add_to"),
+        )
+    )
+    host = extract_host_code(
+        prepare_step(
+            tmp_path, statement, array="ext%c", extra=extra, routines=routine
+        )
+    )
+    caller, callee = host.split("subroutineadd_to(l,r)")
+    assert "resident%" not in caller
+    assert callee.index(take("l%c")) < callee.index("l%c=l%c+r%c")
+
+
+def test_shadowed_inquiry_reads_component(tmp_path):
+    routine = dedent("""\
+        integer function size(array)
+          real(8), intent(in) :: array(:)
+          size = int(array(1))
+        end function""")
+    statement = "obj = holder([real(size(array=obj%c), 8)])"
+    host = extract_host_code(
+        prepare_step(tmp_path, statement, array="obj%c", routines=routine)
+    )
+    assert release("obj%c") not in host
+    assert host.index(take("obj%c")) < host.index("obj=holder(")
+
+
+@pytest.mark.parametrize(
+    "action", ["deallocate(alias)", "call move_alloc(b, alias)"]
+)
+@pytest.mark.parametrize(
+    ("guard", "access"), [("a(1) > 3", take), ("allocated(a)", release)]
+)
+def test_guard_uses_array_alias(tmp_path, action, guard, access):
+    statement = f"if ({guard}) {action}"
+    source = dedent(f"""\
+        module data
+          real(8), allocatable :: a(:), b(:)
+        end module
+        module m
+          use data, only: a, alias => a, b
+          implicit none
+        contains
+          subroutine step(n)
+            integer, intent(in) :: n
+            integer :: i
+            do i = 1, n
+              a(i) = a(i) + 1
+            end do
+            {statement}
+          end subroutine
+        end module""")
+    _, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::step",))
+    host = extract_host_code(texts["m.f90"].lower())
+    assert host.index(access("alias")) < host.index(statement.replace(" ", ""))
+    if access == take:
+        assert release("alias") not in host

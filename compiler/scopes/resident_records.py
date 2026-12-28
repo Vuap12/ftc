@@ -129,7 +129,7 @@ class StatementForm(TypedDict):
     action: NotRequired[str]
     condition_names: NotRequired[list[str]]
 
-    # The array in a condition that only tests ALLOCATED.
+    # The resource in a condition that only tests ALLOCATED.
     allocation_test: NotRequired[str]
 
 

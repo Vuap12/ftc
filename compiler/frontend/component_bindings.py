@@ -60,6 +60,7 @@ __all__ = [
     "find_source_scope",
     "holds_unlisted_array",
     "list_array_components",
+    "list_type_hierarchy",
     "may_call_component_assignment",
     "register_associates",
     "register_types",
@@ -244,7 +245,7 @@ def find_declaring_schema(
     type of the line declares the component, or where one of them is not known
     whole.
     """
-    for current in _list_schemas(schema, resolve):
+    for current in list_type_hierarchy(schema, resolve):
         if member in current.members:
             return ComponentDeclaration(current, current.members[member])
         if current.parent == member:
@@ -253,7 +254,7 @@ def find_declaring_schema(
     return None
 
 
-def _list_schemas(
+def list_type_hierarchy(
     schema: ComponentSchema,
     resolve: Callable[[Scope, str], ComponentSchema | None],
 ) -> Iterator[ComponentSchema]:
@@ -310,7 +311,7 @@ def may_call_component_assignment(
         return False
 
     resolve = analysis.derived_types.resolve
-    pending = list(_list_schemas(schema, resolve))
+    pending = list(list_type_hierarchy(schema, resolve))
     seen: set[int] = set()
     while pending:
         current = pending.pop()
@@ -324,7 +325,7 @@ def may_call_component_assignment(
             nested = resolve(current.scope, name)
             if nested is None:
                 return True
-            for ancestor in _list_schemas(nested, resolve):
+            for ancestor in list_type_hierarchy(nested, resolve):
                 if id(ancestor.node) in owners:
                     return True
                 pending.append(ancestor)
@@ -371,7 +372,9 @@ def list_array_components(
         )
         if schema is None or depth >= _NESTED_OBJECTS:
             return
-        for current in _list_schemas(schema, analysis.derived_types.resolve):
+        for current in list_type_hierarchy(
+            schema, analysis.derived_types.resolve
+        ):
             for member in current.members:
                 try:
                     binding, inner = _bind_field(

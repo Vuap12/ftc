@@ -1991,7 +1991,7 @@ def write_host_access_block(
         )
         arrays = [
             {**item, "access": "write"}
-            if item["access"] == "release" and item["name"].lower() != tested
+            if item["access"] == "release" and item["resource"] != tested
             else item
             for item in arrays
         ]
