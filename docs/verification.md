@@ -240,7 +240,7 @@ python scripts/check_elmm.py --base main \
 
 | Exit | Result |
 | --- | --- |
-| `0` | Same Entries, no regression |
+| `0` | Same Entries, no regression. Generated code [can still differ](#generated-files). |
 | `1` | Worse yield |
 | `2` | Changed Entries without regression |
 | `3` | Comparison failed |
@@ -251,6 +251,27 @@ The comparisons pair equal numbers of identical Entry nests in source order with
 If source text is missing for a Routine, they use its line ranges.
 An unresolved removal keeps the Routine’s full sequential loop count in the comparison.
 Otherwise, loops in added Entries appear as costs beside those Entries.
+
+### Generated files
+
+For exits `0`, `1` and `2`, the report counts and lists the generated files that differ.
+Only `0 changed` with `0 only in` either side shows that a refactoring kept the generated code.
+The exit status does not depend on these counts.
+
+```text
+Generated files: 9 compared, 1 changed, 0 only in base main, 0 only in HEAD
+Generated files changed (1):
+  resident/entries/5caa9937d2b7f2f3/shared_entry.cu (tiny::scale, lines 13-15)
+```
+
+- **Compared** — Every `.f90`, `.cu` and `.hpp` file under both `preparation/` folders, including the
+  copied inputs. JSON records and build options are not compared.
+- **Ignored** — The folder that holds `export/` and `preparation/`, also in expansions of `__FILE__`.
+  Hashes that the compiler writes in names, folders, trace records and the numerical build contract.
+  Graph IDs passed to `fort_scope_graph_enqueue_v1` and `fort_scope_graph_enqueue_members_v1`.
+- **Changed** — Any other difference, including a call that names another Entry than before.
+- **Paths** — Relative to `preparation/`. `old -> new` shows both when the hash in a path or the Entry's lines differ.
+  Files pair by the hash in their path or, when it changed, by equal code and then by the Entry's lines.
 
 ### Shared runs and cache
 
