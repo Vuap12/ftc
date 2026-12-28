@@ -59,7 +59,7 @@ class CallSite(NamedTuple):
     def list_argument_values(
         self, *, include_receiver: bool = False
     ) -> list[Base]:
-        """Read argument values and optionally the passed object."""
+        """Include the receiver when a target passes it."""
         values = [
             get_actual_value(item) for item in self.list_written_arguments()
         ]

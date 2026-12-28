@@ -240,6 +240,14 @@ _SCALAR_REDUCTIONS = SELECTOR_REDUCTIONS | {
     "parity",
 }
 
+# The MERGE arguments that supply the result type.
+_MERGE_SOURCES = tuple(
+    key for key in INTRINSICS["merge"].keywords if key != "mask"
+)
+
+# TRANSFER uses MOLD for the result type and optionally SIZE for its extent.
+_TRANSFER_KEYWORDS = ("source", "mold", "size")
+
 # Location functions return one index per dimension when DIM is absent.
 _LOCATIONS = frozenset({"findloc", "minloc", "maxloc"})
 
@@ -1922,13 +1930,13 @@ class OperandRanks(NamedTuple):
         if name in {"merge", "transfer", "dot_product"}:
             if name == "merge":
                 keywords = INTRINSICS[name].keywords
-                sources = {"tsource", "fsource"}
+                sources = _MERGE_SOURCES
             elif name == "transfer":
-                keywords = ("source", "mold", "size")
-                sources = {"mold"}
+                keywords = _TRANSFER_KEYWORDS
+                sources = ("mold",)
             else:
                 keywords = ("vector_a", "vector_b")
-                sources = set(keywords)
+                sources = keywords
             for value, key in pair_actuals(keywords, actuals):
                 if key in sources:
                     category = self._find_reduction_argument_category(
@@ -2084,9 +2092,7 @@ class OperandRanks(NamedTuple):
             return OperandRank(max(1, rank.minimum), rank.exact)
         if name == "transfer":
             mold = _UNKNOWN_RANK
-            for value, dummy in pair_actuals(
-                ("source", "mold", "size"), actuals
-            ):
+            for value, dummy in pair_actuals(_TRANSFER_KEYWORDS, actuals):
                 if dummy == "size":
                     return OperandRank(1)
                 if dummy == "mold":
@@ -2128,7 +2134,7 @@ class OperandRanks(NamedTuple):
             return any(
                 self.infer_rank(argument).minimum
                 or (
-                    dummy in {"tsource", "fsource"}
+                    dummy in _MERGE_SOURCES
                     and self.excludes_scalar_object(argument)
                 )
                 for argument, dummy in pair_actuals(
