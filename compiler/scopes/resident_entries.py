@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from compiler.frontend.source_effects import SourceEffects
-from compiler.frontend.syntax import kind_of, walk_ancestors
+from compiler.frontend.syntax import is_declared_pure, kind_of, walk_ancestors
 from compiler.ir import CompilationError
 from compiler.scopes.reach import compute_closure
 from compiler.scopes.resident_callbacks import collect_callbacks
 from compiler.scopes.resident_calls import (
+    find_rank_dependent_routines,
     list_call_sites,
     list_called,
 )
@@ -405,8 +406,20 @@ def export_resident_entries(
     analysis = _build_analysis(paths, programs)
     directory.mkdir(parents=True, exist_ok=False)
     facts = ExportFacts(analysis, outside_code)
-    selected_routines = _resolve_routines(analysis, routines)
+    requested = _resolve_routines(analysis, routines)
     facts.finalizations = collect_finalizations(facts)
+    facts.rank_dependent = find_rank_dependent_routines(facts)
+
+    # PURE Routines cannot publish assumed-rank data themselves.
+    # Report their Nests but handle their effects at the caller.
+    selected_routines = [
+        name
+        for name in requested
+        if not (
+            name in facts.rank_dependent
+            and is_declared_pure(analysis.routines[name].scope.node)
+        )
+    ]
     facts.callbacks = collect_callbacks(facts, selected_routines)
 
     followed, reaching, launching = find_followed_routines(
@@ -448,9 +461,7 @@ def export_resident_entries(
         asking,
         called_in_loops=_find_called_in_loops(facts, asking),
     )
-    exports = [
-        export_selected(setting, routine) for routine in selected_routines
-    ]
+    exports = [export_selected(setting, routine) for routine in requested]
     exports += [
         export_followed(setting, routine)
         for routine in followed

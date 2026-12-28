@@ -29,16 +29,20 @@ from compiler.frontend.source_scopes import (
     evaluate_kinds,
 )
 from compiler.frontend.syntax import (
+    ASSOCIATION_HEADERS,
     KEYWORD_ARGUMENTS,
     NodeOrSequence,
     find_part,
+    get_association_header,
     get_extended_type,
     get_intrinsic_type_spec,
     kind_of,
+    list_associations,
     list_children,
     list_declared_names,
     list_type_parameters,
     parse_alone,
+    walk_variable_names,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.integers import fits_integer
@@ -51,6 +55,8 @@ __all__ = [
     "ComponentAccess",
     "ComponentSchema",
     "Member",
+    "find_assumed_rank_reference",
+    "find_assumed_rank_scope",
     "find_component_access",
     "find_declaring_schema",
     "find_declaring_type",
@@ -1170,18 +1176,40 @@ def find_source_scope(
     Find the scope that a node of a routine's execution part, or a tuple or
     list of such nodes, stands in.
 
-    It is the scope of the innermost BLOCK or ASSOCIATE construct around the
-    node, or that of the routine. Returns ``default`` for a node that
+    Use the innermost BLOCK or association scope around the node,
+    or the routine itself. Returns ``default`` for a node that
     ``register_associates`` has not indexed.
     """
     registered = analysis._source_scopes.get(id(node))
     return registered if registered is not None else default
 
 
+def find_assumed_rank_scope(
+    analysis: SourceEffects,
+    scope: Scope,
+    name: Base,
+) -> Scope | None:
+    """Resolve a variable name to its assumed-rank Dummy or associate scope."""
+    local = find_source_scope(analysis, name, scope)
+    return analysis.assumed_rank.resolve(local, str(name).lower())
+
+
+def find_assumed_rank_reference(
+    analysis: SourceEffects, scope: Scope, node: Base
+) -> Base | None:
+    """Find the first reference to an assumed-rank Dummy or its associate."""
+    if not scope.has_assumed_rank():
+        return None
+
+    for item in walk_variable_names(node):
+        if find_assumed_rank_scope(analysis, scope, item) is not None:
+            return item
+    return None
+
+
 class _ConstructScopes:
     """
-    Gives the statements of a routine the scopes of the BLOCK and ASSOCIATE
-    constructs they stand in.
+    Give each statement the scope of its enclosing construct or Routine.
     """
 
     def __init__(self, analysis: SourceEffects, routine: Routine):
@@ -1207,18 +1235,15 @@ class _ConstructScopes:
                     self.visit(
                         item, child if entered else scope, (*path, index)
                     )
-        elif isinstance(node, Base) and kind_of(node) == "Associate_Construct":
-            header = next(
-                (
-                    item
-                    for item in list_children(node)
-                    if kind_of(item) == "Associate_Stmt"
-                ),
-                None,
+        elif (
+            isinstance(node, Base)
+            and kind_of(node) in ASSOCIATION_HEADERS
+            and (
+                kind_of(node) != "Select_Type_Construct"
+                or scope.has_assumed_rank()
             )
-            if header is None:
-                return
-
+        ):
+            header = get_association_header(node)
             child = self.build_association_scope(node, header, scope, path)
             for index, item in enumerate(list_children(node)):
                 # Selector expressions execute in the enclosing scope.
@@ -1255,8 +1280,9 @@ class _ConstructScopes:
         self, node: Base, header: Base, scope: Scope, path: tuple[int, ...]
     ) -> Scope:
         """
-        Build the scope of an ASSOCIATE construct, whose aliases are bound to
-        what they stand for.
+        Build the scope of ASSOCIATE, SELECT RANK or SELECT TYPE.
+
+        A rank associate keeps the selector's assumed-rank dependency.
 
         In ``associate (w => object%width)`` the alias ``w`` is bound to the
         component ``object%width``.
@@ -1270,25 +1296,43 @@ class _ConstructScopes:
         child.qualified = (
             self.routine.qualified + "$associate:" + ".".join(map(str, path))
         )
-        try:
-            for association in list_children(header.items[1]):
-                alias, _, selector = association.items
-                alias = str(alias).lower()
-                binding = self.resolve_selector(scope, selector)
-                if alias in child.bindings:
-                    raise CompilationError(
-                        "duplicate source ASSOCIATE alias: " + alias
-                    )
+        associations = list_associations(header)
+        if kind_of(header) == "Select_Rank_Stmt":
+            child.assumed_rank.update(
+                str(item.name).lower() for item in associations
+            )
+            return child
 
-                projected = copy(binding)
-                projected.name = alias
-                child.bindings[alias] = projected
-        except CompilationError:
-            child.bindings = {}
-            child.hidden = {
-                str(association.items[0]).lower()
-                for association in list_children(header.items[1])
-            }
+        if kind_of(header) == "Associate_Stmt":
+            try:
+                for name, selector in associations:
+                    alias = str(name).lower()
+                    binding = self.resolve_selector(scope, selector)
+                    if alias in child.bindings:
+                        raise CompilationError(
+                            "duplicate source ASSOCIATE alias: " + alias
+                        )
+
+                    projected = copy(binding)
+                    projected.name = alias
+                    child.bindings[alias] = projected
+            except CompilationError:
+                child.bindings = {}
+            else:
+                return child
+
+        # A type guard can introduce an alias for the rank associate or
+        # hide it with an unrelated name.
+        child.hidden = {str(item.name).lower() for item in associations}
+
+        # Sections and expressions such as w => +v still depend on the
+        # rank associate v even when no fixed-rank binding follows it.
+        for name, selector in associations:
+            if (
+                find_assumed_rank_reference(self.analysis, scope, selector)
+                is not None
+            ):
+                child.assumed_rank.add(str(name).lower())
         return child
 
     def resolve_selector(self, scope: Scope, selector: Base) -> Binding:
@@ -1324,7 +1368,10 @@ class _ConstructScopes:
 
 def register_associates(analysis: SourceEffects, routine: Routine) -> None:
     """
-    Index the scopes of the BLOCK and ASSOCIATE constructs of a routine.
+    Index BLOCK and association scopes of a Routine.
+
+    SELECT TYPE stays on the host and needs a scope only for tracking
+    assumed-rank dependencies.
 
     The aliases of an ASSOCIATE with a selector that is not a plain scalar
     variable are bound to nothing.

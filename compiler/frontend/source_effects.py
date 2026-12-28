@@ -65,6 +65,7 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_shape_axes,
     list_written_in,
+    read_attribute_statements,
     read_entity_name,
     require_header,
     require_part,
@@ -272,15 +273,16 @@ def _can_resolve_call(origins: Origins) -> bool:
     )
 
 
-def _names_no_variable(scope: Scope, name: str) -> bool:
+def _blocks_fixed_rank_lookup(scope: Scope, name: str) -> bool:
     """
-    Tell whether a scope gives a name a meaning that is no variable.
+    Stop lookup where a name cannot resolve to a fixed-rank variable.
 
-    Such a meaning is an alias that is not followed, or a routine of an
-    intrinsic module.
+    The name may denote an assumed-rank dummy, an alias that is not
+    followed or a routine of an intrinsic module.
     """
     return (
         name in scope.hidden
+        or name in scope.assumed_rank
         or name in scope.intrinsic_routines
         or name in IEEE_NAMES
         and bool(scope.intrinsic_wildcards)
@@ -437,12 +439,19 @@ class SourceEffects:
             self.resolver,
             self.modules,
             lambda scope, name: scope.bindings.get(name),
-            closed=_names_no_variable,
+            closed=_blocks_fixed_rank_lookup,
+        )
+        self.assumed_rank = Lookup(
+            self.resolver,
+            self.modules,
+            lambda scope, name: scope if name in scope.assumed_rank else None,
+            closed=lambda scope, name: (
+                name in scope.bindings or name in scope.hidden
+            ),
         )
         self.derived_types = make_schema_lookup(self.resolver, self.modules)
 
-        # The scope of each statement of a BLOCK or ASSOCIATE construct, by the
-        # identity of its node.
+        # The enclosing scope of each statement, by the identity of its node.
         self._source_scopes: dict[int, Scope] = {}
 
         # The routine each resolved CALL statement calls, by the identity of its
@@ -452,7 +461,7 @@ class SourceEffects:
         inputs = SourceInputs(paths)
         self.sources = inputs.sources
 
-        # BLOCK and ASSOCIATE scopes belong to individual nodes.
+        # Construct scopes belong to individual nodes.
         # The resident resolver must read the same trees as the export.
         self.texts = tuple(inputs.texts.values())
         self.trees: list[Base] = []
@@ -767,6 +776,8 @@ class SourceEffects:
         scope.kinds = KindScope(
             spec, scope.parent.kinds if scope.parent else None
         )
+        attributes = read_attribute_statements(spec)
+        scope.assumed_rank = set(attributes.assumed_rank)
         issues: list[str] = []
         for node in list_children(spec):
             name = kind_of(node)
@@ -786,13 +797,26 @@ class SourceEffects:
                 )
             elif name == "Type_Declaration_Stmt":
                 self._declare(scope, node, arguments, qualified)
-            elif name not in {
+            elif name not in attributes.names_by_kind and name not in {
                 "Access_Stmt",
                 "Implicit_Part",
                 "Comment",
                 "Derived_Type_Def",
             }:
                 issues.append(f"specification effect unavailable: {name}")
+
+        # Attributes may precede the type declaration.
+        # An unsupported attribute on host-only data does not prevent
+        # other Nests from becoming Entries.
+        for kind, names in attributes.names_by_kind.items():
+            if kind != "Contiguous_Stmt" and not scope.assumed_rank.issuperset(
+                names
+            ):
+                issues.append(f"specification effect unavailable: {kind}")
+
+        for name in attributes.get_contiguous_names():
+            if name in scope.bindings:
+                scope.bindings[name].attributes |= {"contiguous"}
 
         # An interface body can declare a dummy argument just as EXTERNAL can.
         scope.routine_arguments.update(scope.externals.intersection(arguments))
@@ -868,6 +892,11 @@ class SourceEffects:
             variable = read_entity_name(entity)
             initializer = find_entity_initializer(entity)
             shape = find_entity_shape(entity, dimension)
+            if kind_of(shape) == "Assumed_Rank_Spec":
+                scope.assumed_rank.add(variable)
+            if variable in scope.assumed_rank:
+                continue
+
             dimensions = list_shape_axes(shape)
             lower_nodes = tuple(
                 d.items[1] if kind_of(d) == "Assumed_Size_Spec" else d.items[0]
@@ -919,7 +948,11 @@ class SourceEffects:
         self, scope: Scope, name: str
     ) -> list[str] | None:
         """Find the routines a scope itself names, None to consult imports."""
-        if name in scope.bindings or name in scope.hidden:
+        if (
+            name in scope.bindings
+            or name in scope.hidden
+            or name in scope.assumed_rank
+        ):
             return []
 
         if name in scope.routine_arguments:

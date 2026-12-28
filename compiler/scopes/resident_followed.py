@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 
 from fparser.two.utils import Base, walk
 
@@ -787,6 +787,7 @@ class HostRecord(TypedDict):
     used: list[str]
     calls: list[str]
     opaque: bool
+    captures_assumed_rank: NotRequired[bool]
     reentrant: bool
     outside: dict[str, OutsideArray]
     inside: list[str]
@@ -908,6 +909,11 @@ def build_host_routine_records(
             "outside": outside,
             "inside": inside,
         }
+
+        # No actual argument gives the caller a handle for data that
+        # an internal Routine reaches through host association.
+        if uses.captures_assumed_rank:
+            records[name]["captures_assumed_rank"] = True
         return records[name]
 
     return scan, records

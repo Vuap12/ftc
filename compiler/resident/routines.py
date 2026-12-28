@@ -18,7 +18,7 @@ from typing import Any, NamedTuple, TypedDict
 
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import SHAPING, list_specification_statements
+from compiler.frontend.resolver import list_specification_statements
 from compiler.frontend.syntax import (
     DoCounter,
     Module_Routine_Stmt,
@@ -42,10 +42,11 @@ from compiler.frontend.syntax import (
     list_children,
     list_constant_names,
     list_dummy_argument_names,
-    list_entity_names,
     list_equivalence_objects,
     list_written_in,
     parse_fortran,
+    read_attribute_entities,
+    read_attribute_statements,
     read_base_name,
     require_part,
     walk_ancestors,
@@ -1040,15 +1041,13 @@ def read_attributed_names(statement: Base) -> Mapping[str, Base | None]:
     kind = kind_of(statement)
     if kind == "Parameter_Stmt":
         return dict.fromkeys(list_constant_names(statement))
-    if kind == "Intent_Stmt":
-        return dict.fromkeys(list_entity_names(statement))
     if kind == "Equivalence_Stmt":
         return dict.fromkeys(
             map(read_base_name, list_equivalence_objects(statement))
         )
-    if kind in SHAPING or kind == "Cray_Pointer_Stmt":
+    if kind in {"Common_Stmt", "Cray_Pointer_Stmt"}:
         return get_array_specs(statement)
-    return {}
+    return read_attribute_entities(statement)
 
 
 def read_separate_attributes(
@@ -1095,21 +1094,36 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
     They are the type declarations of a routine or a module, or the component
     definitions of a derived type.
     """
+    separate = read_attribute_statements(
+        list(list_specification_statements(node))
+    )
+    contiguous = separate.get_contiguous_names()
     found: dict[str, Declaration] = {}
     for declaration in (
         *list_type_declarations(node),
         *_list_component_definitions(node),
     ):
         dimension = declaration.dimension
-        stripped = ", ".join(declaration.attributes).lower()
-        if dimension is not None:
-            stripped = stripped.replace(str(dimension).lower(), "", 1)
+        dimension_text = str(dimension)
+        common_attributes = ", ".join(
+            attr.lower()
+            for attr in declaration.attributes
+            if attr != dimension_text
+        )
 
         for entity in declaration.entities:
-            bounds = find_entity_shape(entity, dimension)
-            found[read_entity_name(entity)] = Declaration(
+            name = read_entity_name(entity)
+            bounds = separate.assumed_rank.get(name) or find_entity_shape(
+                entity, dimension
+            )
+            attributes = common_attributes
+            if name in contiguous:
+                attributes = (
+                    f"{attributes}, contiguous" if attributes else "contiguous"
+                )
+            found[name] = Declaration(
                 declaration.dtype,
-                stripped,
+                attributes,
                 None if bounds is None else normalize(bounds),
                 find_entity_initializer(entity) is not None,
             )

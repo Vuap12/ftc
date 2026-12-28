@@ -22,6 +22,7 @@ from compiler.tests.resident_application_support import (
     BOX_OPTIONS,
     BOX_SELECTION,
     UNITS,
+    list_prepared_fortran,
     prepare_sources,
     read_compiler_report,
     read_entry_source,
@@ -30,8 +31,6 @@ from compiler.tests.resident_application_support import (
     require_fortran,
 )
 from compiler.tests.source_paths import RESIDENT
-
-RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
 
 
 class PreparedBox(NamedTuple):
@@ -313,16 +312,7 @@ def test_loops_that_only_accumulate_scalars_run_as_two_nests_and_host_fold(
 def test_prepared_fortran_compiles_against_runtime_modules(box, tmp_path):
     _directory, prepared = box
     fortran = require_fortran()
-    units = [
-        RUNTIME / "scoped_memory.f90",
-        RUNTIME / "resident_domain.f90",
-        RUNTIME / "resident_application.f90",
-        *(
-            Path(entry) / "shared_interface.f90"
-            for entry in prepared["entries"]
-        ),
-        *(Path(row["resident"]) for row in prepared["sources"]),
-    ]
+    units = list_prepared_fortran(prepared)
     for index, unit in enumerate(units):
         result = subprocess.run(
             [

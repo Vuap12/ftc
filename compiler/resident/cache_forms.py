@@ -1143,6 +1143,16 @@ def _can_simplify(statement: Base, scopes: Scopes) -> bool:
         # Normalization removes spaces and folds case even inside quotes.
         if kind_of(node) == "Char_Literal_Constant":
             return False
+
+        # An associate can shadow MIN or MAX and parse as an array.
+        # Keep its subscripts out of the comparison of sorted arguments.
+        if (
+            kind_of(node) == "Part_Ref"
+            and (name := get_reference_name(node)) in {"min", "max"}
+            and scopes.is_associate_name(name, statement)
+        ):
+            return False
+
         if kind_of(node) == "Intrinsic_Function_Reference":
             if not means_intrinsic(get_reference_name(node), statement, scopes):
                 return False

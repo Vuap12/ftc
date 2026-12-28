@@ -24,7 +24,13 @@ from pathlib import Path
 from textwrap import dedent, indent
 from typing import Any, NamedTuple
 
-from compiler.scopes.resident_syntax import CONSTRUCT_HEADERS, GENERATED
+from compiler.resident.editing import separate_statements
+from compiler.scopes.resident_syntax import (
+    CONSTRUCT_HEADERS,
+    GENERATED,
+    HOST_C_IMPORTS,
+    HOST_RUNTIME_IMPORT,
+)
 
 # What stands in a generated block for the statements it replaces.
 ORIGINAL = "@ORIGINAL@"
@@ -1421,24 +1427,29 @@ def _write_domain_block(
     margin: str, active: str, action: str, statements: bool
 ) -> list[str]:
     """
-    Write a block that has the domain do one thing with all it holds, ahead of
-    the statements if they stand in it.
+    Run a domain action before the original statements, if any.
+
+    Keep the runtime import out of the original statements so it cannot
+    hide a rank associate or other variable named resident.
 
     With a margin of four blanks, the action ``publish`` and the statements:
 
             block
               use fort_resident_application, only: resident
               if (resident%active) call resident%publish()
-        @ORIGINAL@
             end block
+        @ORIGINAL@
     """
-    return [
-        f"{margin}block",
-        f"{margin}  use fort_resident_application, only: resident",
-        f"{margin}  if ({active}) call resident%{action}()",
-        *([ORIGINAL] if statements else []),
-        f"{margin}end block",
-    ]
+    block = dedent(f"""\
+        block
+          use fort_resident_application, only: resident
+          if ({active}) call resident%{action}()
+        end block
+        """)
+    lines = indent(block, margin).splitlines()
+    if statements:
+        lines.append(ORIGINAL)
+    return lines
 
 
 def write_published_native_block() -> str:
@@ -1780,12 +1791,12 @@ def _write_precise_block(
         f"{margin}block",
         *(
             [
-                f"{margin}  use, intrinsic :: iso_c_binding, only: c_loc, c_size_t"
+                f"{margin}  use, intrinsic :: iso_c_binding, only: {', '.join(HOST_C_IMPORTS)}"
             ]
             if through or fields or objects or pointing or scalars
             else []
         ),
-        f"{margin}  use fort_resident_application, only: resident",
+        f"{margin}  use fort_resident_application, only: {HOST_RUNTIME_IMPORT}",
         # Module arrays that host routines called from here use, under names of
         # their own.
         *(
@@ -2211,6 +2222,9 @@ class _Edit(NamedTuple):
     # None for other statements.
     action: str | None
 
+    # A branch to this statement must run its Host access first.
+    access_label: int | None = None
+
 
 def _has_statements(block: str) -> bool:
     """
@@ -2267,6 +2281,7 @@ def _collect_edits(
                     block,
                     None,
                     statement.get("action"),
+                    statement.get("access_label"),
                 )
             )
 
@@ -2296,6 +2311,7 @@ def _collect_edits(
                         block or ORIGINAL + "\n",
                         rejected,
                         rejected.get("action"),
+                        rejected.get("access_label") if block else None,
                     )
                 )
 
@@ -2306,7 +2322,7 @@ def _collect_edits(
 _LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
 
 # A label at the start of a statement.
-_LABEL = re.compile(r"\s*\d")
+_LABEL = re.compile(r"\s*\d+")
 
 
 def _is_alone(lines: Sequence[str]) -> bool:
@@ -2318,6 +2334,25 @@ def _is_alone(lines: Sequence[str]) -> bool:
     # The code of each line before its comment, with its literals emptied.
     code = " ".join(_LITERAL.sub("''", line).split("!", 1)[0] for line in lines)
     return ";" not in code and not _LABEL.match(code)
+
+
+def _move_access_label(lines: list[str], first: int, label: int) -> str:
+    """
+    Remove the target label and return what precedes Host access.
+
+    Preparation already separates statements, but a manual splice can
+    encounter a line like k=47; 20 v(1)=v(1)+1. Keep k=47 before the
+    target so a jump skips it and still reaches the publication.
+    """
+    parts = separate_statements(lines[first - 1]).splitlines(keepends=True)
+    for index, part in enumerate(parts):
+        match = _LABEL.match(part)
+        if match and int(match.group()) == label:
+            parts[index] = part[match.end() :]
+            lines[first - 1] = "".join(parts[index:])
+            return "".join(parts[:index]) + f"{label} continue\n"
+
+    raise ValueError(f"No statement with label {label} on line {first}")
 
 
 def splice_resident_entries(
@@ -2370,13 +2405,22 @@ def splice_resident_entries(
         ):
             raise ValueError("Overlapping resident source replacements")
 
-        for first, last, code, rejected, action in reversed(replacements):
+        for edit in reversed(replacements):
+            first, last = edit.first_line, edit.last_line
+            rejected, action, code = edit.rejected, edit.action, edit.code
             original = "".join(lines[first - 1 : last])
             custom = (
                 native(rejected, original)
                 if rejected is not None and native is not None
                 else None
             )
+
+            if custom is None and edit.access_label is not None:
+                code = (
+                    _move_access_label(lines, first, edit.access_label) + code
+                )
+                original = "".join(lines[first - 1 : last])
+
             if action is not None:
                 code = code.replace(ACTION, "      " + action)
             lines[first - 1 : last] = [

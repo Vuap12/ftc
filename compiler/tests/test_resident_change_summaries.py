@@ -7,6 +7,7 @@ import os
 import tomllib
 from pathlib import Path
 from textwrap import dedent, indent
+from typing import NamedTuple
 
 import pytest
 from fparser.two.utils import walk
@@ -4682,3 +4683,84 @@ def test_interface_keywords_identify_written_argument(arguments, bound):
     summary = summarize_changes([source])["m::step"]
     assert summary.variables == {Variable("m", "a")}
     assert not summary.reasons
+
+
+class HostTyping(NamedTuple):
+    """Typing rules and whether the effects of inner are known."""
+
+    module_typing: str
+    host_typing: str
+    known: bool
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        HostTyping("", "implicit none ()", known=True),
+        HostTyping("", "implicit none (type)", known=True),
+        HostTyping("", "implicit none (external, type)", known=True),
+        HostTyping("", "implicit none (external)", known=False),
+        HostTyping("implicit none", "implicit none (external)", known=True),
+    ],
+)
+def test_host_implicit_typing_controls_possible_host_writes(case):
+    # The host mentions k as a keyword.
+    # Only implicit typing could make an undeclared name of the host
+    # a variable shared with inner.
+    source = dedent(f"""\
+        module m
+        {case.module_typing}
+        contains
+          subroutine host()
+            {case.host_typing}
+            call use_value(k=1)
+          contains
+            subroutine inner()
+              implicit integer (k)
+              k = 2
+            end subroutine
+          end subroutine
+          subroutine use_value(k)
+            integer :: k
+          end subroutine
+        end module
+        """)
+    assert (
+        summarize_changes([source])["m::host::inner"].is_known() is case.known
+    )
+
+
+def test_contiguous_statement_preserves_intent_in_across_calls():
+    source = dedent("""\
+        module m
+        real :: values(10)
+        contains
+          subroutine read_values(x)
+            real, intent(in) :: x(:)
+            contiguous :: x
+          end subroutine
+          subroutine step()
+            call read_values(values)
+          end subroutine
+        end module
+        """)
+    summary = summarize_changes([source])["m::step"]
+    assert summary.is_known()
+    assert not summary.variables
+
+
+def test_contiguous_statement_in_block_has_no_writes():
+    source = dedent("""\
+        module m
+        contains
+          subroutine step()
+            block
+              real, pointer :: p(:)
+              contiguous :: p
+            end block
+          end subroutine
+        end module
+        """)
+    summary = summarize_changes([source])["m::step"]
+    assert summary.is_known()
+    assert not summary.variables

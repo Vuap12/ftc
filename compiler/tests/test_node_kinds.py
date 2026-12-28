@@ -11,6 +11,8 @@ import fparser.two.Fortran2003 as fortran2003
 import fparser.two.Fortran2008 as fortran2008
 import fparser.two.utils as parser_utils
 
+from compiler.frontend import syntax
+
 COMPILER = Path(__file__).resolve().parents[1]
 
 # A class name of the parser: capitalized words joined by underscores, such as
@@ -23,7 +25,7 @@ def test_every_node_kind_compiler_names_is_one_parser_has():
     # says so.
     known = {
         name
-        for module in (fortran2003, fortran2008, parser_utils)
+        for module in (fortran2003, fortran2008, parser_utils, syntax)
         for name in dir(module)
     }
     unknown: dict[str, list[str]] = {}

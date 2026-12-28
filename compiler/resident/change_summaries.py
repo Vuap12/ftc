@@ -76,7 +76,9 @@ from compiler.frontend.syntax import (
     get_reference_name,
     kind_of,
     list_children,
+    list_implicit_statements,
     parse_fortran,
+    read_implicit_types,
     walk_nodes,
 )
 from compiler.resident.associations import (
@@ -132,7 +134,6 @@ from compiler.resident.routines import (
     list_names_in,
     list_routines,
     map_units,
-    normalize,
 )
 from compiler.scopes.reach import walk_closure
 
@@ -193,9 +194,12 @@ _KNOWN_STATEMENTS = frozenset(
         "Masked_Elsewhere_Stmt",
         "Select_Case_Stmt",
         "Select_Type_Stmt",
+        "Select_Rank_Stmt",
+        "Select_Rank_Case_Stmt",
         "Type_Guard_Stmt",
         "Where_Construct_Stmt",
         # The specifications of a BLOCK construct, whose variables are its own.
+        "Contiguous_Stmt",
         "Type_Declaration_Stmt",
         "Use_Stmt",
     }
@@ -2265,16 +2269,19 @@ def _may_be_host_implicit(name: str, scopes: Scopes) -> bool:
     where no IMPLICIT NONE of it or around it rules implicit variables out.
     """
     hosts = scopes.routine.hosts
-    for host in hosts:
-        implicit = [
-            normalize(statement)
-            for statement in walk(find_part(host, "Specification_Part"))
-            if kind_of(statement) == "Implicit_Stmt"
-        ]
-        if implicit:
-            if implicit[0] == "implicitnone":
-                return False
+    implicit = (
+        read_implicit_types(statement)
+        for host in hosts
+        for statement in list_implicit_statements(
+            find_part(host, "Specification_Part")
+        )
+    )
+    for types in implicit:
+        if types is None:
+            return False
+        if name[0] in types:
             break
+
     return any(
         name in list_names_in(find_part(host, part))
         for host in hosts

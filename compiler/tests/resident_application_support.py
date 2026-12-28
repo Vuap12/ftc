@@ -24,7 +24,7 @@ from compiler.resident.project import (
 )
 from compiler.runtime import RESIDENT_SOURCES
 from compiler.tests.native_support import detect_compute_capability
-from compiler.tests.source_paths import resolve_source
+from compiler.tests.source_paths import RUNTIME, resolve_source
 
 BOX = Path(__file__).resolve().parent / "apps/box"
 UNITS = (
@@ -64,10 +64,17 @@ BOX_SELECTION = Selection(
 
 def list_resident_modules(entries: Sequence[str]) -> list[Path]:
     """List runtime and Entry modules in compilation order."""
-    runtime = Path(__file__).resolve().parents[1] / "runtime"
     return [
-        *(runtime / name for name in RESIDENT_SOURCES if name.endswith(".f90")),
+        *(RUNTIME / name for name in RESIDENT_SOURCES if name.endswith(".f90")),
         *(Path(entry) / "shared_interface.f90" for entry in entries),
+    ]
+
+
+def list_prepared_fortran(prepared: PreparedProject) -> list[Path]:
+    """List runtime modules, Entry interfaces and host sources."""
+    return [
+        *list_resident_modules(prepared["entries"]),
+        *(Path(row["resident"]) for row in prepared["sources"]),
     ]
 
 

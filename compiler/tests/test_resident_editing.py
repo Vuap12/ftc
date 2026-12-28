@@ -388,6 +388,17 @@ def test_target_applies_only_to_listed_variables(statement, targets):
         assert given["t"] == {"Target_Stmt": None}
 
 
+def test_separate_contiguous_applies_only_to_listed_entities():
+    source = dedent("""\
+        subroutine s(x, y, z)
+        real :: x(:), y(:), z(:)
+        contiguous :: x, z
+        end subroutine
+        """)
+    given = read_separate_attributes(walk(parse_fortran_once(source)))
+    assert given == dict.fromkeys(("x", "z"), {"Contiguous_Stmt": None})
+
+
 def test_separate_statements_give_bounds_only_to_listed_entities():
     source = dedent("""\
         subroutine s(n)

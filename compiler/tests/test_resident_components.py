@@ -83,7 +83,11 @@ def test_nests_bind_arrays_of_object_and_host_code_asks_for_them_by_where_they_s
     # array covers it, so every value comes back.
     last = step[step.index("largest = max(largest, peak(current))") :]
     assert (
-        "if (resident%active) call resident%publish()\nruns(1)%profs%flux(1) = runs(1)%profs%flux(1) + dt"
+        """\
+      if (resident%active) call resident%publish()
+    end block
+runs(1)%profs%flux(1) = runs(1)%profs%flux(1) + dt
+"""
         in last
     )
 

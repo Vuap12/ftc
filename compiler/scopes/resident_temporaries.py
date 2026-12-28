@@ -253,7 +253,8 @@ def _list_temporaries(
         positional = takewhile(
             lambda item: get_keyword(item) is None, list_actual_arguments(call)
         )
-        for argument, binding in bind_actuals(callee, positional):
+        for actual in bind_actuals(callee, positional):
+            argument, binding = actual.value, actual.dummy
             if (
                 kind_of(argument) == "Name"
                 and binding is not None

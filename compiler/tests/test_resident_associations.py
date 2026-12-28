@@ -41,6 +41,44 @@ def write_out_associations(body):
     return expand_associations(HEAD + body + TAIL, ["lists::step"])
 
 
+@pytest.mark.parametrize(
+    ("opening", "continued"), [("obj%", "tmp(i)"), ("f(", "tmp=i)")]
+)
+@pytest.mark.parametrize("in_branch", [True, False])
+def test_associate_preserves_continued_component_and_keyword(
+    opening, continued, in_branch
+):
+    source = dedent(f"""\
+        module m
+        implicit none
+        type pair
+          real :: tmp(10), a(10)
+        end type
+        contains
+        subroutine fill(x, a, obj)
+          real :: x({".." if in_branch else ":"}), a(10)
+          type(pair) :: obj
+          integer :: i
+          {"select rank (x)" if in_branch else ""}
+          {"rank (1)" if in_branch else ""}
+            do i = 1, 10
+              associate (tmp => a)
+                tmp(i) = {opening} &
+                  &{continued}
+              end associate
+            end do
+          {"end select" if in_branch else ""}
+        end subroutine
+        real function f(tmp)
+          integer :: tmp
+          f = tmp
+        end function
+        end module
+        """)
+    written, _ = expand_associations(source, ["m::fill"])
+    assert f"&{continued}" in written
+
+
 INNER_CALL = indent(
     dedent("""\
           do j = 1, n
