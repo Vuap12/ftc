@@ -445,6 +445,20 @@ contains
     assert _list_intrinsics(parse_fortran(text)) == ["min"]
 
 
+def test_main_program_that_begins_with_interface_block_reads_its_function():
+    text = dedent("""\
+        interface
+        function scale(x)
+        real, intent(in) :: x
+        real :: scale
+        end function
+        end interface
+        print *, scale(min(1.0, 2.0))
+        end
+        """)
+    assert _list_intrinsics(parse_fortran(text)) == ["min"]
+
+
 def test_routine_cut_from_module_reads_module_function():
     # The compiler parses a routine of a source alone, without the module
     # that defines `scale`.
@@ -833,12 +847,14 @@ def test_units_around_unnamed_main_program_are_kept():
         module m
         end module
         ! second
+        ! third
         use m
         integer :: k
         k = 1
         end
         subroutine after()
         end subroutine
+        ! last
         """)
     tree = parse_fortran(text)
     assert [kind_of(unit) for unit in tree.content] == [
@@ -846,8 +862,9 @@ def test_units_around_unnamed_main_program_are_kept():
         "Module",
         "Main_Program0",
         "Subroutine_Subprogram",
+        "Comment",
     ]
-    assert "! second" in str(tree)
+    assert "! second\n! third\n" in str(tree)
 
 
 def test_include_line_that_opens_unnamed_main_program_belongs_to_it():

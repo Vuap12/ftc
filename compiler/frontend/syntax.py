@@ -131,9 +131,10 @@ def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
     Match all program units of a source, for ``Program``.
 
     fparser's own rule keeps nothing but the main program where that has no
-    PROGRAM statement. This one keeps the other units, and leaves the comments
-    and INCLUDE lines before such a program to it, since they may declare its
-    variables. Raises ``NoMatchError`` where a unit is no valid Fortran.
+    PROGRAM statement. This one keeps the other units. The comments and
+    INCLUDE lines before such a program belong to it, since an included file
+    may declare its variables. Raises ``NoMatchError`` where a unit is no
+    valid Fortran.
     """
     content: list[Base] = []
     unnamed = False
@@ -144,7 +145,7 @@ def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
             try:
                 unit = Program_Unit(reader)
             except NoMatchError:
-                # A source has one main program at most.
+                # Only one main program can lack a PROGRAM statement.
                 if unnamed:
                     raise
 
@@ -450,7 +451,8 @@ def _read_declarations(
         opened = header[1] if header else _read_opened(statement, open_blocks)
 
         # A main program may begin without a PROGRAM statement.
-        if not open_blocks and opened is None:
+        # No other unit begins with an INTERFACE statement.
+        if not open_blocks and opened in (None, _Block.INTERFACE):
             open_blocks.append(_MAIN_PROGRAM)
 
         if _Block.HIDING not in open_blocks:
