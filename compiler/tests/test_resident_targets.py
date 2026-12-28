@@ -649,7 +649,7 @@ def test_defined_operations_forward_arrays_by_position(tmp_path):
     _, texts = prepare_sources(
         tmp_path, [RESIDENT / "target_operations.f90"], ("m::choose",)
     )
-    assert "TARGET :: y(3), z(3)" in texts["target_operations.f90"]
+    assert "TARGET :: y(3), z(3), w(3)" in texts["target_operations.f90"]
     check_syntax(tmp_path, texts)
 
 
@@ -904,25 +904,49 @@ class OverloadCase(NamedTuple):
     flag: str
     dummies: str
     declaration: str
+    selected: str = "integer"
 
 
 OVERLOADS = (
-    OverloadCase("item", "flag", "type(beta) :: flag"),
-    OverloadCase("(item)", "flag", "type(beta) :: flag"),
-    OverloadCase("items(1)", "flag", "type(beta) :: flag"),
-    OverloadCase("box%part", "flag", "type(beta) :: flag"),
+    OverloadCase("item", "flag", "type(beta) :: flag", "type(alpha)"),
+    OverloadCase("(item)", "flag", "type(beta) :: flag", "type(alpha)"),
+    OverloadCase("items(1)", "flag", "type(beta) :: flag", "type(alpha)"),
+    OverloadCase("box%part", "flag", "type(beta) :: flag", "type(alpha)"),
     OverloadCase("1", "flag", "real :: flag"),
+    OverloadCase("real(c)", "flag", "real(4) :: flag", "real(8)"),
+    OverloadCase("real(kind=8,a=n)", "flag", "real(4) :: flag", "real(8)"),
+    OverloadCase("real(c,4)", "flag", "real(8) :: flag", "real(4)"),
+    OverloadCase("int(kind=8,a=1)", "flag", "integer(4) :: flag", "integer(8)"),
+    OverloadCase("int(1,8)", "flag", "integer(4) :: flag", "integer(8)"),
+    OverloadCase("int(kind=4,a=1)", "flag", "integer(8) :: flag"),
+    OverloadCase(
+        "logical(kind=8,l=.true.)", "flag", "logical(4) :: flag", "logical(8)"
+    ),
     OverloadCase("1+2", "flag", "real :: flag"),
     OverloadCase("int(1.)", "flag", "real :: flag"),
-    OverloadCase("ch", "flag", "character(kind=4) :: flag"),
-    OverloadCase("'a'", "flag", "character(kind=4) :: flag"),
+    OverloadCase(
+        "ch", "flag", "character(kind=4) :: flag", "character(kind=1)"
+    ),
+    OverloadCase(
+        "'a'", "flag", "character(kind=4) :: flag", "character(kind=1)"
+    ),
     OverloadCase("1", "flag", "integer*8 :: flag"),
     OverloadCase("1", "flag", "real*8 :: flag"),
     OverloadCase("1", "flag", "character(*) :: flag"),
     OverloadCase(
-        "1", "flag,extra", "integer :: flag\nprocedure(quiet_i) :: extra"
+        "1",
+        "flag,extra",
+        dedent("""\
+            integer :: flag
+            procedure(quiet_i) :: extra"""),
     ),
-    OverloadCase("1", "flag,extra", "integer :: flag\nexternal :: extra"),
+    OverloadCase(
+        "1",
+        "flag,extra",
+        dedent("""\
+            integer :: flag
+            external :: extra"""),
+    ),
     OverloadCase("v(1)", "flag", "real :: flag"),
     OverloadCase("1_4", "flag", "integer(8) :: flag"),
     OverloadCase("1", "flag", "integer(kind(1_8)) :: flag"),
@@ -960,7 +984,9 @@ def test_generic_callback_calls_cover_pairs():
     CALLBACK_CALLS.assert_coverage(
         required=[
             CallbackCall(
-                OverloadCase("item", "flag", "type(beta) :: flag"),
+                OverloadCase(
+                    "item", "flag", "type(beta) :: flag", "type(alpha)"
+                ),
                 external=False,
                 keyword=False,
             )
@@ -974,7 +1000,7 @@ def test_generic_callback_calls_cover_pairs():
 def test_generic_callback_excludes_known_argument_mismatch(
     tmp_path, overload, external, keyword
 ):
-    flag, dummies, declaration = overload
+    flag, dummies, declaration, selected = overload
     other = dedent("""\
         subroutine apply_other(cb,{dummies})
         {imports}
@@ -1015,6 +1041,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         subroutine choose(n)
         type(alpha) :: item,items(1)
         type(wrapper) :: box
+        complex(8) :: c
         character(kind=1) :: ch
         integer :: n, v(1)
         procedure(quiet_i),pointer :: p
@@ -1026,9 +1053,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         """).format(
         work=WORK,
         flag=f"flag={flag}" if keyword else flag,
-        selected="type(alpha)"
-        if "beta" in declaration
-        else ("character(kind=1)" if flag in {"ch", "'a'"} else "integer"),
+        selected=selected,
         specific=other if external else "module procedure apply_other",
         implementation="" if external else other,
     )
@@ -1068,10 +1093,14 @@ class LabelCase(NamedTuple):
     ("label", "alias", "matches"),
     [
         LabelCase("'lib'", "'lib'", matches=True),
+        LabelCase("1_'lib'", "'lib'", matches=True),
+        LabelCase("c_char_'lib'", "'lib'", matches=True),
         LabelCase("local_name", "'lib'", matches=True),
         LabelCase("short_name", "'lib'", matches=True),
         LabelCase("explicit_kind", "'lib'", matches=True),
         LabelCase("truncated", "'lib'", matches=True),
+        LabelCase("achar(108)//'ib'", "'lib'", matches=True),
+        LabelCase("'lib'", "char(i=108)//'ib'", matches=True),
         LabelCase("repeat('lib',1)", "'lib'", matches=True),
         LabelCase("'lib'", "repeat('lib',1)", matches=True),
         LabelCase("separate_name", "'lib'", matches=True),
@@ -1089,6 +1118,7 @@ def test_c_implementation_must_match_pointer_interface(
 ):
     module = dedent(f"""\
         module m
+        use iso_c_binding, only: c_char
         character(*), parameter :: local_name='lib'
         character(3), parameter :: short_name='library'
         character(kind=1,len=3),parameter :: explicit_kind='library'

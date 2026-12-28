@@ -15,6 +15,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from textwrap import dedent, indent
+from typing import NamedTuple
 
 import pytest
 
@@ -603,14 +604,19 @@ def test_where_no_temporary_can_stand_in_stay_ends_where_test_fails(
     dump_compiled_tree(result, tmp_path, "work.f90")
 
 
+class CopyCase(NamedTuple):
+    target: str
+    reasons: list[str]
+
+
 @pytest.mark.parametrize(
     ("target", "reasons"),
     [
-        (
+        CopyCase(
             ", target",
             ["the statement cannot be written in a branch of its own"] * 2,
         ),
-        (
+        CopyCase(
             "",
             [
                 "v is neither a pointer nor a target",

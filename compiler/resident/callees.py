@@ -1085,8 +1085,8 @@ def resolve_c_binding(
     if label is None:
         return None
     if not label:
-        # NAME='' has no C label. Only an external of the same Fortran
-        # name can implement this interface.
+        # NAME='' has no C label.
+        # Only an external of the same Fortran name can implement it.
         external = qualify_external(name)
         return (external,) if external in routines.dummy_names else ()
     if label in routines.labels:
@@ -1195,9 +1195,17 @@ def _read_source_label(
             return constants[key]
         if kind_of(value) == "Intrinsic_Function_Reference":
             function = str(get_designator(value)).lower()
-            arguments = map_actual_arguments(
-                ("string", "ncopies"), list_actual_arguments(value)
-            )
+            actuals = list_actual_arguments(value)
+            if function in {"achar", "char"}:
+                arguments = map_actual_arguments(("i", "kind"), actuals)
+                if not arguments or "i" not in arguments:
+                    return None
+                code = _evaluate_selector(str(arguments["i"]), visible)
+                # The supported compilers use ASCII for C label characters.
+                return (
+                    chr(code) if code is not None and 0 <= code < 128 else None
+                )
+            arguments = map_actual_arguments(("string", "ncopies"), actuals)
             if not arguments or "string" not in arguments:
                 return None
             text = evaluate(arguments["string"], visible)
@@ -2191,9 +2199,6 @@ def _read_actual_type(
 ) -> _ActualType | None:
     """Read the type and rank of a reference or a signed literal."""
     value = unwrap_parentheses(value)
-    while kind_of(value) == "Level_2_Unary_Expr":
-        (operand,) = list_operands(value)
-        value = unwrap_parentheses(operand)
     if kind_of(value) in _INTRINSIC_OPERATIONS:
         result = _read_operation_type(value, at, scopes)
         if result is None:
@@ -2218,31 +2223,34 @@ def _read_actual_type(
         return None
     if kind_of(value) == "Intrinsic_Function_Reference":
         conversion = str(get_designator(value)).lower()
-        if conversion in {"int", "real", "logical"} and means_intrinsic(
+        if conversion not in {"int", "real", "logical"} or not means_intrinsic(
             conversion, at, scopes
         ):
-            arguments = list_actual_arguments(value)
-            if not arguments:
-                return None
-            operand = _read_actual_type(
-                get_actual_value(arguments[0]), at, scopes
+            return None
+
+        name = "l" if conversion == "logical" else "a"
+        arguments = map_actual_arguments(
+            (name, "kind"), list_actual_arguments(value)
+        )
+        if not arguments or name not in arguments:
+            return None
+        operand = _read_actual_type(arguments[name], at, scopes)
+        if operand is None:
+            return None
+
+        kind = DEFAULT_KIND
+        if "kind" in arguments:
+            kind = _evaluate_selector(
+                str(arguments["kind"]), scopes.names.look_at(at)
             )
-            if operand is not None:
-                kind = (
-                    DEFAULT_KIND
-                    if len(arguments) == 1
-                    else _evaluate_selector(
-                        str(get_actual_value(arguments[1])),
-                        scopes.names.look_at(at),
-                    )
-                )
-                return _ActualType(
-                    operand.rank,
-                    _IntrinsicType(
-                        "integer" if conversion == "int" else conversion, kind
-                    ),
-                )
-        return None
+        elif conversion == "real":
+            # REAL of a complex value preserves the kind of its real part.
+            if operand.intrinsic is None:
+                kind = None
+            elif operand.intrinsic.base == "complex":
+                kind = operand.intrinsic.kind
+        base = "integer" if conversion == "int" else conversion
+        return _ActualType(operand.rank, _IntrinsicType(base, kind))
     base = {
         "Int_Literal_Constant": "integer",
         "Real_Literal_Constant": "real",

@@ -247,8 +247,12 @@ class _Targets:
                         self.interfaces[right_dummy],
                     )
                 else:
-                    self.edges[left_dummy].add(right_dummy)
-                    self.edges[right_dummy].add(left_dummy)
+                    self.connect_dummies(left_dummy, right_dummy)
+
+    def connect_dummies(self, left: _Name, right: _Name) -> None:
+        """A requirement on either declaration applies to both."""
+        self.edges[left].add(right)
+        self.edges[right].add(left)
 
     def record_target_conflict(
         self, body: Base, node: Base, reason: str
@@ -1104,8 +1108,7 @@ class _Targets:
         for key, edges in other.edges.items():
             self.edges[key].update(edges)
 
-        # The sentinel occupies the same columns as the blanks replacing
-        # it. Common headers therefore have identical expanded line spans.
+        # Replacing the sentinel with blanks preserves header line spans.
         for active, plain in zip(sources, ordinary, strict=True):
             if active.tree is plain.tree:
                 continue
@@ -1115,9 +1118,9 @@ class _Targets:
                 if before is None:
                     continue
                 for name in self.dummies[scope] & other.dummies[before]:
-                    left, right = _Name(scope, name), _Name(before, name)
-                    self.edges[left].add(right)
-                    self.edges[right].add(left)
+                    self.connect_dummies(
+                        _Name(scope, name), _Name(before, name)
+                    )
 
     def index_headers(self, tree: Base) -> dict[tuple[int, int], int]:
         """Index scopes with dummy arguments by their header lines."""

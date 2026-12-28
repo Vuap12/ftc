@@ -1825,11 +1825,9 @@ def read_character_literal(value: Base) -> str | None:
     """Read the content of a quoted literal, preserving its blanks."""
     if kind_of(value) != "Char_Literal_Constant":
         return None
-    literal = re.fullmatch(r"""\s*(['"])(.*)\1\s*""", str(value))
-    if literal is None:
-        return None
-    quote = literal[1]
-    return literal[2].replace(quote * 2, quote)
+    literal, _ = value.items
+    quote = literal[0]
+    return literal[1:-1].replace(quote * 2, quote)
 
 
 def read_binding_label(
