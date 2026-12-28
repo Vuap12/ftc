@@ -93,6 +93,7 @@ from compiler.scopes.resident_syntax import (
     DO_STATEMENT,
     EXISTS,
     GENERATED,
+    HOST_IMPORTS,
     LEAVING,
     OPAQUE,
     REENTRANT,
@@ -1054,11 +1055,9 @@ class _ArrayUses:
                 and id(name) not in self.others
             ):
                 identifier = str(name).lower()
-                if identifier in {
-                    "resident",
-                    "c_loc",
-                    "c_size_t",
-                } or identifier.startswith(GENERATED):
+                if identifier in HOST_IMPORTS or identifier.startswith(
+                    GENERATED
+                ):
                     self.needs_rank_publication = True
 
             if has_assumed_rank:

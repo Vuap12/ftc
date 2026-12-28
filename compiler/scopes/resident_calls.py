@@ -768,9 +768,9 @@ def list_call_sites(
 
 
 def list_callees(
-    facts: ExportFacts, routine: Routine, part: Base
+    facts: ExportFacts, routine: Routine, part: Base | None = None
 ) -> Iterator[str]:
-    """Yield the known source targets of the calls in a statement or loop."""
+    """Yield the known source targets of calls in a Routine or part of it."""
     for site in list_call_sites(facts, routine, part):
         yield from site.list_source_targets()
 
@@ -785,11 +785,7 @@ def list_called(facts: ExportFacts, name: str) -> list[str]:
     routine = facts.analysis.routines.get(name)
     if routine is None or routine.execution is None:
         return []
-    return [
-        callee
-        for site in list_call_sites(facts, routine)
-        for callee in site.list_source_targets()
-    ]
+    return list(list_callees(facts, routine))
 
 
 def find_rank_dependent_routines(facts: ExportFacts) -> set[str]:
@@ -814,11 +810,7 @@ def find_rank_dependent_routines(facts: ExportFacts) -> set[str]:
     # Functions as well as subroutines can forward the dependency.
     callers = invert_edges(
         {
-            name: [
-                target
-                for site in list_call_sites(facts, routine)
-                for target in site.list_source_targets()
-            ]
+            name: list_callees(facts, routine)
             for name, routine in routines.items()
             if routine.execution is not None
         }

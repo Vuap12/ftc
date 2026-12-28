@@ -215,8 +215,7 @@ def test_assumed_rank_inquiry_keeps_only_dependent_nest_on_host(
         """).format(declaration=declaration)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     assert prepared["selection"]["entries"] == 1
-    (rejected,) = prepared["selection"]["rejected"]
-    assert "assumed-rank" in rejected["reason"]
+    check_rank_rejection(prepared)
 
 
 def test_named_select_rank_survives_submodule_round_trip():
@@ -262,12 +261,44 @@ def test_malformed_statements_fail_parsing(statement):
         parse_fortran(source)
 
 
-def check_rank_rejection(tmp_path, prepared):
-    """The only Nest stays on the host with a recorded reason."""
-    assert prepared["selection"]["entries"] == 0
+def check_rank_rejection(prepared):
+    """Check that the only rejected Nest has an assumed-rank reason."""
     (rejected,) = prepared["selection"]["rejected"]
     assert "assumed-rank" in rejected["reason"]
+
+
+def check_host_only_rank_nest(tmp_path, prepared):
+    """Check that the only Nest stays on the host and compiles."""
+    assert prepared["selection"]["entries"] == 0
+    check_rank_rejection(prepared)
     check_prepared_fortran(tmp_path, prepared)
+
+
+@pytest.mark.parametrize("bound", ["size(v)", "int(v(1))"])
+def test_rank_access_precedes_block_declarations(tmp_path, bound):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, y)
+          real :: x(..), y(:)
+          integer :: i
+          select rank(v => x)
+          rank (1)
+            block
+              real :: t({bound})
+              do i = 1, 10
+                y(i) = v(i)
+              end do
+            end block
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    check_host_only_rank_nest(tmp_path, prepared)
+    before, _ = texts["m.f90"].lower().split("real :: t(")
+    assert "call resident%publish()" in before
 
 
 @pytest.mark.parametrize(("selector", "array"), [("x", "x"), ("v => x", "v")])
@@ -289,7 +320,7 @@ def test_labeled_do_records_rank_dependency(tmp_path, selector, array):
         end module
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    check_rank_rejection(tmp_path, prepared)
+    check_host_only_rank_nest(tmp_path, prepared)
 
 
 @pytest.mark.parametrize("alias", ["v", "resident"])
@@ -316,7 +347,7 @@ def test_rank_dependent_branch_keeps_entire_nest_on_host(tmp_path, alias):
         end module
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    check_rank_rejection(tmp_path, prepared)
+    check_host_only_rank_nest(tmp_path, prepared)
 
 
 @pytest.mark.parametrize("function", ["resident", "amount"])
@@ -344,7 +375,7 @@ def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
         end module
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    check_rank_rejection(tmp_path, prepared)
+    check_host_only_rank_nest(tmp_path, prepared)
 
 
 @pytest.mark.parametrize("function", ["length_of", "wrapper"])
@@ -375,7 +406,7 @@ def test_assumed_rank_helper_keeps_calling_nest_on_host(
         end module
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    check_rank_rejection(tmp_path, prepared)
+    check_host_only_rank_nest(tmp_path, prepared)
 
 
 @pytest.mark.parametrize("target", ["v(i)", "a(i)"])
@@ -398,7 +429,7 @@ def test_pure_rank_access_avoids_runtime_calls(tmp_path, target):
         """)
     prepared, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     assert "use fort_resident_application" not in texts["m.f90"].lower()
-    check_rank_rejection(tmp_path, prepared)
+    check_host_only_rank_nest(tmp_path, prepared)
 
 
 @pytest.mark.parametrize(
@@ -438,7 +469,7 @@ def test_assumed_rank_call_keeps_actual_visible(
     )
     before, _ = texts["m.f90"].lower().split("call update(")
     assert f"call resident%{access}(" in before
-    check_rank_rejection(tmp_path, prepared)
+    check_host_only_rank_nest(tmp_path, prepared)
 
 
 def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):
@@ -719,8 +750,7 @@ def test_direct_and_nested_rank_associates_keep_nest_on_host(tmp_path, case):
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     assert prepared["selection"]["entries"] == 0
-    (rejected,) = prepared["selection"]["rejected"]
-    assert "assumed-rank" in rejected["reason"]
+    check_rank_rejection(prepared)
 
 
 def test_separate_attribute_on_mixed_ranks_keeps_fixed_rank_check(tmp_path):
@@ -780,8 +810,7 @@ def test_select_type_keeps_rank_rejection(tmp_path, case):
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     assert prepared["selection"]["entries"] == 0
     if case.depends:
-        (rejected,) = prepared["selection"]["rejected"]
-        assert "assumed-rank" in rejected["reason"]
+        check_rank_rejection(prepared)
     else:
         assert prepared["selection"]["rejected"] == []
 

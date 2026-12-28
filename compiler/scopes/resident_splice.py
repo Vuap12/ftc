@@ -24,7 +24,12 @@ from pathlib import Path
 from textwrap import dedent, indent
 from typing import Any, NamedTuple
 
-from compiler.scopes.resident_syntax import CONSTRUCT_HEADERS, GENERATED
+from compiler.scopes.resident_syntax import (
+    CONSTRUCT_HEADERS,
+    GENERATED,
+    HOST_C_IMPORTS,
+    HOST_RUNTIME_IMPORT,
+)
 
 # What stands in a generated block for the statements it replaces.
 ORIGINAL = "@ORIGINAL@"
@@ -1781,12 +1786,12 @@ def _write_precise_block(
         f"{margin}block",
         *(
             [
-                f"{margin}  use, intrinsic :: iso_c_binding, only: c_loc, c_size_t"
+                f"{margin}  use, intrinsic :: iso_c_binding, only: {', '.join(HOST_C_IMPORTS)}"
             ]
             if through or fields or objects or pointing or scalars
             else []
         ),
-        f"{margin}  use fort_resident_application, only: resident",
+        f"{margin}  use fort_resident_application, only: {HOST_RUNTIME_IMPORT}",
         # Module arrays that host routines called from here use, under names of
         # their own.
         *(

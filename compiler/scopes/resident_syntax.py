@@ -61,9 +61,17 @@ INQUIRIES = frozenset(
 )
 
 # The statements that open the parts of a construct whose own statements are
-# host code.
+# host code. A BLOCK evaluates specification expressions on entry, so
+# their Host access must precede the BLOCK and all its declarations.
 CONSTRUCT_HEADERS = frozenset(
-    {"If_Then_Stmt", "Else_If_Stmt", "Associate_Stmt", "Select_Case_Stmt"}
+    {
+        "If_Then_Stmt",
+        "Else_If_Stmt",
+        "Associate_Stmt",
+        "Select_Case_Stmt",
+        "Block_Stmt",
+        "Specification_Part",
+    }
 )
 
 # The inquiry that says whether an array with the attribute exists.
@@ -144,6 +152,11 @@ UNRESOLVED = "$unresolved"
 
 # The first part of the names that generated code gives to what it declares.
 GENERATED = "fort_"
+
+# Names a host access block can import alongside generated locals.
+HOST_C_IMPORTS = ("c_loc", "c_size_t")
+HOST_RUNTIME_IMPORT = "resident"
+HOST_IMPORTS = frozenset((*HOST_C_IMPORTS, HOST_RUNTIME_IMPORT))
 
 # The most characters a Fortran name may have.
 NAME_LENGTH = 63

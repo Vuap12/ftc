@@ -602,6 +602,7 @@ class _RoutineScan:
             found["through"] = through.fields
         if inside:
             found["inside"] = inside
+
         # A standalone CALL can launch an Entry and publish at the next
         # host statement.
         # An unsplit loop may read the result in the same span, before
