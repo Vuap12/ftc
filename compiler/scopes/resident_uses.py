@@ -1055,7 +1055,7 @@ class _ArrayUses:
             # A caller can usually take the actual by name.
             # If a runtime import or generated local could hide a name
             # in the call, publish in a separate block instead.
-            if calls_rank_dependent:
+            if has_assumed_rank or calls_rank_dependent:
                 identifier = str(name).lower()
                 if identifier in HOST_IMPORTS or identifier.startswith(
                     GENERATED

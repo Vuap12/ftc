@@ -416,6 +416,38 @@ def test_outer_associate_keeps_type_guard_inside_rank_branch(tmp_path, alias):
 
 
 @pytest.mark.parametrize("outer", [True, False])
+@pytest.mark.parametrize("alias", ["w", "resident"])
+def test_fixed_rank_association_keeps_entry_around_rank_guard(
+    tmp_path, outer, alias
+):
+    opening = f"associate ({alias} => a)"
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..)
+          real, intent(out) :: a(:)
+          integer :: i
+          {opening if outer else ""}
+          select rank (v => x)
+          rank (1)
+            {"continue" if outer else opening}
+          {"end select" if outer else ""}
+            do i = 1, 10
+              {alias}(i) = i
+            end do
+          end associate
+          {"" if outer else "end select"}
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_fill(tmp_path, source)
+    assert prepared["selection"]["entries"] == 1
+    check_prepared_fortran(tmp_path, prepared)
+
+
+@pytest.mark.parametrize("outer", [True, False])
 def test_continued_rank_alias_never_binds_outer_array(tmp_path, outer):
     source = dedent(f"""\
         module m

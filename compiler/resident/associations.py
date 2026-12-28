@@ -47,8 +47,8 @@ construct's variable and stays. A construct stays as it is where another
 scope inside it hides one of its associate names: a SELECT TYPE or BLOCK
 construct, or an index of a DO CONCURRENT, FORALL or implied DO in an
 array constructor. It stays too where an inner scope hides a name that a
-selector reads, and uses that selector's associate name. ASSOCIATE constructs
-inside or around SELECT RANK stay in place to preserve rank associations.
+selector reads, and uses that selector's associate name. Around SELECT RANK,
+keywords and continued names can also prevent text substitution.
 
 A construct is written out by whole lines. It stays as it is where another
 statement shares a line with its ASSOCIATE or END ASSOCIATE statement, or
@@ -63,6 +63,7 @@ nodes may call a function for **Specialization** (``list_given_names``,
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -107,11 +108,13 @@ from compiler.frontend.syntax import (
     read_index_scope,
     unwrap_substring,
     walk_ancestors,
+    walk_nodes,
 )
 from compiler.resident.editing import (
     Edit,
     apply_edits,
     change_outside_literals,
+    mask_source,
     shares_lines,
 )
 from compiler.resident.names import (
@@ -375,12 +378,6 @@ def _find_reason_to_keep(
     ``lines`` those of its source. Returns None where the construct's
     associate names may be written out.
     """
-    # Substitution works on physical lines.
-    # Missing a continued name or replacing only part of it could bind
-    # a different array and hide an assumed-rank dependency.
-    if is_inside(construct, {"Select_Rank_Construct"}, scopes.routine.node):
-        return "the association is inside SELECT RANK"
-
     associations = _list_construct_associations(construct)
     subscripted: set[str] = set()
     bases: set[str] = set()
@@ -399,12 +396,20 @@ def _find_reason_to_keep(
         )
         bases.add(read_base_name(selector))
 
-    # The statements of an included file are not read here.
+    around_rank = is_inside(
+        construct, {"Select_Rank_Construct"}, scopes.routine.node
+    )
     for node in walk(_list_body(construct)):
         if kind_of(node) == "Include_Stmt":
             return "the construct includes a file"
         if kind_of(node) == "Select_Rank_Construct":
-            return "the association contains SELECT RANK"
+            around_rank = True
+
+    aliases = {str(item.name).lower() for item in associations}
+    if around_rank and not _can_replace_rank_aliases(construct, aliases, lines):
+        return (
+            "substitution could change SELECT RANK syntax or a continued name"
+        )
 
     # What a statement changes through an associate name, it changes in the
     # variable the selector starts from.
@@ -473,7 +478,6 @@ def _find_reason_to_keep(
     # Written where an inner scope gives names anew, a selector would read the
     # names that the scope hides.
     # A use of an associate name that it hides is a use of the inner one.
-    aliases = {str(item.name).lower() for item in associations}
     for inner in _list_inner_scopes(construct, scopes):
         used = set(list_names_in(inner.region))
         for name, selector in associations:
@@ -491,6 +495,32 @@ def _find_reason_to_keep(
         return "another statement shares a line with an ASSOCIATE or END ASSOCIATE statement"
 
     return None
+
+
+def _can_replace_rank_aliases(
+    construct: Base, aliases: set[str], lines: Sequence[str]
+) -> bool:
+    """
+    Check that text substitution sees the same names as the parser.
+
+    A keyword can look like an alias on the page, as in DO when the
+    association is do => v. With a name split across lines, replacing
+    only a fragment can silently bind a different array.
+    """
+    first, last = _read_body_span(construct)
+    code = mask_source("".join(lines[first - 1 : last])).lower()
+    if re.search(r"\w&\s*\n\s*&\w", code):
+        return False
+
+    words = Counter(
+        word for word in re.findall(r"\w+", code) if word in aliases
+    )
+    names = Counter(
+        str(item).lower()
+        for item in walk_nodes(_list_body(construct))
+        if kind_of(item) == "Name" and str(item).lower() in aliases
+    )
+    return words == names
 
 
 def _may_repoint(construct: Base, scopes: Scopes) -> bool:
