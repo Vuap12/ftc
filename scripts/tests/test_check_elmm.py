@@ -848,6 +848,8 @@ def write_step(
     """
     name = digit * 12
     trace = digit * 64
+    copied = "export/src/flow.f90"
+    copy = f"resident/configured/{make_distinct_name(folder / copied)}"
     return write_generated(
         folder,
         {
@@ -859,7 +861,7 @@ def write_step(
                     fort_scoped::TracePosition fort_worker_trace(c, "{trace}", fort_gpu ? "{trace}" : "{trace}");
                     fort_worker_trace.implementation("{trace}");
                     std::cerr << "{folder}/preparation/resident/extracted/fort_inline_{name}.f90:9: DO stride";
-                    std::cerr << "{folder}/preparation/resident/configured/{name}_flow.f90:9: DO stride";
+                    std::cerr << "{folder}/preparation/{copy}:9: DO stride";
                     std::cerr << "{folder}/preparation/resident/entries/{digit * 16}/runtime.hpp";
                     return fort_scope_graph_enqueue_v1(c, {graph}1ULL, tasks, {member});
                     CHECK(fort_scope_graph_enqueue_members_v1(c, {graph}2ULL, &kernel, {member}));
@@ -869,7 +871,7 @@ def write_step(
                 module fort_inline_{name}
                 end module fort_inline_{name}
                 """),
-            f"resident/configured/{name}_flow.f90": dedent(f"""\
+            copy: dedent(f"""\
                 print *, "{folder}/export/src/{source}"
                 print *, "{digest}"
                 """),
@@ -880,6 +882,7 @@ def write_step(
                 """),
         },
         {f"resident/entries/{digit * 16}": EntryKey("m::step", ((10, 20),))},
+        [copied],
     )
 
 
@@ -899,14 +902,8 @@ def test_roots_hashes_and_graph_ids_do_not_count(tmp_path, capsys):
     [
         ({"site": "5338653481534593670"}, "resident/sources/flow.f90"),
         ({"member": "4"}, f"resident/entries/{'a' * 16}/shared_entry.cu"),
-        (
-            {"digest": "b" * 64},
-            f"resident/configured/{'a' * 12}_flow.f90",
-        ),
-        (
-            {"source": "walls.f90"},
-            f"resident/configured/{'a' * 12}_flow.f90",
-        ),
+        ({"digest": "b" * 64}, "resident/configured/"),
+        ({"source": "walls.f90"}, "resident/configured/"),
     ],
     ids=["long-integer", "statement", "digest-in-source", "path"],
 )
@@ -1298,27 +1295,41 @@ def test_folders_sharing_first_digits_stay_apart(tmp_path, capsys):
     )
 
 
+def write_copies(folder, texts):
+    """
+    Write a copy of each source in `texts`, which gives their texts by path.
+
+    As the compiler does, name it by the hash of the source's path.
+    """
+    return write_generated(
+        folder,
+        {
+            f"resident/configured/{make_distinct_name(folder / source)}": text
+            for source, text in texts.items()
+        },
+        sources=texts,
+    )
+
+
 def test_exchanged_copies_of_same_named_sources_count_as_changed(
     tmp_path, capsys
 ):
-    def write_copies(folder, texts):
-        """Name each copy by the hash of its source, as the compiler does."""
-        return write_generated(
-            folder,
-            {
-                "resident/configured/"
-                + make_distinct_name(folder / source): text
-                for source, text in texts.items()
-            },
-            sources=texts,
-        )
-
     first, second = "export/one/flow.f90", "export/two/flow.f90"
     base = write_copies(tmp_path / "base", {first: "x\n", second: "y\n"})
     head = write_copies(tmp_path / "head", {first: "y\n", second: "x\n"})
 
     compare_files(base, head)
     assert "2 compared, 2 changed, 0 only in base" in capsys.readouterr().out
+
+
+def test_missing_copy_is_not_paired_with_that_of_other_source(tmp_path, capsys):
+    base = write_copies(tmp_path / "base", {"export/one/flow.f90": "x\n"})
+    head = write_copies(tmp_path / "head", {"export/two/flow.f90": "x\n"})
+
+    compare_files(base, head)
+    assert "0 compared, 0 changed, 1 only in base, 1 only in head" in (
+        capsys.readouterr().out
+    )
 
 
 def test_hash_replaced_by_masked_form_counts_as_changed(tmp_path, capsys):
@@ -1424,7 +1435,7 @@ def test_new_mention_of_other_name_changes_one_file(tmp_path, capsys, mention):
         )
         return write_generated(folder, files, BOTH_ENTRIES)
 
-    # The names differ while their masked texts are the same, or not.
+    # The base has no name there, or another one with the same masked text.
     head = write_mention(tmp_path / "head", mention)
     for before in ("no name", mention.replace("1", "0")):
         base = write_mention(tmp_path / before.replace(" ", "-"), before)

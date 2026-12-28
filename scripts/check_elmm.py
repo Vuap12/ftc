@@ -647,7 +647,7 @@ ReadEvidence = Callable[[FileGroup], object]
 
 
 def limit_to_routine(read_evidence: ReadEvidence) -> ReadEvidence:
-    """Make evidence count only between **Entries** of one **Routine**."""
+    """Make evidence count only between groups of one **Routine**, or none."""
 
     def read_with_routine(group: FileGroup) -> object:
         evidence = read_evidence(group)
@@ -657,11 +657,11 @@ def limit_to_routine(read_evidence: ReadEvidence) -> ReadEvidence:
     return read_with_routine
 
 
-# What two groups can share that shows they are the same, strongest first.
+# What two groups with different hashes can share that shows they are the same,
+# strongest first.
 # A hash covers the whole files of a **Routine** and its **Helpers**, so it can
 # change while the code of an **Entry** stays.
 EVIDENCE: tuple[ReadEvidence, ...] = (
-    lambda group: group.identity,
     FileGroup.get_module_path,
     limit_to_routine(FileGroup.get_digests),
     limit_to_routine(FileGroup.get_nests_digest),
@@ -737,7 +737,7 @@ def pair_more(
 
 
 def pair_groups(
-    before: Sequence[FileGroup], now: Sequence[FileGroup]
+    kind: str, before: Sequence[FileGroup], now: Sequence[FileGroup]
 ) -> Pairing:
     """
     Pair the groups of one kind.
@@ -745,7 +745,16 @@ def pair_groups(
     Evidence that equally many groups share decides first. The order then tells
     copies of the same code apart, even where all of them moved.
     """
-    pairing = Pairing([], before, now)
+    pairing = pair_more(
+        Pairing([], before, now),
+        lambda group: group.identity,
+        equal_counts=True,
+    )
+
+    # Copies of different sources are different files, even with equal texts.
+    if kind != ENTRY_KIND:
+        return pairing
+
     for equal_counts in (True, False):
         for read_evidence in EVIDENCE:
             pairing = pair_more(
@@ -964,7 +973,7 @@ def find_file_changes(base: Side, head: Side) -> FileChanges:
 
     # `ENTRY_KIND` comes first, since other files use what it defines.
     for kind in sorted(before.keys() | now.keys()):
-        pairing = pair_groups(before.get(kind, ()), now.get(kind, ()))
+        pairing = pair_groups(kind, before.get(kind, ()), now.get(kind, ()))
         if kind == ENTRY_KIND:
             hashes.record_definitions(pairing)
 
