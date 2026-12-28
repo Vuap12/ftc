@@ -1678,6 +1678,57 @@ def test_generic_callback_excludes_known_argument_mismatch(
     assert "TARGET :: b(3)" not in client
 
 
+@pytest.mark.parametrize(
+    ("selector", "guard", "actual", "shape", "other"),
+    [
+        ("v => x", "1", "v", "(:)", "integer :: flag(:,:)"),
+        ("x", "0", "x", "", "integer :: flag(:)"),
+        ("x", "*", "x", "(*)", "integer :: flag(:,:)"),
+        ("v => x", "one", "v", "(:)", "real :: flag(:)"),
+        ("x", "one", "x", "(:)", "integer :: flag(:,:)"),
+    ],
+)
+def test_rank_guard_excludes_incompatible_callback(
+    tmp_path, selector, guard, actual, shape, other
+):
+    module = dedent(f"""\
+        module client
+        use api, only: work_i
+        integer, parameter :: one = 1
+        abstract interface
+        subroutine quiet_i(b)
+        integer, intent(in) :: b(3)
+        end subroutine
+        end interface
+        interface apply
+        module procedure apply_int, apply_other
+        end interface
+        contains
+        {{work}}
+        subroutine apply_int(cb,flag)
+        procedure(work_i) :: cb
+        integer :: flag{shape}
+        end subroutine
+        subroutine apply_other(cb,flag)
+        procedure(quiet_i) :: cb
+        {other}
+        end subroutine
+        subroutine choose(x)
+        integer :: x(..)
+        procedure(quiet_i),pointer :: p
+        external :: z
+        p => z
+        select rank({selector})
+        rank({guard})
+          call apply(work,{actual})
+        end select
+        end subroutine
+        end module
+        """).format(work=WORK)
+    client = check_client(tmp_path, module)
+    assert "TARGET :: b(3)" not in client
+
+
 def test_generic_c_overload_excludes_incompatible_source_routine(tmp_path):
     module = dedent("""\
         module m

@@ -2549,9 +2549,8 @@ def _read_operand_type(
         result = _read_intrinsic_result(operand, at, scopes)
         if result is None:
             return None
-        if not result.rank.exact:
-            return None
-        return _OperandType(result.category, result.rank.minimum)
+        rank = result.rank.read_exact()
+        return _OperandType(result.category, rank) if rank is not None else None
     if base := _LITERAL_TYPES.get(kind):
         if kind == "Char_Literal_Constant" and get_literal_kind(operand):
             return None
@@ -2581,8 +2580,15 @@ def _read_reference_type(
         return None
 
     found = _find_declaration(path[0], at, scopes)
+    guard = None
     if found is None:
-        return None
+        guard = scopes.find_rank_guard(path[0], at)
+        if guard is None:
+            return None
+        selector = guard.selector
+        found = _find_declaration(str(selector).lower(), selector, scopes)
+        if found is None:
+            return None
 
     declared = found.declaration
     lookup = scopes.names.look_at(at)
@@ -2596,6 +2602,14 @@ def _read_reference_type(
             declared = component.declaration
             owner = component.owner
         axes = _read_rank(declared)
+        if not place and guard is not None:
+            # RANK (*) selects an assumed-size vector.
+            if guard.key == "*":
+                axes = 1
+            elif guard.key != "RANK DEFAULT":
+                axes = _evaluate_selector(
+                    guard.key, scopes.names.look_at(guard.selector)
+                )
         if kind_of(part) == "Part_Ref":
             if not axes:
                 return None
@@ -2881,8 +2895,8 @@ def _read_actual_type(
     known = _read_known_type(value, at, scopes)
     if known is not None:
         return known
-    rank = OperandRanks(scopes).infer_rank(value)
-    return _ActualType(rank.minimum, None) if rank.exact else None
+    rank = OperandRanks(scopes).infer_rank(value).read_exact()
+    return _ActualType(rank, None) if rank is not None else None
 
 
 def _find_index_kind(value: Base, scopes: Scopes) -> int | None:

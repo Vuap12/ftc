@@ -87,6 +87,7 @@ from compiler.frontend.resolver import Declared, Unknown
 from compiler.frontend.syntax import (
     ASSOCIATION_HEADERS,
     Association,
+    Select_Rank_Case_Stmt,
     find_index_of,
     find_parent_of_kind,
     find_part,
@@ -1267,6 +1268,11 @@ class Scopes:
 
         return Change(name, at)
 
+    def find_rank_guard(self, name: str, at: Base) -> RankGuard | None:
+        """Follow whole-variable aliases to the active SELECT RANK branch."""
+        found = self._find_variable(name, at)
+        return found if isinstance(found, RankGuard) else None
+
     def find_declaration(self, name: str, at: Base) -> Declared | None:
         """
         Find the declaration of a whole variable at a statement.
@@ -1276,18 +1282,28 @@ class Scopes:
         analysis.
         Never fall through to a hidden declaration in those cases.
         """
+        found = self._find_variable(name, at)
+        return found if isinstance(found, Declared) else None
+
+    def _find_variable(
+        self, name: str, at: Base
+    ) -> Declared | RankGuard | None:
+        """Find the declaration or RANK guard of a whole variable."""
         while isinstance(
             found := self._find_construct_naming(name, at), _Associated
         ):
+            if kind_of(found.construct) == "Select_Rank_Construct":
+                guard = found.find_guard(at, "Select_Rank_Case_Stmt")
+                if isinstance(guard, Select_Rank_Case_Stmt):
+                    return RankGuard(found.selector, guard.get_guard_key())
+                return None
             if (
                 kind_of(found.construct) != "Associate_Construct"
                 or kind_of(found.selector) != "Name"
             ):
                 return None
-
             name = str(found.selector).lower()
             at = found.construct
-
         return self.names.resolver.find_visible_declaration(
             self.routine.list_scopes_at(at), name
         )
@@ -1450,6 +1466,13 @@ class Scopes:
         return self.names.find_named_in(block, name) is not None
 
 
+class RankGuard(NamedTuple):
+    """The assumed-rank selector and its active branch."""
+
+    selector: Base
+    key: str
+
+
 class _Associated(NamedTuple):
     """An associate name: the construct that gives it, and its selector."""
 
@@ -1460,13 +1483,19 @@ class _Associated(NamedTuple):
         """Find the type given to this associate name by SELECT TYPE."""
         if kind_of(self.construct) != "Select_Type_Construct":
             return None
+        guard = self.find_guard(at, "Type_Guard_Stmt")
+        name = find_part(guard, "Type_Name") if guard is not None else None
+        return None if name is None else str(name).lower()
+
+    def find_guard(self, at: Base, kind: str) -> Base | None:
+        """Find the guard of the branch containing the reference."""
         guard = None
         for child in list_children(self.construct):
             if _stands_in(at, child):
                 break
-            if kind_of(child) == "Type_Guard_Stmt":
-                guard = find_part(child, "Type_Name")
-        return None if guard is None else str(guard).lower()
+            if kind_of(child) == kind:
+                guard = child
+        return guard
 
 
 class Receiver(NamedTuple):
