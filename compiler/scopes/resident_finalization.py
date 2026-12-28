@@ -9,14 +9,11 @@ from compiler.frontend.source_effects import Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_part,
     get_assignment_target,
-    get_construct_name,
     get_label,
-    get_left_construct_name,
     get_specifier,
     kind_of,
     list_children,
     require_part,
-    walk_ancestors,
 )
 from compiler.resident.associations import Scopes
 from compiler.resident.callees import (
@@ -35,7 +32,7 @@ from compiler.scopes.resident_calls import (
     read_declared_type,
 )
 from compiler.scopes.resident_facts import ExportFacts
-from compiler.scopes.resident_syntax import LEAVING
+from compiler.scopes.resident_syntax import LEAVING, leaves_inner_construct
 
 
 def find_fallthrough(node: Base) -> Base:
@@ -72,7 +69,7 @@ def _list_block_exits(block: Base) -> Iterator[Base]:
         if kind in _LABELLED:
             targets = [item for item in walk(node) if kind_of(item) == "Label"]
         elif kind in {"Exit_Stmt", "Cycle_Stmt"}:
-            if not _leaves_within(node, block):
+            if not leaves_inner_construct(node, block):
                 yield node
             continue
         elif kind in LEAVING or kind == "Alt_Return_Spec":
@@ -104,28 +101,6 @@ def _names_io_branch(node: Base) -> bool:
         "END",
         "EOR",
     )
-
-
-def _leaves_within(node: Base, block: Base) -> bool:
-    """
-    Does an EXIT or CYCLE leave a construct inside the BLOCK?
-
-    It leaves the construct it names or, unnamed, the DO loop around it.
-    """
-    name = get_left_construct_name(node)
-    for construct in walk_ancestors(node):
-        if construct is block:
-            return False
-        if name is None:
-            if kind_of(construct).endswith("_Do_Construct"):
-                return True
-            continue
-
-        parts = list_children(construct)
-        given = get_construct_name(parts[0]) if parts else None
-        if given is not None and given.lower() == name:
-            return True
-    return False
 
 
 def may_finalize(

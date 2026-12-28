@@ -469,6 +469,10 @@ class KindScope:
             integer_literal=self._integer_literal,
         )
 
+    def find_integer_initializer(self, name: str) -> KindValue | None:
+        """Read a local integer constant before resolving names in its scope."""
+        return self._selectors.get(name, self.values.get(name))
+
     def has_constant(self, name: str) -> bool:
         if name in self.values:
             return self.values[name] is not None
@@ -562,7 +566,7 @@ class KindScope:
             raise CompilationError(f"cyclic kind parameter {name}", location)
 
         if name in self.values:
-            value = self._selectors.get(name, self.values[name])
+            value = self.find_integer_initializer(name)
             if value is not None:
                 active = active | {(self, name)}
                 selector = self._scalar_integers.get(name)

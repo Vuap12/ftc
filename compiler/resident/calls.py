@@ -9,16 +9,12 @@ from fparser.two.utils import Base
 
 from compiler.frontend.resolver import Declared, Resolver, map_held_modules
 from compiler.frontend.syntax import (
-    find_part,
-    get_assignment_target,
-    get_reference_name,
     kind_of,
-    list_children,
     parse_fortran,
     walk_ancestors,
 )
 from compiler.resident.associations import list_associate_names
-from compiler.resident.names import read_scope_name
+from compiler.resident.names import list_statement_functions, read_scope_name
 from compiler.resident.routines import (
     Routine,
     find_local_candidate,
@@ -178,11 +174,7 @@ def find_reason_in_caller(
         name in list_associate_names(construct)
         for construct in constructs
         if kind_of(construct) == "Associate_Construct"
-    ) or any(
-        name in _list_statement_functions(node)
-        for node in caller.chain
-        if kind_of(node) != "Module"
-    ):
+    ) or name in list_statement_functions(caller):
         return reason
 
     # A name that no scope names means a routine written in no module.
@@ -238,18 +230,3 @@ def _is_meant(found: Declared, routine: Routine) -> bool:
     if found.node is not None:
         return found.node is routine.hosts[0]
     return routine.qualified == f"{found.module}::{found.name}"
-
-
-def _list_statement_functions(node: Base) -> set[str]:
-    """
-    List the lower-case names that the statements of a routine may define as
-    statement functions: ``{"f"}`` for ``f(x) = 2 * x``.
-
-    The parser reads such a statement as an assignment to an element.
-    """
-    return {
-        get_reference_name(target)
-        for statement in list_children(find_part(node, "Execution_Part"))
-        if kind_of(statement) == "Assignment_Stmt"
-        and kind_of(target := get_assignment_target(statement)) == "Part_Ref"
-    }

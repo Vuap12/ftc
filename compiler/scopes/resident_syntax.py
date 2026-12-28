@@ -29,9 +29,12 @@ from compiler.frontend.syntax import (
     get_allocation_object,
     get_argument_list,
     get_assignment_target,
+    get_construct_name,
+    get_left_construct_name,
     kind_of,
     list_children,
     require_part,
+    walk_ancestors,
 )
 from compiler.resident.editing import LITERAL_OR_COMMENT
 
@@ -148,6 +151,28 @@ _BLANKS = re.compile(r"\s+")
 
 # The characters of a hash that stands for a longer name or names a record.
 ID_LENGTH = 16
+
+
+def leaves_inner_construct(node: Base, boundary: Base) -> bool:
+    """
+    Does an EXIT or CYCLE leave a construct inside ``boundary``?
+
+    It leaves the construct it names or, unnamed, the DO loop around it.
+    """
+    name = get_left_construct_name(node)
+    for construct in walk_ancestors(node):
+        if construct is boundary:
+            return False
+        if name is None:
+            if kind_of(construct).endswith("_Do_Construct"):
+                return True
+            continue
+
+        parts = list_children(construct)
+        given = get_construct_name(parts[0]) if parts else None
+        if given is not None and given.lower() == name:
+            return True
+    return False
 
 
 def write_text_of(node: Base | str) -> str:
