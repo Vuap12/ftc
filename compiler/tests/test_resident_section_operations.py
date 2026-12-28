@@ -25,46 +25,12 @@ from compiler.tests.resident_application_support import (
     read_routine_text,
     run_before_and_after,
     run_twins,
+    write_named_main,
+    write_named_source,
 )
 from compiler.tests.source_paths import RESIDENT
 
 FLOWS = (RESIDENT / "section_operations/flows.f90").read_text()
-
-
-def write_named_source(body):
-    """Write a module whose routine can compare `name` with constants."""
-    return (
-        dedent("""\
-            module work
-              implicit none
-            contains
-              subroutine step(a, b, name, n)
-                integer, intent(in) :: n
-                real, intent(inout) :: a(n,n), b(n,n)
-                character(*), intent(in) :: name
-                integer :: j
-            """)
-        + body
-        + dedent("""
-              end subroutine
-            end module
-            """)
-    )
-
-
-def write_named_main(name):
-    """Write a program that prints the first row the routine assigns."""
-    return dedent(f"""\
-        program main
-          use work
-          implicit none
-          real :: a(2,2), b(2,2)
-          b = reshape([3., 4., 5., 6.], [2, 2])
-          a = 0
-          call step(a, b, {name}, 2)
-          print '(2i4)', int(a(1, :))
-        end program
-        """)
 
 
 def test_reduction_of_run_time_extent_is_loop_that_adds_elements_in_order():
@@ -653,60 +619,75 @@ def test_reductions_check_both_declarations_with_same_type_spec():
 QUOTED_CALL = "name == 'SUM(b(:, j))'"
 
 
+def write_column_loop(statement):
+    """Write a loop over the columns `j` around one statement."""
+    return dedent(f"""\
+        do j = 1, n
+          {statement}
+        end do""")
+
+
+def write_column_statements(statement):
+    """Write one statement for each of two columns `j`, outside every loop."""
+    return dedent(f"""\
+        j = 1
+        {statement}
+        j = 2
+        {statement}""")
+
+
 class QuotedCase(NamedTuple):
-    """An assignment whose constant spells a reduction, and its loops' text."""
+    """The right-hand side of `a(1, j) = ...` before and after lowering."""
 
     value: str
     lowered: str
 
-    # What the program prints for `a(1, :)`.
-    expected: list[str]
+    # What the program prints for `a`, with the name in the constant and with
+    # another one.
+    expected: str
 
 
-@pytest.mark.parametrize("nested", [True, False], ids=["loop", "outside"])
+@pytest.mark.parametrize(
+    "write_body", [write_column_loop, write_column_statements]
+)
 @pytest.mark.parametrize(
     "case",
     [
         QuotedCase(
             f"merge(1.0, 0.0, {QUOTED_CALL}) * sum(b(:, j))",
             f"MERGE(1.0, 0.0, {QUOTED_CALL}) * fort_aop1",
-            ["7", "11"],
+            "7 0 11 0  0 0 0 0",
         ),
         QuotedCase(
             f"sum(b(:, j)) * merge(1.0, 0.0, {QUOTED_CALL})",
             f"fort_aop1 * MERGE(1.0, 0.0, {QUOTED_CALL})",
-            ["7", "11"],
+            "7 0 11 0  0 0 0 0",
         ),
         QuotedCase(
             f"merge(1.0, 0.0, {QUOTED_CALL}) * sum(b(:, j)) + sum(b(:, 1))",
             f"MERGE(1.0, 0.0, {QUOTED_CALL}) * fort_aop1 + fort_aop2",
-            ["14", "18"],
+            "14 0 18 0  7 0 7 0",
         ),
     ],
     ids=["constant-first", "call-first", "two-calls"],
 )
 def test_scalar_replaces_reduction_and_not_its_text_in_constant(
-    tmp_path, case, nested
+    tmp_path, case, write_body
 ):
-    statement = f"a(1, j) = {case.value}"
-    source = write_named_source(
-        f"do j = 1, n\n{statement}\nend do"
-        if nested
-        else "\n".join(f"j = {j}\n{statement}" for j in (1, 2))
-    )
+    source = write_named_source(write_body(f"a(1, j) = {case.value}"))
     text, _records = lower_section_operations(source, ["work::step"])
     assert f"a(1, j) = {case.lowered}\n" in text
     before, after = run_before_and_after(
         tmp_path, source, write_named_main("'SUM(b(:, j))'"), text
     )
-    assert after == before == case.expected
+    assert after == before == case.expected.split()
 
 
 def test_sum_mask_keeps_reference_in_constant(tmp_path):
     source = write_named_source(
-        "do j = 1, n\n"
-        "a(1, j) = sum(b(:, j), mask=b(:, j) > 3 .and. name == 'b(:, j)')\n"
-        "end do"
+        write_column_loop(
+            "a(1, j) = sum(b(:, j), mask=b(:, j) > 3 .and. name == 'b(:, j)')"
+        )
     )
     text, _records = lower_section_operations(source, ["work::step"])
     assert (
@@ -715,13 +696,13 @@ def test_sum_mask_keeps_reference_in_constant(tmp_path):
     before, after = run_before_and_after(
         tmp_path, source, write_named_main("'b(:, j)'"), text
     )
-    assert after == before == ["4", "11"]
+    assert after == before == ["4", "0", "11", "0", "0", "0", "0", "0"]
 
 
 @pytest.mark.parametrize("call", ["CHECKSUM(b(:, j))", "s % SUM(b(:, j))"])
 def test_scalar_replaces_no_call_of_longer_name_or_component(call):
     source = write_named_source(
-        f"do j = 1, n\na(1, j) = {call} * sum(b(:, j))\nend do"
+        write_column_loop(f"a(1, j) = {call} * sum(b(:, j))")
     )
     text, _records = lower_section_operations(source, ["work::step"])
     assert f"a(1, j) = {call} * fort_aop1\n" in text
@@ -729,6 +710,6 @@ def test_scalar_replaces_no_call_of_longer_name_or_component(call):
 
 def test_equal_reductions_in_one_expression_stay():
     source = write_named_source(
-        "do j = 1, n\na(1, j) = sum(b(:, j)) + sum(b(:, j))\nend do"
+        write_column_loop("a(1, j) = sum(b(:, j)) + sum(b(:, j))")
     )
     assert lower_section_operations(source, ["work::step"]) == (source, [])

@@ -825,16 +825,22 @@ def _substitute_elements(
     if {match.group() for match in found} != set(replaced):
         raise Unchanged("the statement could not be taken apart")
 
-    return _replace_matches(
-        text, [(match, replaced[match.group()]) for match in found]
-    )
+    # From the last one on, so that the places of the others stay.
+    for match in reversed(found):
+        text = (
+            text[: match.start()]
+            + replaced[match.group()]
+            + text[match.end() :]
+        )
+    return text
 
 
 def _find_in_code(text: str, keys: Collection[str]) -> list[re.Match[str]]:
     """
-    Find the references ``keys`` in ``text``, the longest first at each place.
+    Find the references ``keys`` in ``text``, in its order.
 
-    No match begins inside a character constant or a longer name.
+    No match begins inside a character constant or a longer name, or is a
+    component.
     A key that is a name matches only with no parenthesis after it: ``b`` is
     found once in ``b + bb + b(1) + f('b')``.
     """
@@ -857,18 +863,6 @@ def _find_in_code(text: str, keys: Collection[str]) -> list[re.Match[str]]:
         )
         if match["key"] is not None
     ]
-
-
-def _replace_matches(
-    text: str, replacements: Iterable[tuple[re.Match[str], str]]
-) -> str:
-    """Replace matches in ``text``, given in its order, by their new texts."""
-    pieces: list[str] = []
-    cursor = 0
-    for match, new in replacements:
-        pieces += [text[cursor : match.start()], new]
-        cursor = match.end()
-    return "".join([*pieces, text[cursor:]])
 
 
 def _read_spread(call: Base, names: Names) -> tuple[Base, int]:
@@ -1658,8 +1652,10 @@ def _write_section_statement(
         if not found:
             raise Unchanged("the statement could not be taken apart")
 
-        text = _replace_matches(
-            text, [(found[0], f"{Prefix.SECTION_LOOP}{numbers.taken}")]
+        text = (
+            text[: found[0].start()]
+            + f"{Prefix.SECTION_LOOP}{numbers.taken}"
+            + text[found[0].end() :]
         )
         written = _Written(
             [*written.lines, *reduced.lines],
