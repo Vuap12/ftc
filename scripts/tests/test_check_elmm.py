@@ -59,7 +59,7 @@ needs_fortran = pytest.mark.skipif(
 
 def make_entry(routine, *spans, directory="/out", sequential=0):
     """
-    Make an entry of `packages.json` whose **Entry nests** have `spans`.
+    Make the record of an **Entry** whose **Entry nests** have `spans`.
 
     Its paths lie in `directory`.
     """

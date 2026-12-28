@@ -122,7 +122,7 @@ COPY_PATH = re.compile(
 NESTS_MODULE = "resident/extracted/fort_inline_*.f90"
 INTERFACE = "resident/entries/*/shared_interface.f90"
 
-# The record of every **Entry** that compiled, by its folder.
+# The record of every **Entry** that compiled, with its folder.
 ENTRIES_RECORD = "resident/entries/device-entries.json"
 
 # The kind of the files of **Entries** and of their **Entry nests**.
@@ -650,7 +650,10 @@ ReadEvidence = Callable[[FileGroup], object]
 
 
 def limit_to_routine(read_evidence: ReadEvidence) -> ReadEvidence:
-    """Make evidence count only between groups of one **Routine**, or none."""
+    """
+    Make evidence count only between groups of one **Routine**, or between
+    groups without an **Entry**.
+    """
 
     def read_with_routine(group: FileGroup) -> object:
         evidence = read_evidence(group)
@@ -745,8 +748,9 @@ def pair_groups(
     """
     Pair the groups of one kind.
 
-    Evidence that equally many groups share decides first. The order then tells
-    copies of the same code apart, even where all of them moved.
+    Equal hashes pair first, or equal source paths for copies. **Entries** then
+    pair by evidence, starting with evidence that equally many groups share.
+    Their order tells repeated ones apart, even where all of them moved.
     """
     pairing = pair_more(
         Pairing([], before, now),
@@ -777,7 +781,8 @@ def read_entry_keys(preparation: Path) -> dict[str, EntryKey]:
 
     keys = {}
     for item in record["entries"]:
-        # An earlier head also accepts records with `region` and `procedure`.
+        # An earlier head also accepts `region` and `procedure`, the old names
+        # of `entry_nests` and `routine`.
         nests = item.get("entry_nests") or item["region"]
         keys[Path(item["directory"]).name] = EntryKey(
             nests.get("routine") or nests["procedure"],
