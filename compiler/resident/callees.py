@@ -2113,7 +2113,9 @@ class OperandRanks(NamedTuple):
     def excludes_scalar_object(self, operand: Base) -> bool:
         """Tell whether the value cannot be a scalar of derived type."""
         value = unwrap_parentheses(operand)
-        if kind_of(value) == "Array_Constructor":
+        if kind_of(
+            value
+        ) == "Array_Constructor" or self._has_intrinsic_operator(value):
             return True
         if _read_operand_type(value, value, self.scopes) is not None:
             return True

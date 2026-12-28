@@ -591,6 +591,8 @@ class AssignmentTarget(NamedTuple):
         Assignment("size(b)", "integer", "r", take("l%c")),
         Assignment("shape(b)", "integer, dimension(:)", "r(1)", take("l%c")),
         Assignment("sum([1, 2])", "integer", "r", take("l%c")),
+        Assignment("sum([1, 2]) + 1", "integer", "r", take("l%c")),
+        Assignment("-int(b(1))", "integer", "r", take("l%c")),
         Assignment("merge(1, 2, n > 0)", "integer", "r", take("l%c")),
     ],
 )
