@@ -21,7 +21,7 @@ from compiler.tests.resident_application_support import (
 )
 from compiler.tests.source_paths import RESIDENT
 from compiler.tests.test_resident_list_gathers import (
-    DUMMY_TABLE,
+    DUMMY_TABLE_SOURCE,
     ELEMENT_DRIVER_SOURCE,
     ELEMENT_WALLS_SOURCE,
     INTERPOLATING,
@@ -287,7 +287,9 @@ def test_dummy_table_refreshes_when_different_tables_passed(
     tmp_path, resident_builder
 ):
     program = RESIDENT / "list_gathers/two_tables.f90"
-    run = _run_interpolating(tmp_path, resident_builder, DUMMY_TABLE, program)
+    run = _run_interpolating(
+        tmp_path, resident_builder, DUMMY_TABLE_SOURCE, program
+    )
     assert run.values == run.native_values
     assert count_launches(run.trace) == 2
 
@@ -298,48 +300,8 @@ def test_table_built_anew_where_last_one_stood_is_gathered_again(
     # Each step builds its table while it has none, and the table goes at the
     # end of the step: the next one may stand at the same address with the
     # same bounds.
-    walls = DUMMY_TABLE.replace(
-        "end module",
-        dedent("""\
-            subroutine step(v)
-              real(8), intent(in) :: v
-              type(point), allocatable :: a(:)
-              call build(a, v)
-              call interpolate(a)
-            end subroutine
-            subroutine build(t, v)
-              type(point), allocatable, intent(inout) :: t(:)
-              real(8), intent(in) :: v
-              integer :: i
-              allocate(t(3))
-              do i = 1, 3
-                t(i)%n = 1
-                allocate(t(i)%ip(1))
-                t(i)%ip(1) = stencil_point(i, v)
-              end do
-            end subroutine
-            subroutine drive()
-              !$fort enter
-              call step(1.0d0)
-              !$fort observe(w)
-              print '(3f8.2)', w
-              call step(2.0d0)
-              !$fort leave
-              print '(3f8.2)', w
-            end subroutine
-            end module"""),
-    )
-    program = dedent("""\
-        program rebuilt
-        use walls
-        implicit none
-        integer :: i
-        allocate(u(6), w(3))
-        u = [(1.0d0 * i, i = 1, 6)]
-        call drive()
-        !$fort close
-        end program
-        """)
+    walls = RESIDENT / "list_gathers/rebuilt/walls.f90"
+    program = RESIDENT / "list_gathers/rebuilt/main.f90"
     run = _run_interpolating(
         tmp_path,
         resident_builder,

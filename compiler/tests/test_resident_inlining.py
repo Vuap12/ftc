@@ -863,6 +863,32 @@ def test_dummy_that_takes_its_shape_from_call_is_written_as_elements_it_stands_f
     )
 
 
+def test_inlined_argument_keeps_blanks_of_character_constant():
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine edge(a, n, side)
+        integer, intent(in) :: n
+        real, intent(inout) :: a(n)
+        character(*), intent(in) :: side
+        integer :: i
+        do i = 1, n
+          if (side == 'a  b') a(i) = 0
+        end do
+        end subroutine
+        subroutine caller(u, n)
+        integer, intent(in) :: n
+        real, intent(inout) :: u(n)
+        call edge(u,   n, 'a  b')
+        end subroutine
+        end module
+        """)
+    text, records = inline_calls(source, ["m::caller"], ["m::edge"])
+    assert [record.get("inlined") for record in records] == [True]
+    assert "if (('a  b') == 'a  b') u(" in read_routine_text(text, "caller")
+
+
 def test_argument_statements_change_is_not_substituted():
     # n is assigned in the callee; a caller variable of that name passed for a
     # scalar would change meaning.
