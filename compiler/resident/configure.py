@@ -197,8 +197,8 @@ def configure_sources(
     directory, then in the ``include`` directories. The preprocessor is the
     compiler ``fortran``, and it runs on ``jobs`` sources at a time. Statements
     that share a line are put on lines of their own. A main program without a
-    PROGRAM statement gets one, so that it is found like any other, unless
-    whole units may stand in its first lines (see ``_name_main_program``).
+    PROGRAM statement gets one, so that it is found like any other, where its
+    place is known (see ``_name_main_program``).
 
     OpenMP directives are blanked only inside the routines named in
     ``routines`` (``module::name``, ``module::host::name`` for an internal
@@ -358,7 +358,7 @@ def _name_main_program(
 
     A program stays as it is where whole units may stand in those lines or in
     a file that it begins by including: they would end before the program. So
-    does one whose END gives a name, which the new one could not agree with,
+    does one whose END gives a name, which the written name would not match,
     and one of an END alone: an included file may hold the program up to its
     CONTAINS, and the routines before the END are then internal.
     """

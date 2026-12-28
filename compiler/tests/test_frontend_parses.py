@@ -482,7 +482,11 @@ def test_module_beside_unnamed_main_program_calls_its_own_function(
     "text", ["J0(x) function value", "J0(x)function value"]
 )
 def test_literal_that_reads_like_header_opens_no_function(text: str):
-    program = f"program p\nwrite (*, *) '{text}'\nend program\n"
+    program = dedent(f"""\
+        program p
+        write (*, *) '{text}'
+        end program
+        """)
     module = _write_scaling_module("pure real(8) function scale(x)")
     assert _list_intrinsics(parse_fortran(program + module)) == ["min"]
 

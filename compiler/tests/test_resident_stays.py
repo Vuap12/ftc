@@ -112,47 +112,49 @@ def test_host_code_of_unnamed_main_program_runs_in_stay(tmp_path, together):
     )
 
 
-# Main programs without a PROGRAM statement that get none, with the first
-# statement of each.
-_STAYING_UNNAMED = {
-    # The included file could end a unit or declare variables of the program,
-    # so the place of a PROGRAM statement is unknown.
-    "INCLUDE": (
-        MAIN.replace("program main\n", "include 'start.inc'\n"),
-        "include 'start.inc'",
-    ),
-    # The included file could hold the PROGRAM statement.
-    "INCLUDE and named END": (
-        MAIN.replace("program main\n", "include 'start.inc'\n").replace(
-            "end program", "end program main"
-        ),
-        "include 'start.inc'",
-    ),
-    # The included file could go on to CONTAINS.
-    "END alone": (
-        dedent("""\
-            include 'start.inc'
-            subroutine report()
-            end subroutine
-            end program main
-            """),
-        "end program main",
-    ),
-    # Fortran does not allow the name.
-    "named END": (
-        MAIN.replace("program main\n", "").replace(
-            "end program", "end program main"
-        ),
-        "use work",
-    ),
-}
+# The program without its PROGRAM statement, whose END gives a name.
+_NAMED_AT_END = MAIN.replace("program main\n", "").replace(
+    "end program", "end program main"
+)
 
 
 @pytest.mark.parametrize(
-    ("main", "first"), _STAYING_UNNAMED.values(), ids=_STAYING_UNNAMED
+    ("main", "first_statement"),
+    [
+        # The included file could end a unit or declare variables of the
+        # program, so the place of a PROGRAM statement is unknown.
+        pytest.param(
+            MAIN.replace("program main\n", "include 'start.inc'\n"),
+            "include 'start.inc'",
+            id="INCLUDE",
+        ),
+        # The included file could hold the PROGRAM statement.
+        pytest.param(
+            "include 'start.inc'\n" + _NAMED_AT_END,
+            "include 'start.inc'",
+            id="INCLUDE and named END",
+        ),
+        # The included file could go on to CONTAINS.
+        pytest.param(
+            dedent("""\
+                include 'start.inc'
+                subroutine report()
+                end subroutine
+                end program
+                """),
+            "end program",
+            id="END alone",
+        ),
+        # Fortran does not allow the name.
+        pytest.param(_NAMED_AT_END, "use work", id="named END"),
+    ],
 )
-def test_stay_needs_name_of_main_program_that_gets_none(tmp_path, main, first):
-    with pytest.raises(ValueError, match=f"PROGRAM statement.*{first}"):
+def test_stay_needs_name_of_main_program_that_gets_none(
+    tmp_path, main, first_statement
+):
+    with pytest.raises(
+        ValueError, match=f"PROGRAM statement.*{first_statement}"
+    ):
         prepare_sources(
             tmp_path, {"work.f90": WORK, "main.f90": main}, ("work::scale",)
         )

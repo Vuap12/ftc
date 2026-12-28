@@ -469,7 +469,8 @@ def _read_declarations(
 
         statement = item.line.lower()
 
-        # An INCLUDE line between units opens no main program.
+        # An INCLUDE line outside every unit does not tell whether a main
+        # program begins.
         if not open_blocks and _INCLUDE.match(statement):
             continue
 
