@@ -110,13 +110,21 @@ def check_access_before(host, statement, array, access):
         assert release(array) not in host
 
 
+class Replacement(NamedTuple):
+    """An Entry's array and the statement that can replace it."""
+
+    array: str
+    action: str
+
+
 REPLACEMENTS = [
-    ("a", "deallocate(a)"),
-    ("a", "call move_alloc(b, a)"),
-    ("obj%c", "obj = other"),
+    Replacement("a", "deallocate(a)"),
+    Replacement("a", "call move_alloc(b, a)"),
+    Replacement("obj%c", "obj = other"),
 ]
 
-INCLUDING_NESTED = [*REPLACEMENTS, ("out%in%c", "out%in = other")]
+NESTED = Replacement("out%in%c", "out%in = other")
+INCLUDING_NESTED = [*REPLACEMENTS, NESTED]
 
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
@@ -209,15 +217,11 @@ def test_deallocate_with_status_releases(tmp_path):
 
 @pytest.mark.parametrize("objects", ["a, b", "b, a"])
 def test_allocation_test_covers_only_one_object(tmp_path, objects):
-    entry = dedent("""\
+    entry = dedent(f"""\
         if (allocated(a)) then
-          do i = 1, n
-            a(i) = a(i) + 1
-          end do
+          {write_increment("a")}
         end if
-        do i = 1, n
-          b(i) = b(i) + 1
-        end do""")
+        {write_increment("b")}""")
     statement = f"if (allocated(a)) deallocate({objects})"
     text = prepare_step(tmp_path, statement, entry=entry)
     assert text.count("fort_device_run(") == 2
@@ -428,10 +432,10 @@ def test_nested_object_replaced_between_entries(tmp_path):
     ("array", "action"),
     [
         *(
-            (array, f"if ({array}(1) > 3) {action}")
+            Replacement(array, f"if ({array}(1) > 3) {action}")
             for array, action in REPLACEMENTS
         ),
-        ("out%in%c", "out%in = other"),
+        NESTED,
     ],
 )
 def test_called_replacement_ends_stay_before_loop(tmp_path, array, action):
@@ -1238,3 +1242,33 @@ def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
         )
     )
     check_access_in_add_to(host, take("l%c"), "r(1)")
+
+
+@pytest.mark.parametrize(
+    "rhs",
+    [
+        "values(:)",
+        "values(idx)",
+        "values([1, 2])",
+        "merge(values, values, n > 1)",
+        "merge(mask=n > 1, fsource=values, tsource=values)",
+    ],
+)
+@pytest.mark.parametrize("explicit_call", [False, True])
+def test_array_expression_selects_defined_assignment(
+    tmp_path, rhs, explicit_call
+):
+    extra = dedent(f"""\
+        type(holder) :: values(2)
+        integer :: idx(2) = [1, 2]
+        {write_assignment_interface("add_to")}""")
+    routine = write_add_to(
+        "type(holder)", "type(holder), dimension(:)", "r(1)%c"
+    )
+    statement = f"call add_to(obj, {rhs})" if explicit_call else f"obj = {rhs}"
+    host = extract_host_code(
+        prepare_step(
+            tmp_path, statement, array="obj%c", extra=extra, routines=routine
+        )
+    )
+    check_access_in_add_to(host, "callresident%publish()", "r(1)%c")

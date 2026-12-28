@@ -1769,7 +1769,9 @@ def _read_result_category(
     return None
 
 
-def excludes_scalar_object(operand: Base, scopes: Scopes) -> bool:
+def excludes_scalar_object(
+    operand: Base, scopes: Scopes, is_array: Callable[[Base], bool]
+) -> bool:
     """Tell whether the value cannot be a scalar of derived type."""
     value = unwrap_parentheses(operand)
     if kind_of(value) == "Array_Constructor":
@@ -1789,11 +1791,14 @@ def excludes_scalar_object(operand: Base, scopes: Scopes) -> bool:
     # produce a scalar of derived type.
     if name == "merge":
         return any(
-            excludes_scalar_object(argument, scopes)
+            is_array(argument)
+            or (
+                dummy in {"tsource", "fsource"}
+                and excludes_scalar_object(argument, scopes, is_array)
+            )
             for argument, dummy in pair_actuals(
                 INTRINSICS[name].keywords, list_actual_arguments(value)
             )
-            if dummy in {"tsource", "fsource"}
         )
     return name not in {"transfer", "null"}
 

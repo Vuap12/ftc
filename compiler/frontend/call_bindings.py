@@ -371,6 +371,10 @@ class _OriginalTypes:
     Bounded declaration/type inspection; no layout, payload or index evaluation.
     """
 
+    # Storage association requires scalar indices, but operand typing can
+    # count a vector subscript without claiming the section is contiguous.
+    accepts_vectors = False
+
     def __init__(self, analysis: SourceEffects, caller_scope: Scope):
         self.analysis, self.caller_scope = analysis, caller_scope
         self.visits = self.type_lookups = 0
@@ -461,6 +465,7 @@ class _OriginalTypes:
         Raises ``CompilationError`` where the number of subscripts is not
         ``rank``, or where a subscript, or a bound or the stride of a section,
         is no INTEGER scalar.
+        Operand typing also accepts INTEGER vector subscripts.
         """
         if kind_of(part) != "Part_Ref":
             return rank
@@ -482,7 +487,14 @@ class _OriginalTypes:
             for value in values:
                 if value is not None:
                     typed = self.read_actual_type(scope, value, depth + 1)
-                    if typed.dtype != "integer" or typed.rank:
+                    if (
+                        self.accepts_vectors
+                        and value is index
+                        and typed.dtype == "integer"
+                        and typed.rank == 1
+                    ):
+                        logical_rank += 1
+                    elif typed.dtype != "integer" or typed.rank:
                         raise CompilationError(
                             "original call requires scalar INTEGER section indices"
                         )
@@ -712,6 +724,8 @@ def _read_operand_rank(binding: Binding) -> int:
 
 class _OperandTypes(_OriginalTypes):
     """Use all declared dimensions before typing an operation like +values."""
+
+    accepts_vectors = True
 
     def read_declared_type(
         self, binding: Binding, *, components: bool = False

@@ -807,7 +807,13 @@ class _ArrayUses:
             # is possible even for an unknown result.
             value = unwrap_parentheses(get_assignment_value(site.node))
             scopes = self.facts.get_call_model().scopes[self.routine.qualified]
-            defined = excludes_scalar_object(value, scopes) or any(
+
+            def is_array(argument: Base) -> bool:
+                """Any array argument gives an elemental MERGE array rank."""
+                actual = self._find_operand_type(argument)
+                return actual is not None and actual.rank > 0
+
+            defined = excludes_scalar_object(value, scopes, is_array) or any(
                 matches(item, left) for item in routines
             )
 
