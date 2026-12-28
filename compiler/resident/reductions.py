@@ -627,7 +627,7 @@ def _analyse(
 
     With ``left_out``, describe the nest that a split writes for the
     accumulations: without the assignments to those scalars and without
-    comments, directives included.
+    comment lines, directives included.
     None for a nest that accumulates no scalar.
     A sum of reals needs a stated order, or a routine whose sums the description
     leaves in any order (``unordered``).

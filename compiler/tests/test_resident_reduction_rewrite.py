@@ -1360,7 +1360,7 @@ def test_nest_without_elements_is_not_split_for_rejected_accumulation(body):
 
 @pytest.mark.parametrize("scalar", ["last", "p"])
 def test_directive_in_nest_does_not_keep_accumulation_from_split(scalar):
-    # The nest of the accumulation holds no comments.
+    # The nest of the accumulation holds no comment lines.
     source = _write_step(f"""\
         !$acc cache(x)
         {scalar} = abs(x(i))
