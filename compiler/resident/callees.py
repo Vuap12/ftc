@@ -80,9 +80,10 @@ from compiler.ir.intrinsics import INTRINSICS
 from compiler.resident.associations import (
     BOUND_INTRINSICS,
     ELEMENTAL_INTRINSICS,
+    SCALAR_REDUCTIONS,
     Scopes,
     calls_function,
-    may_supply_dim,
+    find_dim_argument,
 )
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
@@ -228,21 +229,6 @@ _LITERAL_CATEGORIES = {
 
 # Location functions return one index per dimension when DIM is absent.
 _LOCATIONS = frozenset({"findloc", "minloc", "maxloc"})
-
-# These reductions return a scalar when DIM is absent.
-_VALUE_REDUCTIONS = frozenset(
-    {
-        "maxval",
-        "minval",
-        "sum",
-        "product",
-        "norm2",
-        "parity",
-        "iall",
-        "iany",
-        "iparity",
-    }
-)
 
 # The intrinsic functions whose result is a scalar of one category, by
 # their names: ``size(a, 2)`` is a scalar INTEGER.
@@ -1841,7 +1827,8 @@ class OperandRanks(NamedTuple):
         """DIM removes one axis. A positional MASK can occupy its place."""
         position = 2 if name == "findloc" else 1
         without_dim = OperandRank(int(name in _LOCATIONS))
-        if not may_supply_dim(actuals, position):
+        candidate = find_dim_argument(actuals, position)
+        if candidate is None:
             return without_dim
 
         first = (
@@ -1857,11 +1844,10 @@ class OperandRanks(NamedTuple):
         )
         rank = self.infer_rank(source) if source is not None else _UNKNOWN_RANK
         with_dim = OperandRank(max(0, rank.minimum - 1), rank.exact)
-        if any((get_keyword(item) or "").lower() == "dim" for item in actuals):
+        if get_keyword(candidate) is not None:
             return with_dim
 
         # Only an integer scalar can supply DIM.
-        candidate = actuals[position]
         typed = _read_operand_type(candidate, candidate, self.scopes)
         if typed is not None:
             if typed.category == _Category.LOGICAL or typed.rank:
@@ -1874,6 +1860,29 @@ class OperandRanks(NamedTuple):
         return OperandRank(
             min(without_dim.minimum, with_dim.minimum), exact=False
         )
+
+    def _infer_reshape_rank(self, value: Base) -> OperandRank:
+        """The size of the SHAPE vector gives the rank of the result."""
+        shape = unwrap_parentheses(value)
+        if kind_of(shape) == "Array_Constructor":
+            axes = list_constructor_values(shape, ignore_conversion=True)
+
+            # Each scalar contributes an extent.
+            # An array may be empty.
+            count = sum(self.infer_rank(axis).is_scalar() for axis in axes)
+            return OperandRank(max(1, count), exact=count == len(axes))
+
+        if (
+            kind_of(shape) == "Intrinsic_Function_Reference"
+            and get_reference_name(shape) == "shape"
+            and means_intrinsic("shape", shape, self.scopes)
+        ):
+            for source, key in pair_actuals(
+                ("source", "kind"), list_actual_arguments(shape)
+            ):
+                if key == "source":
+                    return self.infer_rank(source)
+        return OperandRank(1, exact=False)
 
     def infer_rank(self, argument: Base) -> OperandRank:
         """Infer the rank, or a lower bound when some axes are unknown."""
@@ -1900,33 +1909,24 @@ class OperandRanks(NamedTuple):
         name = get_reference_name(argument)
         actuals = list_actual_arguments(argument)
         if name in BOUND_INTRINSICS:
-            return OperandRank(int(not may_supply_dim(actuals)))
-        if (
-            name in _LOCATIONS
-            or name in _VALUE_REDUCTIONS
-            or name in _REDUCED_RESULTS
-        ):
+            return OperandRank(int(find_dim_argument(actuals) is None))
+        if name in _LOCATIONS or name in SCALAR_REDUCTIONS:
             return self._infer_reduction_rank(name, actuals)
         if name in {"shape", "pack"}:
             return OperandRank(1)
         if name == "transpose":
             return OperandRank(2)
+        if name == "matmul":
+            ranks = [self.infer_rank(get_actual_value(arg)) for arg in actuals]
+            if any(rank.exact and rank.minimum == 1 for rank in ranks):
+                return OperandRank(1)
+            if all(rank.minimum == 2 for rank in ranks):
+                return OperandRank(2)
+            return OperandRank(1, exact=False)
         if name == "reshape":
             for value, key in pair_actuals(("source", "shape"), actuals):
-                if key != "shape":
-                    continue
-                shape = unwrap_parentheses(value)
-                if kind_of(shape) == "Array_Constructor":
-                    axes = list_constructor_values(
-                        shape, ignore_conversion=True
-                    )
-
-                    # Each scalar contributes an extent.
-                    # An array may be empty.
-                    count = sum(
-                        self.infer_rank(axis).is_scalar() for axis in axes
-                    )
-                    return OperandRank(max(1, count), exact=count == len(axes))
+                if key == "shape":
+                    return self._infer_reshape_rank(value)
             return OperandRank(1, exact=False)
         if name in {"cshift", "eoshift", "spread", "unpack"}:
             first = {"spread": "source", "unpack": "vector"}.get(name, "array")
@@ -2078,8 +2078,11 @@ def _read_intrinsic_result(
     """
     name = str(get_designator(reference)).lower()
     category = _SCALAR_RESULTS.get(name)
-    if category is None and len(list_actual_arguments(reference)) == 1:
-        category = _REDUCED_RESULTS.get(name)
+    if (
+        name in _REDUCED_RESULTS
+        and find_dim_argument(list_actual_arguments(reference)) is None
+    ):
+        category = _REDUCED_RESULTS[name]
     if category is None or not means_intrinsic(name, at, scopes):
         return None
     return _OperandType(category, 0)

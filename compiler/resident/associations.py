@@ -158,10 +158,22 @@ _INQUIRIES = frozenset(
     {"size", "len", "kind", "huge", "digits", "bit_size", "dot_product"}
 )
 
-# The intrinsic functions that reduce a whole array to a scalar where it is
-# their only argument: ``sum(idx)``, but not ``sum(b, 1)``.
-_REDUCTIONS = frozenset(
-    {"sum", "product", "minval", "maxval", "count", "any", "all"}
+# Reductions with a scalar result in the absence of DIM.
+SCALAR_REDUCTIONS = frozenset(
+    {
+        "all",
+        "any",
+        "count",
+        "iall",
+        "iany",
+        "iparity",
+        "maxval",
+        "minval",
+        "norm2",
+        "parity",
+        "product",
+        "sum",
+    }
 )
 
 # The intrinsic functions that give the scalar bound of one dimension where
@@ -710,12 +722,18 @@ def calls_function(node: Base, at: Base, scopes: Scopes) -> bool:
     return False
 
 
-def may_supply_dim(arguments: Sequence[Base], position: int = 1) -> bool:
-    """Check for DIM by keyword or at its zero-based position."""
-    return any(
-        keyword.name == "dim" if keyword else place == position
-        for place, keyword in enumerate(map(get_keyword_argument, arguments))
-    )
+def find_dim_argument(
+    arguments: Sequence[Base], position: int = 1
+) -> Base | None:
+    """Find DIM by keyword or position, where a MASK may also fit."""
+    for place, argument in enumerate(arguments):
+        keyword = get_keyword_argument(argument)
+        if keyword is not None:
+            if keyword.name == "dim":
+                return argument
+        elif place == position:
+            return argument
+    return None
 
 
 @dataclass(frozen=True)
@@ -823,9 +841,8 @@ class Scopes:
         A scope that names the function makes it an array, whose element at
         scalar subscripts is a scalar, or a routine, which
         ``calls_function`` tells.
-        Of the intrinsic functions, those of ``_INQUIRIES``, ``_REDUCTIONS``,
-        ``BOUND_INTRINSICS`` and ``ELEMENTAL_INTRINSICS`` give a scalar as their
-        comments say.
+        Inquiries, reductions without DIM, bounds with DIM and elemental
+        functions of scalars can give scalar subscripts.
         """
         name = get_reference_name(reference)
         arguments = list_actual_arguments(reference)
@@ -834,10 +851,10 @@ class Scopes:
 
         if name in _INQUIRIES:
             return True
-        if name in _REDUCTIONS:
-            return len(arguments) == 1
+        if name in SCALAR_REDUCTIONS:
+            return find_dim_argument(arguments) is None
         if name in BOUND_INTRINSICS:
-            return may_supply_dim(arguments)
+            return find_dim_argument(arguments) is not None
         return name in ELEMENTAL_INTRINSICS and all(
             self.is_scalar(get_actual_value(argument), at)
             for argument in arguments
