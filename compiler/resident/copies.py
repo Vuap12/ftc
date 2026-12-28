@@ -96,6 +96,7 @@ from compiler.resident.routines import (
     list_routines,
     list_type_declarations,
     read_entity_name,
+    read_separate_attributes,
 )
 from compiler.scopes.resident_copies import find_exit_statement
 from compiler.scopes.resident_export import _CUT, _QUOTED_LENGTH
@@ -505,10 +506,8 @@ def _is_target(scope: Routine, name: str) -> bool:
         return True
 
     specification = find_part(scope.node, "Specification_Part")
-    return any(
-        kind_of(statement) in {"Target_Stmt", "Pointer_Stmt"}
-        and re.search(rf"(?i)\b{re.escape(spelled)}\b", str(statement))
-        for statement in list_children(specification)
+    return spelled in read_separate_attributes(
+        list_children(specification), {"Target_Stmt", "Pointer_Stmt"}
     )
 
 

@@ -27,27 +27,20 @@ from typing import NamedTuple
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import SHAPING
 from compiler.frontend.syntax import (
     Separate_Module_Subprogram,
     find_header,
     find_part,
     find_result_type_spec,
-    get_array_specs,
     get_entry_names,
     get_item_span,
     get_parent,
     get_result_name,
     kind_of,
     list_children,
-    list_constant_names,
-    list_cray_pointees,
-    list_entity_names,
-    list_equivalence_objects,
     list_prefix_specs,
     list_written_in,
     parse_fortran,
-    read_base_name,
     read_implicit_types,
     walk_ancestors,
 )
@@ -71,10 +64,12 @@ from compiler.resident.routines import (
     list_dummy_names,
     list_routines,
     list_type_declarations,
+    read_attributed_names,
     read_declarations,
     read_entity_name,
     read_header,
     read_line_span,
+    read_separate_attributes,
 )
 from compiler.scopes.segments import read_private_names
 
@@ -674,29 +669,7 @@ def _list_declarations(scope: Base) -> list[TypeDeclaration]:
     ]
 
 
-def _read_attributed_names(statement: Base) -> Mapping[str, Base | None]:
-    """
-    Read the lower-case names that a separate statement gives an attribute or
-    a shape.
-
-    Each has the array spec that a statement of ``SHAPING`` gives it, or None.
-    A type declaration and other statements give no names.
-    """
-    kind = kind_of(statement)
-    if kind == "Parameter_Stmt":
-        return dict.fromkeys(list_constant_names(statement))
-    if kind == "Intent_Stmt":
-        return dict.fromkeys(list_entity_names(statement))
-    if kind == "Cray_Pointer_Stmt":
-        return dict.fromkeys(list_cray_pointees(statement))
-    if kind == "Equivalence_Stmt":
-        return dict.fromkeys(
-            map(read_base_name, list_equivalence_objects(statement))
-        )
-    return get_array_specs(statement) if kind in SHAPING else {}
-
-
-def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
+def _read_storage_attributes(scope: Base) -> dict[str, set[str]]:
     """
     Read the attributes that statements other than type declarations give each
     lower-case name of a scope.
@@ -707,14 +680,17 @@ def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
         {"w": {"allocatable", "dimension"}, "a": {"intent"}}
     """
     found: dict[str, set[str]] = {}
-    for statement in _list_statements(scope):
-        given = _ATTRIBUTE_STATEMENTS.get(kind_of(statement))
-        for name, spec in _read_attributed_names(statement).items():
-            attributes = found.setdefault(name, set())
-            if given is not None:
-                attributes.add(given)
-            if spec is not None:
-                attributes.add("dimension")
+    for name, given in read_separate_attributes(
+        _list_statements(scope)
+    ).items():
+        attributes = {
+            _ATTRIBUTE_STATEMENTS[kind]
+            for kind in given
+            if kind in _ATTRIBUTE_STATEMENTS
+        }
+        if any(spec is not None for spec in given.values()):
+            attributes.add("dimension")
+        found[name] = attributes
     return found
 
 
@@ -790,7 +766,7 @@ def _read_variables(
     One without a type declaration is there if another statement gives it an
     attribute. ``dummies`` are the scope's dummy arguments.
     """
-    separate = _read_separate_attributes(scope)
+    separate = _read_storage_attributes(scope)
     found: dict[str, _Variable] = {}
     for declaration in _list_declarations(scope):
         # ``INTENT(IN)`` gives ``intent``.
@@ -921,14 +897,12 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
     Declare TARGET for variables without a type declaration.
 
     ``TARGET :: a`` goes before the first statement for which
-    ``_read_attributed_names`` gives ``a``.
+    ``read_attributed_names`` gives ``a``.
     """
     pending = set(names)
     for statement in _list_statements(scope):
         listed = [
-            name
-            for name in _read_attributed_names(statement)
-            if name in pending
+            name for name in read_attributed_names(statement) if name in pending
         ]
         if listed:
             pending.difference_update(listed)

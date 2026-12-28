@@ -1207,19 +1207,6 @@ def list_constant_names(statement: Base) -> list[str]:
     ]
 
 
-def list_cray_pointees(statement: Base) -> list[str]:
-    """
-    List the lower-case names that a Cray POINTER statement gives storage:
-    ``["w", "v"]`` for ``pointer (ip, w), (iq, v(4))``.
-    """
-    _keyword, pairs = statement.items
-    pointees = [pair.items[1] for pair in list_children(pairs)]
-    return [
-        str(item if kind_of(item) == "Name" else item.items[0]).lower()
-        for item in pointees
-    ]
-
-
 def read_implicit_types(statement: Base) -> dict[str, str] | None:
     """
     Read the type that an IMPLICIT statement gives each lower-case letter.
@@ -1546,20 +1533,25 @@ def list_common_blocks(statement: Base) -> list[CommonBlock]:
 
 def get_array_specs(statement: Base) -> dict[str, Base | None]:
     """
-    Read the lower-case names that a DIMENSION, ALLOCATABLE, TARGET, POINTER
-    or COMMON statement names, each with the array spec it gives, or None.
+    Read the lower-case names and array specs of a separate statement.
 
-    ``{"c": 4, "q": None}`` for ``common /work/ c(4), q``.
+    DIMENSION, ALLOCATABLE, TARGET and POINTER list variables directly.
+    COMMON lists them by block (``{"c": 4, "q": None}`` for
+    ``common /work/ c(4), q``). A Cray POINTER gives the pointee's shape.
     """
-    entities = (
-        [
+    kind = kind_of(statement)
+    if kind == "Common_Stmt":
+        entities = [
             entity
             for block in list_common_blocks(statement)
             for entity in block.objects
         ]
-        if kind_of(statement) == "Common_Stmt"
-        else list_children(statement.items[-1])
-    )
+    elif kind == "Cray_Pointer_Stmt":
+        _keyword, pairs = statement.items
+        entities = [pair.items[1] for pair in list_children(pairs)]
+    else:
+        entities = list_children(statement.items[-1])
+
     specs: dict[str, Base | None] = {}
     for entity in entities:
         # A name alone, or a name and its array spec: in a tuple for a

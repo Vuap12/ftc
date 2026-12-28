@@ -75,6 +75,7 @@ from compiler.resident.routines import (
     normalize,
     read_chain_scope_name,
     read_declarations,
+    read_separate_attributes,
     read_unit_name,
 )
 
@@ -522,44 +523,12 @@ def _read_object_name(item: Base) -> str:
     ).lower()
 
 
-def _read_elsewhere(node: Base) -> dict[str, dict[str, Base | None]]:
-    """
-    Read what the statements of ``ELSEWHERE`` in a scope give each name.
-
-    Each lower-case name has the array spec, or None, that a statement of each
-    kind gives it.
-    For ``dimension w(8)`` and ``target :: w, t``::
-
-        {"w": {"Dimension_Stmt": 8, "Target_Stmt": None},
-         "t": {"Target_Stmt": None}}
-
-    Each object of an EQUIVALENCE statement contributes its base variable
-    name, without an array spec.
-    The name of a COMMON block names no variable.
-    """
-    found: dict[str, dict[str, Base | None]] = {}
-    for statement in list_children(find_part(node, "Specification_Part")):
-        kind = kind_of(statement)
-        if kind in SHAPING:
-            given = get_array_specs(statement)
-        elif kind in ELSEWHERE:
-            given = dict.fromkeys(
-                map(_read_object_name, list_equivalence_objects(statement))
-            )
-        else:
-            continue
-
-        for name, spec in given.items():
-            found.setdefault(name, {})[kind] = spec
-    return found
-
-
 def _join_elsewhere(
     declared: Declaration | None, given: Mapping[str, Base | None]
 ) -> Declaration | None:
     """
     Join what a type declaration says of a name with what the statements of
-    ``ELSEWHERE`` give it (see ``_read_elsewhere``).
+    ``ELSEWHERE`` give it.
 
     A DIMENSION statement alone adds its bounds: ``real :: w`` and
     ``dimension w(8)`` say what ``real :: w(8)`` says.
@@ -738,7 +707,9 @@ def _read_scope(node: Base, names: ScopeNames) -> _Scope:
     the ``names`` that it names.
     """
     declared = read_declarations(node)
-    elsewhere = _read_elsewhere(node)
+    elsewhere = read_separate_attributes(
+        list_children(find_part(node, "Specification_Part")), ELSEWHERE
+    )
     return _Scope(
         saves_all=kind_of(node) == "Main_Program"
         or find_part(find_part(node, "Specification_Part"), "Save_Stmt")
