@@ -142,6 +142,13 @@ _ROUTINE_END = re.compile(r"(?i)^[ \t]*end[ \t]*(?:subroutine|function)\b")
 # The directive that gives each thread its own copy of a variable.
 _THREADPRIVATE = re.compile(r"(?i)threadprivate\b")
 
+# A line that may end a main program without a name: END or END PROGRAM, also
+# where the statement, or the word END itself, goes on in the next line.
+_NAMELESS_END = re.compile(
+    r"^[ \t&\d]*(?:en?&|end[ \t]*(?:p[a-z]*[ \t]*)?(?:[&!;]|$))",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 # An INCLUDE line, or a line that only a build with OpenMP reads and that may
 # include a file or belong to a program unit.
 _POSSIBLE_UNIT = re.compile(
@@ -351,6 +358,11 @@ def _name_main_program(
     A program stays as it is where whole units may stand in those lines or in
     a file that it begins by including: they would end before the program.
     """
+    # No name could agree with one that END gives.
+    # Most units end with a name, so few sources are parsed.
+    if _NAMELESS_END.search(text) is None:
+        return text
+
     program = find_unnamed_program(text)
     if program is None:
         return text

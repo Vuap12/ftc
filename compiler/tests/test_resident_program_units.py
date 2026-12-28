@@ -7,7 +7,6 @@ import pytest
 
 from compiler.resident.configure import configure_sources
 from compiler.resident.reductions import lower_reductions
-from compiler.resident.routines import find_unnamed_program
 from compiler.scopes.resident_entries import export_resident_entries
 from compiler.tests.resident_application_support import (
     RELAX,
@@ -233,8 +232,9 @@ def test_program_after_possible_units_stays_unnamed(tmp_path, opening):
         "print *, 1; &\n& end",
     ],
 )
-def test_unnamed_main_program_is_found_by_any_end(ending):
-    assert find_unnamed_program("print *, 2\n" + ending + "\n") is not None
+def test_unnamed_main_program_with_any_end_gets_name(tmp_path, ending):
+    (text,), _ = _configure_texts(tmp_path, f"print *, 2\n{ending}\n")
+    assert text.startswith("program fort_main_1\nprint *, 2\n")
 
 
 def test_call_in_main_program_finds_its_routine(tmp_path):
