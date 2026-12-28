@@ -817,13 +817,13 @@ class _ArrayUses:
             value = unwrap_parentheses(get_assignment_value(site.node))
             scopes = self.facts.get_call_model().scopes[self.routine.qualified]
 
-            def declared_rank(argument: Base) -> int:
+            def read_declared_rank(argument: Base) -> int | None:
                 """Count known axes, including results of source functions."""
                 actual = self._find_operand_type(argument)
-                return actual.rank if actual is not None else 0
+                return actual.rank if actual is not None else None
 
             defined = excludes_scalar_object(
-                value, scopes, declared_rank
+                value, scopes, read_declared_rank
             ) or any(matches(item, left) for item in routines)
 
         if not defined:
