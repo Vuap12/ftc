@@ -4994,9 +4994,6 @@ class _Division(NamedTuple):
     # Which nest runs first: with ``READS_FIRST``, that of the accumulations.
     order: _Order
 
-    # Whether the nest has IFs.
-    masked: bool
-
 
 def _divide_accumulations(
     nest: Base,
@@ -5107,7 +5104,6 @@ def _divide_accumulations(
         taken,
         sorted(accumulating),
         order,
-        bool(split.conditions),
     )
 
 
@@ -5192,9 +5188,10 @@ def _split_accumulations(
     other statements write them (``_SplitBody.find_order``), as in the example
     at the top of the module. Each nest keeps the IFs around its statements.
 
-    See ``_divide_accumulations`` for the nests split. A nest with IFs that the
-    rewrite takes whole stays whole. ``sources`` are the texts
-    of the project's other sources, for what the names of a module stand for.
+    See ``_divide_accumulations`` for the nests split. One that the rewrite
+    takes whole stays whole: ``p = abs(x(i))`` before ``s = max(s, p)``, with a
+    private ``p``. ``sources`` are the texts of the project's other sources, for
+    what the names of a module stand for.
     Returns the new text and a record for each nest split.
     """
     rewrite = Rewrite.begin(text, routines)
@@ -5210,7 +5207,10 @@ def _split_accumulations(
         reductions = _RoutineReductions(routine)
         for run in routine.list_runs():
             for candidate in run:
-                if candidate.stated is None:
+                # A nest that the rewrite takes whole needs no split.
+                if candidate.stated is None or isinstance(
+                    reductions.analyse(candidate).info, _Nest
+                ):
                     continue
 
                 division = _divide_accumulations(
@@ -5218,12 +5218,7 @@ def _split_accumulations(
                     candidate.operators,
                     calls,
                 )
-                # The rewrite may take a masked nest whole, with a flag that no
-                # clause names: ``if (y(i) > 6) found = .true.``.
-                if division is None or (
-                    division.masked
-                    and isinstance(reductions.analyse(candidate).info, _Nest)
-                ):
+                if division is None:
                     continue
 
                 rewrite.edits.append(

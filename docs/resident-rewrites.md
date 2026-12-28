@@ -91,6 +91,7 @@ including conditional updates and function results. Accumulators must have no ot
 
 **Updates beside a reduction.** With a reduction clause or `!$fort reduction`, FTC splits a Nest that also
 assigns other values into two Nests. A `split` record names the accumulated scalars.
+A Nest that only accumulates, with private temporaries such as `p = abs(x(i))`, needs no split.
 
 ```fortran
 !$omp parallel do reduction(max:s)

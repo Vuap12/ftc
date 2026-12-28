@@ -1286,12 +1286,22 @@ def test_nest_is_split_where_each_iteration_has_its_own_element(
     assert _is_split(source) == split
 
 
-def test_nest_that_only_accumulates_under_mask_stays_whole():
-    source = _write_step("""\
+@pytest.mark.parametrize(
+    "body",
+    [
+        """\
+        p = abs(x(i))
+        s = max(s, p)
+        """,
+        """\
         p = abs(x(i))
         if (p > 1) s = max(s, p)
-        """)
-    _, (record,) = lower_reductions(source, ["sweep::step"])
+        """,
+    ],
+    ids=["plain", "masked"],
+)
+def test_nest_that_only_accumulates_stays_whole(body):
+    _, (record,) = lower_reductions(_write_step(body), ["sweep::step"])
     assert "tag" in record
 
 
