@@ -54,7 +54,9 @@ Give the input or setup once, then compare the results in a table.
 | Enhancement | Current / Proposed | Find a Nest's rejection reason in JSON or see it directly in the CLI. |
 | PR | Before / After | For that fix, show `0` on the base revision and `-2` on the PR. |
 
-In PRs, summarize checks, results and gaps. For refactors, explain what became simpler and how you verified unchanged behavior.
+In PRs, summarize checks, results and gaps. Link each known limit or gap to its open issue,
+or say that it has none. Search for these issues right before opening the PR, since others may have filed one meanwhile.
+For refactors, explain what became simpler and how you verified unchanged behavior.
 Refresh the description when the diff or results change.
 
 Check claims against the code and latest decisions. Remove stale details, repetition and irrelevant history.

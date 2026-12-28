@@ -9,6 +9,10 @@ class Line:
     label: int | None
     name: str | None
 
+    def copy(
+        self, line: str | None = None, apply_map: bool = False
+    ) -> Line: ...
+
 class CppDirective(Line):
     """A line of the C preprocessor: ``#ifdef DEBUG``."""
 

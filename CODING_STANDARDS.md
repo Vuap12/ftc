@@ -125,6 +125,11 @@ an equivalent form and a nearby case where the rule no longer applies.
 > - `do i = 1, n, step` — If the step is unknown, generate a runtime check so the rewritten loop
 >   runs only when `step == 1`, or leave the loop unchanged.
 
+When several independent properties of the input decide the outcome, such as the call syntax and whether a
+scalar is read after the loop, test their combinations: a fix that is right for one can be wrong for another.
+If running every combination costs too much, [cover every pair](docs/verification.md#pairwise-tests)
+and keep each combination that has failed.
+
 ## The plain expression over the special case
 
 Write the plain expression when the special case it ignores is harmless.

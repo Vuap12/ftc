@@ -10,12 +10,13 @@ claim physical transfer coordinates without a runtime descriptor proof.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 
 from fparser.two.utils import Base
 
 from compiler.frontend.arguments import (
+    AssignmentReceiver,
     MisplacedArgument,
     map_actual_arguments,
     match_actuals_to_dummies,
@@ -25,6 +26,7 @@ from compiler.frontend.component_bindings import (
     _read_typename,
     find_declaring_schema,
     find_source_scope,
+    list_type_hierarchy,
 )
 from compiler.frontend.kinds import PLAIN_TYPES, is_double_literal
 from compiler.frontend.resolver import SHAPING
@@ -41,9 +43,11 @@ from compiler.frontend.syntax import (
     get_header_binding,
     get_intrinsic_type_spec,
     get_keyword,
+    get_reference_name,
     kind_of,
     list_children,
     list_prefix_specs,
+    list_shape_axes,
     require_header,
     require_part,
 )
@@ -367,6 +371,10 @@ class _OriginalTypes:
     Bounded declaration/type inspection; no layout, payload or index evaluation.
     """
 
+    # Storage association requires scalar indices, but operand typing can
+    # count a vector subscript without claiming the section is contiguous.
+    accepts_vectors = False
+
     def __init__(self, analysis: SourceEffects, caller_scope: Scope):
         self.analysis, self.caller_scope = analysis, caller_scope
         self.visits = self.type_lookups = 0
@@ -457,6 +465,7 @@ class _OriginalTypes:
         Raises ``CompilationError`` where the number of subscripts is not
         ``rank``, or where a subscript, or a bound or the stride of a section,
         is no INTEGER scalar.
+        Operand typing also accepts INTEGER vector subscripts.
         """
         if kind_of(part) != "Part_Ref":
             return rank
@@ -478,7 +487,14 @@ class _OriginalTypes:
             for value in values:
                 if value is not None:
                     typed = self.read_actual_type(scope, value, depth + 1)
-                    if typed.dtype != "integer" or typed.rank:
+                    if (
+                        self.accepts_vectors
+                        and value is index
+                        and typed.dtype == "integer"
+                        and typed.rank == 1
+                    ):
+                        logical_rank += 1
+                    elif typed.dtype != "integer" or typed.rank:
                         raise CompilationError(
                             "original call requires scalar INTEGER section indices"
                         )
@@ -519,12 +535,17 @@ class _OriginalTypes:
                 part.items[0] if kind_of(part) == "Part_Ref" else part
             ).lower()
             found = find_declaring_schema(schema, name, self.resolve)
-            if found is None:
+            if found is None or (
+                found.component is None and kind_of(part) != "Name"
+            ):
                 raise CompilationError(
                     "original call component declaration unavailable: " + name
                 )
 
             schema, component = found
+            if component is None:
+                dtype, width = found.read_dtype(), None
+                continue
             if schema.hides(component, scope):
                 raise CompilationError(
                     "original call component is inaccessible: " + name
@@ -691,14 +712,128 @@ class _OriginalTypes:
                 )
 
 
+def _read_operand_rank(binding: Binding) -> int:
+    """Include bounds outside the type declaration, even in an expression."""
+    scope = binding.declaring_scope
+    if scope is not None and not binding.rank:
+        shape = _find_separate_shape(scope, binding.name)
+        if shape is not None:
+            return len(list_shape_axes(shape))
+    return binding.rank
+
+
+class _OperandTypes(_OriginalTypes):
+    """Use all declared dimensions before typing an operation like +values."""
+
+    accepts_vectors = True
+
+    def read_declared_type(
+        self, binding: Binding, *, components: bool = False
+    ) -> OriginalActualType:
+        typed = super().read_declared_type(binding, components=components)
+        return replace(typed, rank=_read_operand_rank(binding))
+
+
+def find_operand_type(
+    analysis: SourceEffects, scope: Scope, operand: Base | Binding
+) -> OriginalActualType | None:
+    """
+    Find the type and rank of an operand of a defined operation.
+
+    A known function result comes as its binding. A structure constructor
+    makes a scalar of the named type. Return None for an unknown expression.
+    """
+    types = _OperandTypes(analysis, scope)
+    try:
+        if not isinstance(operand, Binding) and kind_of(operand) in {
+            "Part_Ref",
+            "Structure_Constructor",
+        }:
+            name = get_reference_name(operand)
+            if analysis._find_binding(scope, name) is None:
+                schema = types.resolve(scope, name)
+                if schema is not None:
+                    return OriginalActualType(
+                        f"type({name})", None, 0, schema=schema
+                    )
+        return (
+            types.read_declared_type(operand, components=True)
+            if isinstance(operand, Binding)
+            else types.read_actual_type(scope, operand)
+        )
+    except CompilationError:
+        return None
+
+
+def matches_assignment(
+    analysis: SourceEffects,
+    callee: Routine | None,
+    operands: Sequence[OriginalActualType | None],
+    receiver: AssignmentReceiver | None,
+) -> bool | None:
+    """Match both operands, leaving uncertain overloads undecided."""
+    if callee is None or len(callee.arguments) != 2:
+        return None
+
+    for actual, name in zip(operands, callee.arguments, strict=True):
+        dummy = callee.scope.bindings.get(name)
+        if dummy is None or actual is None:
+            return None
+        if dummy.dtype == "class(*)":
+            if actual.rank != _read_operand_rank(dummy):
+                return False
+            continue
+
+        expected = find_operand_type(analysis, callee.scope, dummy)
+        if expected is None:
+            return None
+        if actual.rank != expected.rank:
+            return False
+        if actual.schema is not None and expected.schema is not None:
+            # A child can introduce an assignment generic for a Routine
+            # inherited from its parent.
+            # The parent's objects still lack that generic.
+            owners = {
+                id(parent.node)
+                for parent in list_type_hierarchy(
+                    actual.schema, analysis.derived_types.resolve
+                )
+            }
+            if (
+                receiver is not None
+                and receiver.dummy == name
+                and receiver.owner not in owners
+            ):
+                return False
+            if actual.schema.node is expected.schema.node:
+                continue
+            if not dummy.dtype.startswith("class"):
+                return False
+            if id(expected.schema.node) not in owners:
+                return None
+        elif actual.dtype != expected.dtype:
+            return False
+        elif actual.kind is None or expected.kind is None:
+            return None
+        elif actual.kind != expected.kind:
+            return False
+    return True
+
+
+def _find_separate_shape(scope: Scope, name: str) -> Base | None:
+    """Find bounds supplied outside the type declaration."""
+    spec = find_part(scope.node, "Specification_Part")
+    for statement in list_children(spec):
+        if kind_of(statement) in SHAPING:
+            shape = get_array_specs(statement).get(name)
+            if shape is not None:
+                return shape
+    return None
+
+
 def has_separate_shape(scope: Scope, name: str) -> bool:
     """Tell whether a separate statement supplies array bounds."""
-    spec = find_part(scope.node, "Specification_Part")
-    return any(
-        kind_of(statement) in SHAPING
-        and get_array_specs(statement).get(name) is not None
-        for statement in list_children(spec)
-    )
+    return _find_separate_shape(scope, name) is not None
 
 
 def matches_generic_arguments(

@@ -112,7 +112,9 @@ and invalidate the corresponding device values.
 and then read its result. An object can finalize only when its type, its parent or a
 nonpointer component has a `FINAL` binding. An unrelated INTEGER assignment needs no handover.
 
-- **Deallocation.** Release precedes deallocation. `MOVE_ALLOC(from,to)` retires the old target
+- **Deallocation.** FTC releases an array before deallocation only when the host cannot read the
+  old values first or keep using the allocation. If one object in a multi-object `DEALLOCATE` with
+  `STAT=` fails, another can stay allocated. `MOVE_ALLOC(from,to)` retires the old target
   and keeps the source allocation's registration under the new name. If the old target may
   run a finalizer, FTC ends the epoch before the call. Fortran runs the finalizer only
   when the old target was allocated.
@@ -167,9 +169,16 @@ handled at the call. A host OpenMP construct in a Followed routine normally gets
   `faces(i,j)%points(k)%flux` may refresh only the Element field, checking each List.
   A field write, vector read or whole-array use can bring back all kept fields via `host_objects`.
   Writes invalidate them. Unknown pointer paths or separately stored Lists can require full publication.
-- A whole-object use covers the object's array components such as `current%energy`. Whole-object assignment
-  releases them first because it may reallocate. An indirect path such as `runs(i)%profiles%energy` may
-  require full publication.
+- Using a whole object such as `current` or `out%in` covers its array components, including arrays of
+  constant size. Defined assignment gets the same Host access as a call to its Routine.
+  An indirect path such as `runs(i)%profiles%energy` may require full publication.
+- Before intrinsic whole-object assignment, `DEALLOCATE` or `MOVE_ALLOC`, FTC can release an array
+  when the statement will discard its old values before the host can read them. For example,
+  `current = other` can release `current%energy`. For `current = scaled(current)`, the host takes
+  the array first so that `scaled` sees the latest values.
+- In `if (n > 3) deallocate(a)`, FTC can release `a` inside the IF. When Host access must precede
+  a condition or loop, the host takes any array that might survive. For example, before
+  `if (allocated(a)) deallocate(a, b)`, FTC releases `a` and the host takes `b`.
 
 ### Dummy arrays and `TARGET`
 

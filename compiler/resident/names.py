@@ -49,6 +49,7 @@ from compiler.frontend.syntax import (
     get_array_specs,
     get_assignment_target,
     get_extended_type,
+    get_header_prefix,
     get_keyword_argument,
     get_literal_kind,
     get_module_name,
@@ -1160,6 +1161,25 @@ class Modules:
         ):
             return None
         return Entity(found.module, found.name)
+
+
+def list_entry_specifications(node: Base) -> Iterator[Base]:
+    """Yield parts that can evaluate bounds or lengths on routine entry."""
+    header = find_part(node, "Function_Stmt")
+    if header is not None:
+        prefix = get_header_prefix(header)
+        if prefix is not None:
+            yield prefix
+
+    for statement in list_specification_statements(node):
+        kind = kind_of(statement)
+        if kind == "Type_Declaration_Stmt":
+            yield statement
+        elif kind in SHAPING:
+            # fparser's walk skips the list of DIMENSION bounds.
+            for shape in get_array_specs(statement).values():
+                if shape is not None:
+                    yield shape
 
 
 def list_path_parts(reference: Base) -> Sequence[Base]:

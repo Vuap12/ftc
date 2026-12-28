@@ -69,7 +69,6 @@ from compiler.resident.callees import (
 from compiler.resident.change_summaries import (
     CallModel,
     list_explicit_calls,
-    list_specifications,
     read_call_model,
 )
 from compiler.resident.names import (
@@ -78,6 +77,7 @@ from compiler.resident.names import (
     Names,
     ScopedName,
     VisibleNames,
+    list_entry_specifications,
     list_path_parts,
 )
 from compiler.resident.routines import (
@@ -1163,7 +1163,7 @@ class _Targets:
         )
 
     def read_body(self, scopes: Scopes) -> None:
-        for part in list_specifications(scopes.routine.node):
+        for part in list_entry_specifications(scopes.routine.node):
             self.read_calls(scopes, part)
         for execution in list_parts(scopes.routine.node, "Execution_Part"):
             self.read_execution(scopes, execution)

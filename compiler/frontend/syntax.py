@@ -26,7 +26,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import cache
-from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast, overload
 
 from fparser.common.readfortran import (
     Comment,
@@ -257,7 +257,21 @@ class _KeepingIncludeLines(FortranReaderBase):
         if ignore_comments is None:
             ignore_comments = self._ignore_comments
         try:
-            return self._next(ignore_comments)
+            item = self._next(ignore_comments)
+
+            # fparser skips one character after => in a generic binding.
+            # Supply a space so it keeps the first letter of the name.
+            if (
+                isinstance(item, Line)
+                and "=>" in item.line
+                and re.match(
+                    r"(?i)generic\s*(?:,\s*(?:public|private)\s*)?::", item.line
+                )
+            ):
+                spaced = re.sub(r"=>(?=\w)", "=> ", item.line, count=1)
+                if spaced != item.line:
+                    return item.copy(spaced)
+            return item
         except StopIteration:
             raise
         except Exception as error:
@@ -694,18 +708,30 @@ def list_children(node: NodeOrSequence | None) -> Sequence[Any]:
     return getattr(node, "content", getattr(node, "items", ())) or ()
 
 
-def walk_nodes(node: NodeOrSequence) -> Iterator[Base]:
+@overload
+def walk_nodes(node: NodeOrSequence) -> Iterator[Base]: ...
+
+
+@overload
+def walk_nodes[T: Base](
+    node: NodeOrSequence, types: type[T] | tuple[type[T], ...]
+) -> Iterator[T]: ...
+
+
+def walk_nodes(
+    node: NodeOrSequence, types: type[Base] | tuple[type[Base], ...] = Base
+) -> Iterator[Base]:
     """
     Yield syntax nodes in tree order, including nodes in nested lists.
 
     fparser's walk skips lists such as the bounds and step of an array
     constructor's implied DO.
     """
-    if isinstance(node, Base):
+    if isinstance(node, types):
         yield node
     for child in list_children(node):
         if isinstance(child, (Base, tuple, list)):
-            yield from walk_nodes(child)
+            yield from walk_nodes(child, types)
 
 
 def list_parts(node: NodeOrSequence | None, name: str) -> Iterator[Base]:
@@ -737,9 +763,15 @@ def get_assignment_target(statement: Base) -> Base:
     return statement.items[0]
 
 
-def list_constructor_values(node: Base) -> Sequence[Base]:
-    """Read the values of an array constructor, such as x and y in [x, y]."""
+def list_constructor_values(
+    node: Base, *, ignore_conversion: bool = False
+) -> Sequence[Base]:
+    """Read the values in [x, y]. Keep a type conversion intact by default."""
     listed = node.items[1]
+    if ignore_conversion and kind_of(listed) == "Ac_Spec":
+        listed = listed.items[1]
+        if listed is None:
+            return ()
     return (
         list_children(listed)
         if kind_of(listed) == "Ac_Value_List"
@@ -1126,7 +1158,7 @@ def get_access_spec(statement: Base) -> str:
 
 def list_access_names(statement: Base) -> list[str] | None:
     """
-    List the lower-case names that a PUBLIC or PRIVATE statement names.
+    Read names and generic specs in a PUBLIC or PRIVATE statement.
 
     ``["a", "b"]`` for ``private :: a, b``; None for a bare ``private``.
     """
@@ -1135,7 +1167,9 @@ def list_access_names(statement: Base) -> list[str] | None:
         return None
 
     return [
-        str(item).lower() for item in walk(named) if kind_of(item) == "Name"
+        str(item).lower()
+        for item in walk(named)
+        if kind_of(item) in {"Name", "Generic_Spec"}
     ]
 
 
@@ -1347,6 +1381,13 @@ def find_entity_shape(entity: Base, dimension: Base | None) -> Base | None:
     if own is not None or dimension is None:
         return own
     return dimension.items[1]
+
+
+def list_shape_axes(shape: Base | None) -> tuple[Base, ...]:
+    """Read each dimension, including the final * of an assumed-size array."""
+    if shape is not None and kind_of(shape) == "Assumed_Size_Spec":
+        return tuple(list_children(shape.items[0])) + (shape,)
+    return tuple(list_children(shape))
 
 
 def list_entity_names(statement: Base) -> list[str]:
@@ -1571,18 +1612,22 @@ class GenericBinding(NamedTuple):
     # The lower-case names of the bindings it stands for: ``["add"]``.
     bindings: list[str]
 
+    # The explicit access, or None to use the type's default.
+    access: str | None
+
 
 def read_generic_binding(binding: Base) -> GenericBinding:
     """Read a ``Generic_Binding`` of a derived type."""
-    names = binding.items[2]
+    access, spec, names = binding.items
     return GenericBinding(
-        str(binding.items[1]),
+        str(spec),
         [
             str(item).lower()
             for item in (
                 list_children(names) if kind_of(names) != "Name" else [names]
             )
         ],
+        str(access).lower() if access else None,
     )
 
 

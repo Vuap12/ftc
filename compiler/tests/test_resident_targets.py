@@ -1296,6 +1296,7 @@ OVERLOADS = (
     ),
     OverloadCase("all(v==1)", "flag", "logical(8) :: flag", "logical(4)"),
     OverloadCase("any(mask)", "flag", "logical(4) :: flag", "logical(8)"),
+    OverloadCase("parity(mask)", "flag", "logical(4) :: flag", "logical(8)"),
     OverloadCase("count(v==1,kind=4)", "flag", "integer(8) :: flag"),
     OverloadCase("count(v==1,dim=1,kind=4)", "flag", "integer(8) :: flag"),
     OverloadCase("count(v==1,1,4)", "flag", "integer(8) :: flag"),
