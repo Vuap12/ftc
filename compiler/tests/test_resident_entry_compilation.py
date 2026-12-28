@@ -14,6 +14,7 @@ import pytest
 
 from compiler.frontend.source_effects import SourceEffects
 from compiler.ir import CompilationError
+from compiler.scopes import resident_compile
 from compiler.scopes.resident_entries import (
     compile_resident_entries,
     compile_resident_entry,
@@ -227,6 +228,28 @@ def assert_shared_directory_holds_last(build):
     report = json.loads(build.files[f"{directory}/compiler-report.json"])
     assert report["scoped"] == entries[-1]["entry"]
     assert report["scoped"] != entries[-2]["entry"]
+
+
+def test_job_of_each_entry_is_prepared_once(tmp_path, monkeypatch):
+    prepared = []
+    make_job = resident_compile._make_job
+
+    def record_job(entry_nests, *arguments):
+        prepared.append(entry_nests["first_line"])
+        return make_job(entry_nests, *arguments)
+
+    monkeypatch.setattr(resident_compile, "_make_job", record_job)
+    exported = export_sweeps(tmp_path)
+    compile_resident_entries(
+        exported,
+        tmp_path / "entries",
+        expand=lambda item: exported["retry"](
+            item["routine"], item["first_line"], item["last_line"]
+        ),
+    )
+
+    # The entry of both nests, the later entry, then each nest on its own.
+    assert prepared == [FIRST_NEST, LAST_NEST, FIRST_NEST, SECOND_NEST]
 
 
 def test_later_of_entries_sharing_directory_leaves_its_files(tmp_path):
