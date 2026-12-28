@@ -954,13 +954,16 @@ def test_address_of_pointer_component_does_not_bind_parent_array(tmp_path):
     "member", ["integer, pointer :: values(:)", "integer :: values(3)"]
 )
 @pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("selection", ["values", "parent%values"])
 def test_forwarded_component_requires_parent_only_for_its_own_storage(
-    tmp_path, member, alias
+    tmp_path, member, alias, selection
 ):
     module = dedent("""\
         module m
-        type :: record
+        type :: parent
         {member}
+        end type
+        type, extends(parent) :: record
         end type
         contains
         {work}
@@ -972,12 +975,12 @@ def test_forwarded_component_requires_parent_only_for_its_own_storage(
         """).format(
         member=member,
         work=WORK,
-        call=dedent("""\
-            associate (items => records(1)%values)
+        call=dedent(f"""\
+            associate (items => records(1)%{selection})
             call work(items)
             end associate""")
         if alias
-        else "call work(records(1)%values)",
+        else f"call work(records(1)%{selection})",
     )
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
     text = texts["m.f90"]
@@ -1406,6 +1409,12 @@ OVERLOADS = (
         "flag",
         "logical(4) :: flag",
         "logical(8)",
+    ),
+    OverloadCase(
+        "parity([(mask(i),i=1,1)])", "flag", "logical(4) :: flag", "logical(8)"
+    ),
+    OverloadCase(
+        "parity([(.true._8,i=1,1)])", "flag", "logical(4) :: flag", "logical(8)"
     ),
     OverloadCase("[1,2]", "flag", "integer :: flag", "integer,dimension(:)"),
     OverloadCase(

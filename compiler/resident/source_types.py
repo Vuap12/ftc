@@ -265,11 +265,9 @@ class SourceTypes:
         ``frame`` in ``self%frame`` is of ``type(frame)``.
         """
         for owner in object_type.type.list_chain():
-            component = owner.derived.components.get(name)
+            component = owner.derived.find_component(name)
             if component is not None:
                 return self.read_object_type(component.dtype, owner.lookup)
-            if name == owner.derived.parent and owner.parent is not None:
-                return ObjectType(owner.parent, polymorphic=False)
         return None
 
 

@@ -33,9 +33,9 @@ type :: t
   integer(k) :: field
 end type
 integer, intent(in) :: a(3), b(3)
-type(t) :: inner
+type(t) :: inner(1)
 call run(a,outer%field)
-call run(b,inner%field)
+call run(b,inner(1)%field)
 end subroutine
 end subroutine
 end module

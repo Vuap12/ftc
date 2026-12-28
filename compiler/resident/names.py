@@ -353,6 +353,12 @@ class DerivedType(NamedTuple):
 
     definition: Base
 
+    def find_component(self, name: str) -> Declaration | None:
+        """Include the implicit scalar component named for the parent."""
+        if name == self.parent:
+            return Declaration(f"type({name})", "", None, initialized=False)
+        return self.components.get(name)
+
     @property
     def scope(self) -> Base | None:
         """Scope in which the type names its parent and component kinds."""
@@ -1441,9 +1447,9 @@ class VisibleNames:
             name, lambda offer: offer.types, type_name=True
         )
 
-    def find_component_owner(
+    def _find_component(
         self, module: str | None, type_name: str | None, name: str
-    ) -> Meaning[DerivedType] | None:
+    ) -> tuple[Meaning[DerivedType], Declaration] | None:
         """
         Find the type that declares the component ``name``.
 
@@ -1453,23 +1459,25 @@ class VisibleNames:
         extends.
         """
         for owner in self._list_type_chain(module, type_name):
-            if name in owner.value.components:
-                return owner
+            component = owner.value.find_component(name)
+            if component is not None:
+                return owner, component
         return None
 
     def select_component(
         self, type_spec: str, name: str
     ) -> tuple[Declaration, VisibleNames] | None:
         """Read a component and enter the scope that defines its type."""
-        owner = self.find_component_owner(
+        found = self._find_component(
             None, read_derived_type_name(type_spec), name
         )
-        if owner is None:
+        if found is None:
             return None
+        owner, component = found
         scope = owner.value.scope
         if scope is None:
             return None
-        return owner.value.components[name], self.enter(scope)
+        return component, self.enter(scope)
 
     def find_visible_module_variable(self, name: str) -> Entity | None:
         """Find a visible module variable, including names brought by BLOCKs."""
@@ -2185,14 +2193,15 @@ class Names(VisibleNames):
             if found is None:
                 return None
 
-            owner = self.find_component_owner(
+            selected = self._find_component(
                 found.module,
                 read_derived_type_name(found.declaration.dtype),
                 name,
             )
-            if owner is None:
+            if selected is None:
                 return None
-            found = Located(owner.module, owner.value.components[name])
+            owner, component = selected
+            found = Located(owner.module, component)
         return found
 
     def has_trivial_finalization(self, declared: Declaration) -> bool:

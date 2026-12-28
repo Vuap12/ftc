@@ -2556,27 +2556,20 @@ def _read_reference_type(
     declared = found.declaration
     lookup = scopes.names.look_at(at)
     owner = lookup.enter_declaration(found.origin)
-    rank = _read_rank(declared)
-    if kind == "Part_Ref":
-        rank = _read_selected_rank(operand, rank, scopes)
-    elif kind == "Data_Ref":
-        *parents, last = list_path_parts(operand)
-        if any(kind_of(part) != "Name" for part in parents):
-            return None
-        for place, name in enumerate(path[1:], start=2):
-            component = owner.select_component(declared.dtype, name)
-            if component is None or rank is None:
+    rank = 0
+    for place, part in enumerate(list_path_parts(operand)):
+        if place:
+            component = owner.select_component(declared.dtype, path[place])
+            if component is None:
                 return None
             declared, owner = component
-            component_rank = _read_rank(declared)
-            if place == len(path) and kind_of(last) == "Part_Ref":
-                component_rank = _read_selected_rank(
-                    last, component_rank, scopes
-                )
-            if component_rank is None:
-                return None
-            rank += component_rank
-    return None if rank is None else _ReferenceType(declared.dtype, rank, owner)
+        axes = _read_rank(declared)
+        if kind_of(part) == "Part_Ref":
+            axes = _read_selected_rank(part, axes, scopes)
+        if axes is None:
+            return None
+        rank += axes
+    return _ReferenceType(declared.dtype, rank, owner)
 
 
 def _read_intrinsic_result(
@@ -2821,9 +2814,14 @@ def _read_known_type(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
     """Read the type and rank of an actual argument where known."""
-    if kind_of(value) == "Array_Constructor":
+    if kind_of(value) in {"Array_Constructor", "Ac_Implied_Do"}:
         # Without a Type spec all elements have the same type and kind.
-        for item in list_constructor_values(value):
+        items = (
+            list_constructor_values(value)
+            if kind_of(value) == "Array_Constructor"
+            else list_children(require_part(value, "Ac_Value_List"))
+        )
+        for item in items:
             if kind_of(item) == "Ac_Spec":
                 spec = find_part(item, "Intrinsic_Type_Spec")
                 if spec is None:
@@ -2832,6 +2830,11 @@ def _read_known_type(
                     str(spec), scopes.names.look_at(at)
                 )
                 return _ActualType(1, intrinsic)
+            # A subscript can change the rank but not the element kind.
+            if kind_of(item) == "Part_Ref" and scopes.is_array(
+                [get_reference_name(item)], at
+            ):
+                item = get_designator(item)
             element = _read_actual_type(item, at, scopes)
             if element is not None and element.intrinsic is not None:
                 return element._replace(rank=1)
