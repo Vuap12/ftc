@@ -1189,24 +1189,6 @@ def read_implicit_types(statement: Base) -> dict[str, str] | None:
     return types
 
 
-def find_result_type(header: Base) -> str | None:
-    """
-    Find the type that the prefix of a FUNCTION statement gives its result.
-
-    ``REAL(KIND = 8)`` for ``pure real(8) function f(x)``. Returns None for
-    one without a type and for a SUBROUTINE statement.
-    """
-    prefix = get_header_prefix(header)
-    return next(
-        (
-            str(spec)
-            for spec in (prefix, *list_children(prefix))
-            if kind_of(spec) in {"Intrinsic_Type_Spec", "Declaration_Type_Spec"}
-        ),
-        None,
-    )
-
-
 def find_dimension(attributes: NodeOrSequence | None) -> Base | None:
     """Find a DIMENSION attribute of a declaration or component definition."""
     return next(
@@ -2010,6 +1992,23 @@ def get_header_prefix(header: Base) -> Base | None:
     ``pure elemental`` of ``pure elemental function f(x)``; None without them.
     """
     return header.items[0]
+
+
+def find_result_type_spec(header: Base) -> Base | None:
+    """
+    Find the **Type spec** that a FUNCTION statement gives its result.
+
+    ``REAL(KIND = 8)`` for ``pure real(8) function f(x)``. Returns None for
+    one without a type and for a SUBROUTINE statement.
+    """
+    return next(
+        (
+            item
+            for item in list_children(get_header_prefix(header))
+            if kind_of(item) in {"Intrinsic_Type_Spec", "Declaration_Type_Spec"}
+        ),
+        None,
+    )
 
 
 def list_prefix_specs(header: Base) -> set[str]:

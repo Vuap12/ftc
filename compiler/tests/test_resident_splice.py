@@ -4,6 +4,7 @@ import json
 import subprocess
 from hashlib import sha256
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
@@ -681,44 +682,86 @@ def test_interface_body_agrees_with_routine_it_describes(tmp_path, text):
     check_syntax(tmp_path, {"m.f90": changed})
 
 
-# Pairs of declarations that give ``a`` and ``n`` the same types: those of an
-# interface and those of the routine passed.
+class SameTypes(NamedTuple):
+    """
+    Declarations that give ``a`` and ``n`` the same types in an interface and
+    in the routine passed, and how many get TARGET.
+    """
+
+    described: str
+    defined: str
+    targets: int = 2
+
+
 SAME_TYPES = {
-    "DOUBLE PRECISION": (
+    "DOUBLE PRECISION": SameTypes(
         "real(8), intent(in) :: a(:)\ninteger, intent(in) :: n",
         "double precision, intent(in) :: a(:)\ninteger, intent(in) :: n",
     ),
-    "DOUBLE PRECISION in one word": (
+    "DOUBLE PRECISION in one word": SameTypes(
         "doubleprecision, intent(in) :: a(:)\ninteger, intent(in) :: n",
         "real(8), intent(in) :: a(:)\ninteger, intent(in) :: n",
     ),
+    "BYTE": SameTypes(
+        "byte, intent(in) :: a(:)\ninteger, intent(in) :: n",
+        "integer(1), intent(in) :: a(:)\ninteger, intent(in) :: n",
+    ),
     # An interface body does not take IMPLICIT NONE from its module.
-    "default implicit types": (
+    "default implicit types": SameTypes(
         "dimension a(:)\nintent(in) a, n",
         "real, intent(in) :: a(:)\ninteger, intent(in) :: n",
     ),
-    "IMPLICIT statement": (
+    "IMPLICIT statement": SameTypes(
         "real(8), intent(in) :: a(:)\ninteger, intent(in) :: n",
         "implicit double precision (a-c, x), integer (n)\n"
         "intent(in) a, n\ndimension a(:)",
     ),
-    "implicit type without TARGET": (
+    "implicit type without TARGET": SameTypes(
         "complex, intent(in) :: a(:)\ninteger, intent(in) :: n",
         "implicit complex (a), integer (n)\ndimension a(:)\nintent(in) a, n",
+        targets=0,
     ),
 }
 
 
-@pytest.mark.parametrize(
-    ("described", "defined"), SAME_TYPES.values(), ids=SAME_TYPES
-)
+@pytest.mark.parametrize("types", SAME_TYPES.values(), ids=SAME_TYPES)
 def test_callback_agrees_with_interface_that_gives_types_differently(
-    tmp_path, described, defined
+    tmp_path, types
 ):
-    text = write_callback_module(write_interface("work_i", described), defined)
+    text = write_callback_module(
+        write_interface("work_i", types.described), types.defined
+    )
     changed = make_arrays_addressable(text)
-    assert changed.count("TARGET") == (0 if "complex" in text else 2)
+    assert changed.count("TARGET") == types.targets
     assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        "function g(a)\nreal, allocatable :: g(:)",
+        "function g(a)\ndouble precision g\nallocatable g(:)",
+        "function g(a)\nallocatable g(:)",
+        "real(8) function g(a)\nallocatable g(:)",
+        "function g(a) result(r)\nreal, allocatable :: r(:)",
+    ],
+    ids=["inline", "statement", "implicit type", "type in header", "RESULT"],
+)
+def test_result_in_interface_body_is_left_alone(tmp_path, function):
+    text = dedent("""\
+        module m
+        interface
+        {function}
+        integer, intent(in) :: a(:)
+        end function
+        end interface
+        end module
+        """).format(function=function)
+    changed = make_arrays_addressable(text)
+    assert changed == text.replace(
+        "integer, intent(in) :: a(:)", "INTEGER, INTENT(IN), TARGET :: a(:)"
+    )
     check_syntax(tmp_path, {"m.f90": changed})
 
 

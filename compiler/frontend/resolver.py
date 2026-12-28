@@ -445,7 +445,10 @@ def _list_header_names(node: Base) -> Iterator[str]:
 
 
 def list_specification_statements(node: Base) -> Iterator[Base]:
-    """List the statements of a scope's specification part."""
+    """
+    List the statements of a scope's specification part, with those that the
+    parser holds in an ``Implicit_Part`` one by one.
+    """
     for statement in list_children(find_part(node, "Specification_Part")):
         # The parser holds PARAMETER, DATA and ENTRY statements among the
         # IMPLICIT ones where they come first.
