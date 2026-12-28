@@ -27,6 +27,9 @@ WORK = WORK_SOURCE.read_text()
 MAIN_SOURCE = RESIDENT / "stays/work/main.f90"
 MAIN = MAIN_SOURCE.read_text()
 
+# The same program without its PROGRAM statement.
+UNNAMED_MAIN = MAIN.removeprefix("program main\n")
+
 
 def test_directives_identify_routines_opening_stay():
     stays = find_stay_holders(
@@ -92,18 +95,20 @@ def test_host_code_of_caller_runs_in_stay_its_callee_opened(tmp_path):
 
 @pytest.mark.parametrize("together", [False, True], ids=["apart", "together"])
 def test_host_code_of_unnamed_main_program_runs_in_stay(tmp_path, together):
-    unnamed = MAIN.removeprefix("program main\n")
     texts = (
-        {"all.f90": WORK + unnamed}
+        {"all.f90": WORK + UNNAMED_MAIN}
         if together
-        else {"work.f90": WORK, "main.f90": unnamed}
+        else {"work.f90": WORK, "main.f90": UNNAMED_MAIN}
     )
     prepared, _ = prepare_sources(tmp_path, texts, ("work::scale",))
     (finding,) = [
         item for item in prepared["audit"] if item["text"].startswith("x(1")
     ]
-    assert finding["routine"].startswith("$program::")
-    assert (finding["access"], finding["arrays"]) == ("arrays", ["x"])
+    assert (finding["routine"], finding["access"], finding["arrays"]) == (
+        "$program::fort_main_1",
+        "arrays",
+        ["x"],
+    )
 
 
 def test_stay_needs_name_of_main_program_that_begins_with_include_line(
@@ -167,7 +172,7 @@ def test_host_code_outside_every_stay_is_not_looked_at(tmp_path):
 @pytest.mark.cuda
 @pytest.mark.parametrize(
     "main",
-    [MAIN_SOURCE, MAIN.removeprefix("program main\n")],
+    [MAIN_SOURCE, UNNAMED_MAIN],
     ids=["named", "unnamed"],
 )
 def test_host_code_in_stay_opened_by_callee_sees_and_leaves_newest_values(

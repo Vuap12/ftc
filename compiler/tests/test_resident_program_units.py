@@ -7,6 +7,7 @@ import pytest
 
 from compiler.resident.configure import configure_sources
 from compiler.resident.reductions import lower_reductions
+from compiler.resident.routines import find_unnamed_program
 from compiler.scopes.resident_entries import export_resident_entries
 from compiler.tests.resident_application_support import (
     RELAX,
@@ -130,36 +131,40 @@ def test_main_program_with_its_time_loop_is_prepared(tmp_path):
     assert "ALLOCATABLE, TARGET :: u" in text
 
 
+def _configure_texts(directory, *texts):
+    """Preprocess source texts without the empty lines that begin the copies."""
+    sources = [
+        directory / f"source{number}.f90" for number in range(len(texts))
+    ]
+    for source, text in zip(sources, texts, strict=True):
+        source.write_text(text)
+    record = configure_sources(
+        sources, [], directory / "configured", fortran=require_fortran()
+    )
+    configured = [
+        Path(item["prepared"]["path"]).read_text().lstrip("\n")
+        for item in record["sources"]
+    ]
+    return configured, record
+
+
 def test_unnamed_main_programs_get_names_that_no_source_uses(tmp_path):
     module = dedent("""\
         module m
         integer :: fort_main_1
-        end module
+        end module ! m
         """)
     program = dedent("""\
         ! Print a number.
         use m
         print *, 1; end
         """)
-    first, second = tmp_path / "first.f90", tmp_path / "second.f90"
-    first.write_text(module + program)
-    second.write_text(program)
-    record = configure_sources(
-        [first, second],
-        [],
-        tmp_path / "configured",
-        fortran=require_fortran(),
-    )
-    # The preprocessor begins with empty lines.
-    texts = [
-        Path(item["prepared"]["path"]).read_text().lstrip("\n")
-        for item in record["sources"]
-    ]
+    texts, record = _configure_texts(tmp_path, module + program, program)
     assert texts == [
         before
         + dedent("""\
-            ! Print a number.
             program {name}
+            ! Print a number.
             use m
             print *, 1
             end
@@ -169,7 +174,40 @@ def test_unnamed_main_programs_get_names_that_no_source_uses(tmp_path):
 
     # The statement comes from the line it stands before.
     places = record["sources"][1]["line_map"][-5:]
-    assert [place.line for place in places] == [1, 2, 2, 3, 3]
+    assert [place.line for place in places] == [1, 1, 2, 3, 3]
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        "!$ use omp_lib\nimplicit none\n",
+        "!$omp parallel\nprint *, 1\n!$omp end parallel\n",
+        "!$fort enter\nprint *, 1\n!$fort leave\n",
+        "      print *, 1\n",
+    ],
+    ids=["conditional line", "OpenMP", "residency", "indented"],
+)
+def test_program_statement_stands_before_first_line_of_program(
+    tmp_path, opening
+):
+    (text,), _ = _configure_texts(tmp_path, opening + "end\n")
+    indent = " " * (len(opening) - len(opening.lstrip()))
+    assert text == f"{indent}program fort_main_1\n{opening}end\n"
+
+
+@pytest.mark.parametrize("prefix", ["", "!$ "], ids=["plain", "conditional"])
+def test_program_that_begins_with_include_line_stays_unnamed(tmp_path, prefix):
+    # The included file may hold whole units, which end before the program.
+    text = f"{prefix}include 'units.inc'\nprint *, 1\nend\n"
+    assert _configure_texts(tmp_path, text)[0] == [text]
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["end", "10 END PROGRAM ! done", "end pro&\n&gram", "print *, 1; &\n& end"],
+)
+def test_unnamed_main_program_is_found_by_any_end(ending):
+    assert find_unnamed_program("print *, 2\n" + ending + "\n") is not None
 
 
 def test_call_in_main_program_finds_its_routine(tmp_path):
