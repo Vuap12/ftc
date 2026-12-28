@@ -16,6 +16,7 @@ def prepare_step(
     routines="",
     before_loop="",
     update_b=False,
+    bindings="",
     component="real(8), allocatable :: c(:)",
 ):
     """Prepare an Entry that changes the array before the host statement."""
@@ -25,6 +26,7 @@ def prepare_step(
         real(8), allocatable :: a(:), b(:)
         type holder
           {component}
+          {bindings}
         end type
         type outer_t
           type(holder) :: in
@@ -406,23 +408,38 @@ def write_assignment_interface(name):
 
 
 @pytest.mark.parametrize(
-    ("rhs", "dtype", "value"),
+    ("rhs", "dtype", "value", "access"),
     [
-        ("other", "type(holder)", "r%c"),
-        ("other", "class(holder)", "r%c"),
-        ("make([1, 2])", "type(holder), dimension(:)", "r(1)%c"),
-        ("3", "integer", "r"),
+        ("other", "type(holder)", "r%c", take("l%c")),
+        ("other", "class(holder)", "r%c", take("l%c")),
+        (
+            "make([1, 2])",
+            "type(holder), dimension(:)",
+            "r(1)%c",
+            "resident%publish()",
+        ),
+        ("3", "integer", "r", take("l%c")),
+        ("int(b(1))", "integer", "r", take("l%c")),
+        ("size(b)", "integer", "r", take("l%c")),
     ],
 )
 @pytest.mark.parametrize("explicit_call", [False, True])
+@pytest.mark.parametrize("type_bound", [False, True])
 def test_defined_assignment_leaves_access_to_callee(
-    tmp_path, rhs, dtype, value, explicit_call
+    tmp_path, rhs, dtype, value, access, explicit_call, type_bound
 ):
     statement = f"call add_to(obj, {rhs})" if explicit_call else f"obj = {rhs}"
     interface = write_assignment_interface("add_to")
+    bindings = ""
+    if type_bound:
+        interface = ""
+        bindings = dedent("""\
+            contains
+            procedure :: add_to
+            generic :: assignment(=) => add_to""")
     add_to = dedent(f"""\
         subroutine add_to(l, r)
-          type(holder), intent(inout) :: l
+          {"class" if type_bound else "type"}(holder), intent(inout) :: l
           {dtype}, intent(in) :: r
           l%c = l%c + {value}
         end subroutine
@@ -433,13 +450,16 @@ def test_defined_assignment_leaves_access_to_callee(
         end function""")
     host = extract_host_code(
         prepare_step(
-            tmp_path, statement, array="obj%c", extra=interface, routines=add_to
+            tmp_path,
+            statement,
+            array="obj%c",
+            extra=interface,
+            bindings=bindings,
+            routines=add_to,
         )
     )
     caller, callee = host.split("subroutineadd_to(l,r)")
     assert "resident%" not in caller
-    # Reading an array of holders in add_to publishes all kept values.
-    access = "resident%publish()" if "dimension" in dtype else take("l%c")
     assert callee.index(access) < callee.index(f"l%c=l%c+{value}")
 
 
@@ -552,18 +572,17 @@ def test_assignment_from_array_overload_leaves_scalar_replacement(
 
 
 @pytest.mark.parametrize(
-    ("declaration", "inquiry"),
+    ("declaration", "inquiry", "argument"),
     [
-        ("real(8) :: work(int(obj%c(1)))", "size(work)"),
-        ("real(8) :: work(getsize())", "size(work)"),
-        ("character(len=int(obj%c(1)),kind=1) :: work", "len(work)"),
-        ("real(8) :: x(int(obj%c(1)):*)", "lbound(x,1)"),
+        ("real(8) :: work(int(obj%c(1)))", "size(work)", ""),
+        ("real(8) :: work(getsize())", "size(work)", ""),
+        ("character(len=int(obj%c(1)),kind=1) :: work", "len(work)", ""),
+        ("real(8) :: x(int(obj%c(1)):*)", "lbound(x,1)", "x"),
     ],
 )
 def test_function_reads_module_component_in_bound(
-    tmp_path, declaration, inquiry
+    tmp_path, declaration, inquiry, argument
 ):
-    argument = "x" if inquiry.startswith("lbound") else ""
     made = dedent(f"""\
         pure integer function getsize()
           getsize = int(obj%c(1))
@@ -579,3 +598,74 @@ def test_function_reads_module_component_in_bound(
     )
     assert release("obj%c") not in host
     assert host.index(take("obj%c")) < host.index("obj=made(")
+
+
+@pytest.mark.parametrize("extent", ["other + 1", "getcount(other, 1)"])
+def test_bound_calls_operator_reading_old_values(tmp_path, extent):
+    interface = dedent("""\
+        interface operator(+)
+          module procedure getcount
+        end interface""")
+    routines = dedent(f"""\
+        pure integer function getcount(x, i)
+          type(holder), intent(in) :: x
+          integer, intent(in) :: i
+          getcount = int(obj%c(1)) + i
+        end function
+        function made() result(to)
+          type(holder) :: to
+          real(8) :: work({extent})
+          to%c = [real(size(work), 8)]
+        end function""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            "obj = made()",
+            array="obj%c",
+            extra=interface,
+            routines=routines,
+        )
+    )
+    assert release("obj%c") not in host
+    assert host.index(take("obj%c")) < host.index("obj=made(")
+
+
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("rhs", ["values", "make()", "other"])
+def test_array_operand_of_defined_assignment(tmp_path, rhs, separate):
+    declaration = "integer :: values(2)"
+    if separate:
+        declaration = dedent("""\
+            integer :: values
+            dimension :: values(2)""")
+    routines = dedent(f"""\
+        subroutine add_to(l, r)
+          type(holder), intent(inout) :: l
+          integer, intent(in) :: r(:)
+          l%c = l%c + r(1)
+        end subroutine
+        function make() result(values)
+          {declaration}
+          values = [3, 4]
+        end function""")
+    assign = dedent(f"""\
+        subroutine assign()
+          {declaration}
+          obj = {rhs}
+        end subroutine""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            "call assign()",
+            array="obj%c",
+            extra=write_assignment_interface("add_to"),
+            routines=assign + "\n" + routines,
+        )
+    )
+    _, body = host.split("subroutineassign()")
+    caller, callee = body.split("subroutineadd_to(l,r)")
+    if rhs == "other":
+        assert caller.index(release("obj%c")) < caller.index("obj=other")
+    else:
+        assert "resident%" not in caller
+        assert callee.index(take("l%c")) < callee.index("l%c=l%c+r(1)")

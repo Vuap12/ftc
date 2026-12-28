@@ -56,6 +56,7 @@ from compiler.frontend.syntax import (
     get_actual_value,
     get_assignment_target,
     get_assignment_value,
+    get_designator,
     get_namelist_group,
     get_result_name,
     get_specifier,
@@ -70,10 +71,12 @@ from compiler.frontend.syntax import (
     unwrap_substring,
 )
 from compiler.ir import CompilationError
+from compiler.ir.intrinsics import INTRINSICS
 from compiler.resident.callees import (
     INTRINSIC,
     INTRINSIC_ROUTINES,
     Callee,
+    means_intrinsic,
 )
 from compiler.resident.names import Variable
 from compiler.scopes.associate_names import (
@@ -720,23 +723,21 @@ class _ArrayUses:
         return find_operand_type(self.analysis, scope, value)
 
     def _matches_assignment(
-        self, routine: str, operands: Sequence[Base]
+        self, routine: str, operands: Sequence[OriginalActualType | None]
     ) -> bool | None:
         """Match both operands, leaving uncertain overloads undecided."""
         callee = find_routine(self.analysis, routine)
         if callee is None or len(callee.arguments) != 2:
             return None
 
-        for value, dummy in bind_actuals(callee, operands):
-            actual = self._find_operand_type(value)
+        for actual, name in zip(operands, callee.arguments, strict=True):
+            dummy = callee.scope.bindings.get(name)
             if dummy is None or actual is None:
                 return None
 
             expected = find_operand_type(self.analysis, callee.scope, dummy)
             if expected is None:
                 return None
-            if has_separate_shape(callee.scope, dummy.name):
-                return None if actual.rank else False
             if actual.rank != expected.rank:
                 return False
             if actual.schema is not None and expected.schema is not None:
@@ -750,6 +751,23 @@ class _ArrayUses:
                 return False
         return True
 
+    def _has_intrinsic_result(self, value: Base) -> bool:
+        """Tell whether the value must be of intrinsic type."""
+        value = unwrap_parentheses(value)
+        if kind_of(value) != "Intrinsic_Function_Reference":
+            return False
+        name = str(get_designator(value)).lower()
+        # MERGE can return a derived type.
+        return (
+            name in INTRINSICS
+            and name != "merge"
+            and means_intrinsic(
+                name,
+                value,
+                self.facts.get_call_model().scopes[self.routine.qualified],
+            )
+        )
+
     def _note_call(self, site: CallSite) -> None:
         """Note the effects of every possible target, including unknown ones."""
         call = site.call
@@ -758,11 +776,15 @@ class _ArrayUses:
             target = get_assignment_target(site.node)
             if self.list_held_arrays(target):
                 operands = list_operands(site.node)
+                types = [self._find_operand_type(value) for value in operands]
                 matches = {
-                    item: self._matches_assignment(item.routine, operands)
+                    item: self._matches_assignment(item.routine, types)
                     for item in found.routines
                 }
-                if True in matches.values():
+                if True in matches.values() or (
+                    None in matches.values()
+                    and self._has_intrinsic_result(operands[1])
+                ):
                     self.defined_assignment_targets.add(id(target))
                     # Both operands are explicit even for a type-bound
                     # assignment with PASS.

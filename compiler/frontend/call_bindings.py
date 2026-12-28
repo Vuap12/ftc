@@ -10,7 +10,7 @@ claim physical transfer coordinates without a runtime descriptor proof.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 
 from fparser.two.utils import Base
@@ -703,9 +703,10 @@ def find_operand_type(
     """
     types = _OriginalTypes(analysis, scope)
     try:
-        if isinstance(operand, Binding):
-            return types.read_declared_type(operand, components=True)
-        if kind_of(operand) in {"Part_Ref", "Structure_Constructor"}:
+        if not isinstance(operand, Binding) and kind_of(operand) in {
+            "Part_Ref",
+            "Structure_Constructor",
+        }:
             name = get_reference_name(operand)
             if analysis._find_binding(scope, name) is None:
                 schema = types.resolve(scope, name)
@@ -713,19 +714,46 @@ def find_operand_type(
                     return OriginalActualType(
                         f"type({name})", None, 0, schema=schema
                     )
-        return types.read_actual_type(scope, operand)
+        typed = (
+            types.read_declared_type(operand, components=True)
+            if isinstance(operand, Binding)
+            else types.read_actual_type(scope, operand)
+        )
     except CompilationError:
         return None
+
+    # A binding records the rank in the type declaration. DIMENSION may
+    # supply it elsewhere, including for a function result or a dummy.
+    binding = typed.binding
+    if binding is None or binding.declaring_scope is None:
+        return typed
+    shape = _find_separate_shape(binding.declaring_scope, binding.name)
+    if shape is None:
+        return typed
+    if not isinstance(operand, Binding) and kind_of(operand) != "Name":
+        return None
+    rank = (
+        len(list_children(shape.items[0])) + 1
+        if kind_of(shape) == "Assumed_Size_Spec"
+        else len(list_children(shape))
+    )
+    return replace(typed, rank=rank)
+
+
+def _find_separate_shape(scope: Scope, name: str) -> Base | None:
+    """Find bounds supplied outside the type declaration."""
+    spec = find_part(scope.node, "Specification_Part")
+    for statement in list_children(spec):
+        if kind_of(statement) in SHAPING:
+            shape = get_array_specs(statement).get(name)
+            if shape is not None:
+                return shape
+    return None
 
 
 def has_separate_shape(scope: Scope, name: str) -> bool:
     """Tell whether a separate statement supplies array bounds."""
-    spec = find_part(scope.node, "Specification_Part")
-    return any(
-        kind_of(statement) in SHAPING
-        and get_array_specs(statement).get(name) is not None
-        for statement in list_children(spec)
-    )
+    return _find_separate_shape(scope, name) is not None
 
 
 def matches_generic_arguments(

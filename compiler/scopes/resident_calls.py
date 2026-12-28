@@ -480,7 +480,7 @@ def _list_calls(facts: ExportFacts, name: str, node: Base) -> list[CallSite]:
     calls: list[Call] = []
     if kind == "Call_Stmt" or calls_function(node, node, scopes):
         calls.extend(list_calls(node, scopes, model.routines))
-    if kind.endswith("_Stmt"):
+    if kind.endswith("_Stmt") or kind in SPECIFICATION_EXPRESSIONS:
         calls.extend(
             list_hidden_calls(
                 node, [node], scopes, model.routines, operations_only=True
