@@ -28,30 +28,7 @@ from compiler.tests.resident_application_support import (
 )
 from compiler.tests.source_paths import RESIDENT
 
-SOURCE = dedent("""\
-    module grid
-    integer :: nx
-    real(8) :: dx
-    end module
-    module fields
-    use grid
-    contains
-    subroutine step(a,b)
-    real(8),intent(inout)::a(-1:),b(-1:)
-    integer::i
-    do i=1,nx
-    a(i)=a(i)+dx
-    enddo
-    end subroutine
-    subroutine carried(b)
-    real(8),intent(inout)::b(-1:)
-    integer::i
-    do i=2,nx
-    b(i)=b(i-1)+1
-    enddo
-    end subroutine
-    end module
-    """)
+SOURCE = RESIDENT / "entry_compilation/fields.f90"
 
 
 def export(tmp_path, routines=("fields::step", "fields::carried")):
@@ -60,10 +37,8 @@ def export(tmp_path, routines=("fields::step", "fields::carried")):
 
     Nothing of it may be rejected.
     """
-    source = tmp_path / "input.f90"
-    source.write_text(SOURCE)
     result = export_resident_entries(
-        [source], list(routines), tmp_path / "exported"
+        [SOURCE], list(routines), tmp_path / "exported"
     )
     assert not result["rejected"]
     return result
@@ -386,30 +361,12 @@ def test_helper_whose_array_argument_has_lower_bound_is_copied_from_position_one
     assert "require element references" in rejection["reason"]
 
 
-BOUNDED = dedent("""\
-    module m
-    contains
-    subroutine s(a, n)
-    real(8), intent(inout) :: a(:,:,:)
-    integer, intent(in) :: n(3)
-    integer :: i, j, k
-    do k = 1, n(3)
-      do j = 1, n(2)
-        do i = 1, n(1)
-          a(i,j,k) = a(i,j,k) + 1
-        end do
-      end do
-    end do
-    end subroutine
-    end module
-    """)
+BOUNDED = RESIDENT / "entry_compilation/bounded.f90"
 
 
 def test_element_that_bounds_loop_is_passed_as_scalar(tmp_path):
-    source = tmp_path / "bounded.f90"
-    source.write_text(BOUNDED)
     exported = export_resident_entries(
-        [source], ["m::s"], tmp_path / "exported"
+        [BOUNDED], ["m::s"], tmp_path / "exported"
     )
     assert not exported["rejected"]
     (entry,) = exported["entries"]
@@ -430,44 +387,20 @@ def test_element_that_bounds_loop_is_passed_as_scalar(tmp_path):
 
     # The routine's tree is as it was: a second export finds the same
     # elements.
-    (again,) = export_resident_entries([source], ["m::s"], tmp_path / "again")[
+    (again,) = export_resident_entries([BOUNDED], ["m::s"], tmp_path / "again")[
         "entries"
     ]
     assert again["spelled"] == entry["spelled"]
 
 
-CONSTANTS = dedent("""\
-    module sgs
-    implicit none
-    integer, parameter :: knd = 8
-    contains
-    subroutine model(a, b)
-    real(knd), intent(in) :: a(:)
-    real(knd), intent(out) :: b(:)
-    integer :: i
-    do i = 1, size(a)
-      call third(b(i), a(i))
-    end do
-    end subroutine
-    pure subroutine third(s, x)
-    real(knd), intent(out) :: s
-    real(knd), intent(in) :: x
-    integer, parameter :: wide = 8
-    real(wide), parameter :: pi_s = acos(-1._wide)
-    real(wide), parameter :: third_pi = pi_s / 3
-    s = real(cos(third_pi + x) + pi_s, knd)
-    end subroutine
-    end module
-    """)
+CONSTANTS = RESIDENT / "entry_compilation/constants.f90"
 
 
 def test_named_constant_of_called_routine_is_evaluated_at_entry_call(
     tmp_path,
 ):
-    source = tmp_path / "sgs.f90"
-    source.write_text(CONSTANTS)
     exported = export_resident_entries(
-        [source], ["sgs::model"], tmp_path / "exported"
+        [CONSTANTS], ["sgs::model"], tmp_path / "exported"
     )
     assert not exported["rejected"]
     (entry,) = exported["entries"]
@@ -492,7 +425,7 @@ def test_named_constant_of_called_routine_is_evaluated_at_entry_call(
     # nest on the host.
     shadowed = tmp_path / "shadowed.f90"
     shadowed.write_text(
-        CONSTANTS.replace(
+        CONSTANTS.read_text().replace(
             "integer :: i\n",
             dedent("""\
                 integer :: i
@@ -507,38 +440,12 @@ def test_named_constant_of_called_routine_is_evaluated_at_entry_call(
     assert "not surely intrinsic" in rejection["reason"]
 
 
-BRANCHES = dedent("""\
-    module sgs
-    implicit none
-    integer, parameter :: knd = 8
-    contains
-    subroutine model(visc, strain, n, m)
-    integer, intent(in) :: n, m
-    real(knd), intent(inout) :: visc(n, m)
-    real(knd), intent(in) :: strain(n, m)
-    real(knd) :: d
-    integer :: i, j
-    do j = 1, m  !$fort private(i, j, d)
-      do i = 1, n
-        if (strain(i, j) > 0) then
-          d = strain(i, j) ** 2
-          d = max(1._knd, d)
-        else
-          d = 0
-        end if
-        visc(i, j) = visc(i, j) + d
-      end do
-    end do
-    end subroutine
-    end module
-    """)
+BRANCHES = RESIDENT / "entry_compilation/branches.f90"
 
 
 def test_private_scalar_that_every_branch_sets_needs_no_first_value(tmp_path):
-    source = tmp_path / "sgs.f90"
-    source.write_text(BRANCHES)
     exported = export_resident_entries(
-        [source], ["sgs::model"], tmp_path / "exported"
+        [BRANCHES], ["sgs::model"], tmp_path / "exported"
     )
     assert not exported["rejected"]
     (entry,) = exported["entries"]
@@ -563,7 +470,7 @@ def test_private_scalar_that_every_branch_sets_needs_no_first_value(tmp_path):
     # alone runs in parallel.
     partly = tmp_path / "partly.f90"
     partly.write_text(
-        BRANCHES.replace(
+        BRANCHES.read_text().replace(
             """\
     else
       d = 0
@@ -597,7 +504,7 @@ def test_scalar_that_one_loop_makes_private_keeps_value_another_loop_leaves(
     # iteration left there.
     source = tmp_path / "sgs.f90"
     source.write_text(
-        BRANCHES.replace(
+        BRANCHES.read_text().replace(
             "end do\nend subroutine",
             """end do
 do j = 1, m
@@ -957,31 +864,7 @@ def test_selection_and_export_follow_defined_operator(tmp_path):
 
 
 def test_selection_and_export_follow_block_local_binding(tmp_path):
-    source = tmp_path / "work.f90"
-    source.write_text(
-        dedent("""\
-        module work
-          integer :: a(6)
-        contains
-          subroutine touch()
-            integer :: i
-            do i = 1, size(a)
-              a(i) = a(i) + 1
-            end do
-          end subroutine
-          subroutine step()
-            block
-              type box
-              contains
-                procedure, nopass :: foo => touch
-              end type
-              type(box) :: obj
-              call obj%foo()
-            end block
-          end subroutine
-        end module
-        """)
-    )
+    source = RESIDENT / "entry_compilation/block_binding.f90"
     result, _ = prepare_sources(tmp_path, (source,), (), reach=("work::step",))
     assert result["selection"]["entries"] == 1
     export = export_resident_entries(
@@ -991,32 +874,7 @@ def test_selection_and_export_follow_block_local_binding(tmp_path):
 
 
 def test_separate_dimension_keeps_array_specific_reachable(tmp_path):
-    source = tmp_path / "work.f90"
-    source.write_text(
-        dedent("""\
-        module work
-          integer :: a(10)
-          interface run
-            module procedure scalar, vector
-          end interface
-        contains
-          subroutine scalar(x, y)
-            integer :: x, y
-          end subroutine
-          subroutine vector(x)
-            integer :: x(:), i
-            do i = 1, size(a)
-              a(i) = x(i)
-            end do
-          end subroutine
-          subroutine step()
-            integer :: x
-            dimension x(10)
-            call run(x)
-          end subroutine
-        end module
-        """)
-    )
+    source = RESIDENT / "entry_compilation/separate_dimension.f90"
     result, _ = prepare_sources(tmp_path, (source,), (), reach=("work::step",))
     assert result["selection"]["entries"] == 1
     export = export_resident_entries(
