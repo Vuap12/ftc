@@ -43,7 +43,6 @@ from compiler.frontend.syntax import (
     get_call_receiver,
     get_declared_binding,
     get_designator,
-    get_extended_type,
     get_generic_name,
     get_header_binding,
     get_initial_target,
@@ -65,10 +64,9 @@ from compiler.frontend.syntax import (
     list_reference_parts,
     list_written_in,
     parse_alone,
+    read_base_name,
     read_binding_label,
-    read_generic_binding,
     read_label,
-    read_specific_binding,
     require_part,
     unwrap_parentheses,
     walk_ancestors,
@@ -78,9 +76,9 @@ from compiler.frontend.uses import read_use_statement
 from compiler.resident.associations import Scopes, calls_function
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
+    DERIVED_TYPE,
     Entity,
     Modules,
-    Named,
     Names,
     Redefinitions,
     Variable,
@@ -105,6 +103,12 @@ from compiler.resident.routines import (
     read_header,
     read_routine_name,
     read_unit_name,
+)
+from compiler.resident.source_types import (
+    ObjectType,
+    SourceTypes,
+    TypeBinding,
+    read_source_types,
 )
 
 # The qualified name that stands for all **Outside code**.
@@ -142,6 +146,14 @@ _IMPLICIT_DERIVED = re.compile(r"(?:type|class)\(")
 
 # A line that includes a file: ``include 'grid.inc'``.
 _INCLUDE = re.compile(r"""(?im)^[ \t]*include[ \t]*['"]""")
+
+# A line that only OpenMP compiles, a comment here, and that may declare or
+# rename a type, a binding or a **Receiver**: ``!$ procedure :: fill``.
+# ``!$ use omp_lib`` is common and does not.
+_OPENMP_DECLARATION = re.compile(
+    r"(?im)^[ \t]*!\$[ \t]+(?:(?:include|type|class|procedure|generic|private"
+    r"|associate|select|block)\b|use\b(?![^\n]*\bomp_lib\b))"
+)
 
 # The operations of intrinsic operators, which a generic interface may give
 # a routine of its own.
@@ -241,10 +253,6 @@ _OPTIONAL = re.compile(r"\boptional\b")
 # The attributes that make two **Dummy arguments** of one type, kind and rank
 # distinguishable.
 _POINTER_OR_ALLOCATABLE = re.compile(r"\b(?:pointer|allocatable)\b")
-
-# The type spec of an object of a derived type, in normalized text, with the
-# name of the type: ``class(grid)``.
-_DERIVED = re.compile(r"(?:type|class)\((\w+)\)")
 
 # The statements that may run a routine of defined input or output.
 TRANSFERRING = frozenset({"Read_Stmt", "Write_Stmt", "Print_Stmt"})
@@ -594,7 +602,7 @@ def read_outside_call(code: OutsideCode, modules: Modules) -> OutsideCall:
     dummies = list_dummy_names(node)
     pointers: set[str] = set()
     for name, declaration in read_declarations(node).items():
-        derived = _DERIVED.fullmatch(normalize(declaration.dtype))
+        derived = DERIVED_TYPE.fullmatch(normalize(declaration.dtype))
         if derived is None or name not in dummies:
             continue
         chain = _list_interface_scopes(node, derived[1])
@@ -725,9 +733,12 @@ class SourceRoutines(NamedTuple):
     # bindings are **Outside code**.
     outside_types: bool = False
 
-    # The derived types of the sources that extend none that no source
-    # defines, by their lower-case names.
-    closed_types: frozenset[str] = frozenset()
+    # The derived types of the sources, by which a **Receiver** excludes
+    # bindings.
+    types: SourceTypes = SourceTypes()
+
+    # What each binding with a routine runs.
+    bound: Mapping[TypeBinding, Callees] = {}
 
     # The routines that the bindings of the types of the sources run, where
     # the type extends one that no source defines: **Outside code** may call
@@ -736,6 +747,10 @@ class SourceRoutines(NamedTuple):
 
     # Whether a source includes a file, which may define derived types.
     includes: bool = False
+
+    # Whether OpenMP may compile declarations that these texts do not show
+    # (see ``_OPENMP_DECLARATION``).
+    hides_declarations: bool = False
 
     # The routines that an application's description names **Outside code**,
     # by lower-case names or patterns such as ``mpi_*``.
@@ -816,6 +831,7 @@ def read_source_routines(
             if kind_of(statement) == "Use_Stmt"
         ),
         includes=any(_INCLUDE.search(text) for text in texts),
+        hides_declarations=any(map(_OPENMP_DECLARATION.search, texts)),
         outside_code=tuple(pattern.lower() for pattern in outside_code),
     )
     return _read_derived_types(
@@ -850,55 +866,42 @@ def _read_derived_types(
 
     ``unlimited`` tells whether a source declares ``class(*)``.
     """
-    bound: dict[str, list[Callees]] = {}
+    types = read_source_types(lookups)
+    bound = {
+        binding: _bind(
+            _resolve_name(
+                binding.syntax.routine, each.lookup, known, specific=True
+            ),
+            binding.syntax.attributes,
+            known,
+        )
+        for each in types
+        for binding in each.specifics.values()
+        if not binding.deferred
+    }
+    by_name: dict[str, list[Callees]] = {}
+    for binding, found in bound.items():
+        by_name.setdefault(binding.syntax.name, []).append(found)
+
     generic: dict[str, set[str]] = {}
     operators: dict[str, list[Callees]] = {}
     pointer_components: set[str] = set()
     pointer_targets: set[str] = set()
-
-    # Each derived type by its name: the type it extends, and the routines
-    # that its bindings run.
-    parents: dict[str, str | None] = {}
-    overrides: dict[str, set[str]] = {}
     finalizes = False
+
+    for each in types:
+        for name, listed in each.generics.items():
+            for spec in read_generic_specs(name) or {name}:
+                generic.setdefault(spec, set()).update(listed)
 
     for lookup in lookups:
         part = find_part(lookup.list_scopes()[0], "Specification_Part")
         for item in walk(part) if part is not None else ():
             kind = kind_of(item)
-            if kind == "Derived_Type_Def":
-                header = require_part(item, "Derived_Type_Stmt")
-                (name,) = list_declared_names(header)
-                parents[name] = get_extended_type(header)
-                for binding in walk(item):
-                    if kind_of(binding) == "Final_Binding":
-                        finalizes = True
-                    elif kind_of(binding) == "Specific_Binding":
-                        specific = read_specific_binding(binding)
-                        if "deferred" in specific.attributes:
-                            continue
-
-                        found = _bind(
-                            _resolve_name(
-                                specific.routine, lookup, known, specific=True
-                            ),
-                            specific.attributes,
-                            known,
-                        )
-                        bound.setdefault(specific.name, []).append(found)
-                        overrides.setdefault(name, set()).update(
-                            callee.routine for callee in found.routines
-                        )
-                    elif kind_of(binding) == "Generic_Binding":
-                        listed = read_generic_binding(binding)
-                        for spec in read_generic_specs(listed.spec) or {
-                            listed.spec.lower()
-                        }:
-                            generic.setdefault(spec, set()).update(
-                                listed.bindings
-                            )
-                    elif kind_of(binding) == "Proc_Component_Def_Stmt":
-                        pointer_components.update(list_declared_names(binding))
+            if kind == "Final_Binding":
+                finalizes = True
+            elif kind == "Proc_Component_Def_Stmt":
+                pointer_components.update(list_declared_names(item))
             elif kind == "Proc_Decl":
                 target = get_initial_target(item)
                 if kind_of(target) == "Name":
@@ -920,7 +923,7 @@ def _read_derived_types(
                         )
                     )
 
-    bindings = {name: join_callees(found) for name, found in bound.items()}
+    bindings = {name: join_callees(found) for name, found in by_name.items()}
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
         if read_generic_specs(name):
@@ -941,14 +944,13 @@ def _read_derived_types(
         pointer_targets=frozenset(pointer_targets),
         bindings=bindings,
         pointer_components=frozenset(pointer_components),
-        closed_types=frozenset(
-            name for name in parents if not _extends_outside(name, parents)
-        ),
+        types=types,
+        bound=bound,
         outside_overrides=frozenset(
-            routine
-            for name, routines in overrides.items()
-            if _extends_outside(name, parents)
-            for routine in routines
+            callee.routine
+            for binding, found in bound.items()
+            if binding.owner.extends_unknown()
+            for callee in found.routines
         ),
         operators={
             spec: join_callees(found) for spec, found in operators.items()
@@ -957,23 +959,8 @@ def _read_derived_types(
         # A polymorphic object of a type without FINAL may be of an
         # extension with FINAL, or with a component of one.
         finalizes_unseen=finalizes
-        and (unlimited or any(parent for parent in parents.values())),
+        and (unlimited or any(each.derived.parent for each in types)),
     )
-
-
-def _extends_outside(name: str, parents: Mapping[str, str | None]) -> bool:
-    """
-    Tell whether a derived type extends, at some step, one that no source
-    defines.
-    """
-    seen: set[str] = set()
-    parent = parents.get(name)
-    while parent is not None and parent not in seen:
-        if parent not in parents:
-            return True
-        seen.add(parent)
-        parent = parents[parent]
-    return False
 
 
 def _list_bound_variables(unit: Base) -> Iterator[Variable]:
@@ -2043,14 +2030,37 @@ def _resolve_binding(
     routines: SourceRoutines,
 ) -> Callees:
     """
-    Resolve a type-bound call of an object ``receiver`` at ``at`` to every
-    binding of its name in the sources.
+    Resolve a type-bound call of ``receiver`` at ``at`` to the bindings that
+    its declared type allows, or else to every binding of its name in the
+    sources.
 
+    ``type(plane)`` runs its own or an inherited binding, and
+    ``class(frame)`` also the overrides of the types that extend it.
     A binding of a type that no source defines is **Outside code**: where
     no type of the sources has the name, and where a module that no source
     holds may define such types, unless the object's declaration gives it a
     type of the sources that extends none of those.
     """
+    declared = (
+        None
+        if receiver is None
+        else _read_receiver_type(receiver, at, scopes, routines)
+    )
+    if (
+        receiver is not None
+        and declared is not None
+        # An included file could declare an extension, or other bindings.
+        and not routines.includes
+        and not routines.hides_declarations
+        and name not in routines.pointer_components
+        # Only a component of an associate name has a type here.
+        # That type rules out Outside code, but not bindings.
+        and not scopes.is_associate_name(read_base_name(receiver), at)
+    ):
+        possible = declared.list_bindings(name)
+        if possible:
+            return join_callees(routines.bound[each] for each in possible)
+
     found = routines.bindings.get(name)
     if name in routines.pointer_components:
         found = join_callees(
@@ -2062,12 +2072,9 @@ def _resolve_binding(
             ]
         )
 
-    if (
-        receiver is not None
-        and _read_type_name(receiver, at, scopes) in routines.closed_types
-    ):
+    if declared is not None:
         # A type of the sources without the binding has a component of the
-        # name.
+        # name, or defers the binding to extensions that no source defines.
         return found or Callees()
     if found is None and routines.includes:
         return Callees(
@@ -2080,26 +2087,37 @@ def _resolve_binding(
     return found
 
 
-def _read_type_name(reference: Base, at: Base, scopes: Scopes) -> str | None:
+def _read_receiver_type(
+    receiver: Base, at: Base, scopes: Scopes, routines: SourceRoutines
+) -> ObjectType | None:
     """
-    Read the lower-case name of the derived type that the declaration of what
-    a reference at ``at`` designates gives it: ``grid`` for ``class(grid)``.
+    Read the type of the sources that declarations give a **Receiver** at
+    ``at``: that of ``grid`` for ``class(grid)``.
 
-    Returns None where no declaration tells, and for ``class(*)``.
+    Returns None where no declaration tells, for ``class(*)`` and an associate
+    name, and for a type that extends one that no source defines.
     """
-    path = read_path(reference)
-    if path is None:
+    path = read_path(receiver)
+    if path is None or (
+        len(path) == 1 and scopes.is_associate_name(path[0], at)
+    ):
         return None
-    if len(path) > 1:
-        declared = scopes.find_selected_declaration(path, at)
-        type_spec = None if declared is None else declared.dtype
-    else:
-        found = scopes.find(path[0], at)
-        type_spec = found.type_spec if isinstance(found, Named) else None
-    typed = (
-        None if type_spec is None else _DERIVED.fullmatch(normalize(type_spec))
-    )
-    return None if typed is None else typed[1]
+
+    start = scopes.find_start(path, at)
+    if start is None:
+        return None
+
+    declaring = scopes.names.modules.read_declaring(start.origin)
+    type_spec = declaring.type_specs.get(start.origin.name)
+    if type_spec is None:
+        return None
+
+    found = routines.types.read_object_type(type_spec, start.lookup)
+    for component in start.components:
+        if found is None:
+            return None
+        found = routines.types.select_component(found, component)
+    return None if found is None or found.type.extends_unknown() else found
 
 
 def _resolve_name(

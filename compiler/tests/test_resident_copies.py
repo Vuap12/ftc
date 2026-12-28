@@ -728,38 +728,78 @@ def test_binding_passes_object_at_named_dummy_and_copies_other_arguments(
         ("inout", "x(i, j) = 2 * x(i, j)"),
     ],
 )
-def test_unrelated_binding_cannot_replace_writers_argument(
+def test_ambiguous_binding_cannot_replace_writers_argument(
     tmp_path, intent, statement
 ):
-    work = write_ambiguous_binding(intent, statement)
+    work = write_two_bindings("box", intent, statement, narrows=False)
     result, text = prepare_work(tmp_path, "call middle(a(::2,:))", work=work)
     (copy,) = result["copies"]
     assert "leave" in copy
     middle = read_routine_text(text, "middle")
     assert middle.index("resident%end_epoch()") < middle.index(
-        "call b%scale(y)"
+        "call one%scale(y)"
     )
     assert "fort_copy" not in middle
 
 
+def test_receiver_type_selects_descriptor_or_copy(tmp_path):
+    def prepare_receiver(type_name):
+        work = write_two_bindings(
+            type_name, "inout", "x(i, j) = 2 * x(i, j)", narrows=True
+        )
+        result, text = prepare_work(
+            tmp_path / type_name, "call middle(a(::2,:))", work=work
+        )
+        return result["copies"], read_routine_text(text, "middle")
+
+    # write_y takes the descriptor of y.
+    copies, middle = prepare_receiver("box")
+    assert copies == []
+    assert "fort_copy" not in middle
+    assert "resident%end_epoch()" not in middle
+
+    (copy,), middle = prepare_receiver("unrelated")
+    assert copy["callees"] == ["work::scale"]
+    assert "call b % scale(fort_copy1)" in middle
+    assert "y = fort_copy1" in middle
+
+
 def test_keyword_excludes_unrelated_writer_from_copy_plan(tmp_path):
-    work = write_ambiguous_binding(
-        "inout", "x(i, j) = 2 * x(i, j)", writer_dummy="dest"
-    )
-    work = work.replace("type(box) :: b", "type(unrelated) :: b").replace(
-        "call b%scale(y)", "call b%scale(x=y)"
-    )
+    work = write_two_bindings(
+        "unrelated",
+        "inout",
+        "x(i, j) = 2 * x(i, j)",
+        narrows=False,
+        writer_dummy="dest",
+    ).replace("call one%scale(y)", "call one%scale(x=y)")
     result, text = prepare_work(tmp_path, "call middle(a(::2,:))", work=work)
     (copy,) = result["copies"]
     assert copy["callees"] == ["work::scale"]
     middle = read_routine_text(text, "middle")
-    assert "call b % scale(x=fort_copy1)" in middle
+    assert "call one % scale(x=fort_copy1)" in middle
     assert "y = fort_copy1" in middle
 
 
-def write_ambiguous_binding(intent, statement, *, writer_dummy="x"):
-    """One binding writes through a descriptor. Another takes a copy."""
-    declarations = dedent("""\
+def write_two_bindings(
+    type_name, intent, statement, *, narrows, writer_dummy="x"
+):
+    """
+    One binding writes through a descriptor. Another takes a copy.
+
+    Unless ``narrows``, SELECT TYPE binds the Receiver, which may run both.
+    """
+    if narrows:
+        receiver = f"type({type_name})"
+        call = "call b%scale(y)"
+    else:
+        receiver = f"class({type_name}), allocatable"
+        call = dedent("""\
+            if (.not. allocated(b)) allocate(b)
+            select type (one => b)
+            class default
+            call one%scale(y)
+            end select""")
+    declarations = dedent(f"""\
         type box
         contains
           procedure, nopass :: scale => write_y
@@ -768,7 +808,7 @@ def write_ambiguous_binding(intent, statement, *, writer_dummy="x"):
         contains
           procedure, nopass :: scale
         end type
-        type(box) :: b
+        {receiver} :: b
         real(8), pointer""")
     writer = dedent(f"""\
         subroutine write_y({writer_dummy})
@@ -777,7 +817,7 @@ def write_ambiguous_binding(intent, statement, *, writer_dummy="x"):
         end subroutine""")
     work = (
         WORK.replace("real(8), pointer", declarations)
-        .replace("call scale(y)", "call b%scale(y)")
+        .replace("call scale(y)", call)
         .replace("intent(inout) :: x", f"intent({intent}) :: x")
         .replace("x(i, j) = 2 * x(i, j)", statement)
     )

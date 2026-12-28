@@ -22,7 +22,9 @@ contains
   subroutine step(b, a)
     type(box) :: b
     integer, contiguous :: a(:)
-    call b%update(values=a)
-    call b%update(a)
+    associate (one => b)
+      call one%update(values=a)
+      call one%update(a)
+    end associate
   end subroutine
 end module

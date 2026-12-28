@@ -110,6 +110,8 @@ directly while another passes a pointer to a Routine.
   `resident.callees.list_calls` and `list_hidden_calls` cover generic specifics, type bindings,
   defined operations, assignments, intrinsics and Outside code. `resolve_call` joins explicit targets.
   Export keeps the passed object's Dummy argument by name.
+- **Receivers** — The declared type of a Receiver excludes bindings that a type-bound call cannot run.
+  See [which bindings remain](#which-bindings-can-a-receiver-run).
 - **Forwarded Dummy arguments** — When a caller forwards a Dummy argument naming a Routine,
   export follows the chain of Dummy arguments to collect known targets.
 - **Internal subroutines** — Export can check the entire host. If every reference is a direct call
@@ -118,6 +120,32 @@ directly while another passes a pointer to a Routine.
   keeps the call Opaque.
 - **Outside candidates** — A matching source Routine or intrinsic operation can rule out an
   outside candidate unless an inner import may hide it.
+
+### Which bindings can a Receiver run?
+
+`resident.source_types` knows each derived type by its definition, so types renamed on `USE` and
+types of one name in two scopes stay apart. Keywords then filter the bindings that remain.
+
+| Receiver | Bindings |
+| --- | --- |
+| `type(plane) :: p` | Its own, or the nearest inherited one |
+| `class(frame) :: self` | The same, and every override in a type that extends `frame`, at any depth |
+| `self%frame` in an extension of `frame` | Those of `type(frame)` |
+
+The declared type also decides which specific bindings a generic name stands for.
+A type whose parent the sources do not show may extend any of them, so `class(frame)` keeps its bindings too.
+A `PRIVATE` binding stays possible beside one of its name in another module, which GNU Fortran
+lets override it although the standard does not.
+
+A call keeps every binding of the name, plus Outside code where a missing module may define the type, if:
+
+- no declaration in the sources gives the Receiver a derived type, as for `class(*)`;
+- its type extends, at some step, a type that no source defines;
+- any source has an `INCLUDE` line, whose file could declare an extension or other bindings;
+- a line that only OpenMP compiles, such as `!$ include 'types.inc'`, may declare or rename a type or binding;
+- `ASSOCIATE` or `SELECT TYPE` binds the name that the Receiver starts from;
+- any type has a procedure pointer component of the name;
+- the sources show no routine for the binding in the types above.
 
 ### Which effects are easy to miss?
 
