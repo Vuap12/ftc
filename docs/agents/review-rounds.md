@@ -3,7 +3,7 @@
 ## Before asking for another review
 
 When two findings point to the same decision, name the rule and list the input families it
-must handle. Include equivalent spellings, a nearby case that should behave differently
+must handle. Include equivalent forms, a nearby case that should behave differently
 and any case where the answer is unknown. Check the callers that rely on the decision.
 
 Test the shared rule across those families before the next review. Use existing coverage
