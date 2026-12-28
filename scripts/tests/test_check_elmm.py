@@ -802,6 +802,7 @@ def write_generated(folder, files, entries=None, sources=(), rewritten=None):
 # The folders of two **Entries**.
 STEP = "resident/entries/0f3a91c2b7d40011"
 WALLS = "resident/entries/77aa91c2b7d40022"
+
 STEP_ENTRY = {STEP: EntryKey("m::step", ((10, 20),))}
 BOTH_ENTRIES = {**STEP_ENTRY, WALLS: EntryKey("m::walls", ((5, 8),))}
 
@@ -1085,11 +1086,12 @@ class PairedCase(NamedTuple):
 
     def write(self, folder: Path, side: str) -> Side:
         """Write the preparation of the base or the head."""
-        digit, lines, change, last = "a", (10, 20), "nothing", "\n"
+        digit, lines, change, last = "a", HEAD_LINES["same"], "nothing", "\n"
         if side == "head":
             digit, lines, change = "b", HEAD_LINES[self.source], self.change
 
-            # Two **Entries** with the same text can exchange their lines.
+            # Without this, the source stays the same where **Entries** with
+            # equal text exchange their lines.
             if self.source != "same":
                 last = "! changed\n"
 
@@ -1126,6 +1128,7 @@ APART = [
     for count in range(4)
     for properties in combinations(("routine", "text", "cuda"), count)
 ]
+
 PAIRED_CASES = [
     case
     for values in product(
@@ -1416,6 +1419,46 @@ def test_edit_of_one_source_leaves_lines_of_other_ones(tmp_path, capsys):
     assert "9 compared, 1 changed, 0 only in base, 3 only in head" in out
     assert out.count("aaaaaaaaaaa3") == out.count("bbbbbbbbbbb3") == 1
     assert out.count("bbbbbbbbbbb4") == 3
+
+
+def test_moved_entries_of_several_nests_pair_by_all_of_them(tmp_path, capsys):
+    def write_nests(folder, line, entries):
+        """
+        Write a source with three **Nests** from `line` on, and `entries`.
+
+        They give the CUDA of each **Entry** by its folder and by the distance
+        between its two **Nests**, of which the first is the same for all.
+        """
+        source = folder / "configured/step.f90"
+        source.parent.mkdir(parents=True)
+        source.write_text("\n" * (line - 1) + FIRST + SECOND + THIRD)
+        return write_generated(
+            folder,
+            {
+                f"{directory}/shared_entry.cu": cuda
+                for (directory, _), cuda in entries.items()
+            },
+            {
+                directory: EntryKey(
+                    "m::step",
+                    ((line, line), (line + distance, line + distance)),
+                )
+                for directory, distance in entries
+            },
+        )
+
+    lost, kept, moved = (
+        f"resident/entries/{digits}0000"
+        for digits in ("aaaaaaaaaaa1", "aaaaaaaaaaa2", "bbbbbbbbbbb2")
+    )
+    base = write_nests(tmp_path / "base", 1, {(lost, 1): ONE, (kept, 2): ONE})
+    head = write_nests(tmp_path / "head", 2, {(moved, 2): TWO})
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "1 compared, 1 changed, 1 only in base, 0 only in head" in out
+    assert f"  {kept}/shared_entry.cu (m::step, lines 1-1, 3-3) -> " in out
+    assert f"only in base (1):\n  {lost}/shared_entry.cu" in out
 
 
 def test_entry_with_other_nests_in_source_pairs_by_lines(tmp_path, capsys):
