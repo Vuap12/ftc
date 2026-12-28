@@ -61,7 +61,7 @@ def test_reason_adds_why_reduction_pass_declined_nest(
     (rejected,) = _prepare_rejected(tmp_path, MIXED_REDUCTION)
 
     assert rejected["reason"] == (
-        f"{tmp_path / 'm.f90'}:11: {INCOMING}s in `s = MAX(s, ABS(x(i)))`; "
+        f"{tmp_path / 'm.f90'}:11: {INCOMING}s in `s = MAX(s, ABS(x(1)))`; "
         "the scalar reduction pass declined the nest: an assignment to an "
         "array element or a field"
     )

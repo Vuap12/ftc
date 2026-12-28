@@ -371,10 +371,30 @@ class _Block(Enum):
 # statement.
 _MAIN_PROGRAM = "fparser2:main_program"
 
+
+def _write_parentheses_pattern(depth: int) -> str:
+    """
+    Write the pattern of a pair of parentheses that holds other pairs, nested
+    up to ``depth`` pairs in all.
+
+    A parenthesis in a character literal counts as text. The pattern matches a
+    text in one way only, so that a search over many pairs stays fast.
+    """
+    pattern = r"(?!)"
+    for _ in range(depth):
+        pattern = rf"""\((?:[^()'"]|'[^']*'|"[^"]*"|{pattern})*+\)"""
+    return pattern
+
+
+# More than the type spec of a function nests.
+_PARENTHESES = _write_parentheses_pattern(8)
+
 # A FUNCTION or SUBROUTINE statement, after the words and type spec before
 # the keyword: ``pure real(kind(1d0)) function scale(x)`` gives ``scale``.
+# No blank has to follow a parenthesis: ``real(8)function scale(x)``.
 _HEADER = re.compile(
-    r"(?:\w+\s*(?:\*\s*(?:\d+|\(.*\))|\(.*\))?\s+)*"
+    rf"(?:\w+\s*(?:\*\s*(?:\d+|{_PARENTHESES})|{_PARENTHESES})?"
+    r"(?:\s+|(?<=\))))*"
     r"(?:function|subroutine)\s+(\w+)"
 )
 
@@ -385,6 +405,13 @@ _END = re.compile(
     r"|block\s*data|block|type)(?:\s+\w+)?"
     r"|interface(?:\s+\w+|\s*(?:operator|assignment|read|write)\s*\(.*\))?)?"
 )
+
+# A statement that may end a main program without a PROGRAM statement.
+# It may have a name, since an included file may hold the PROGRAM statement.
+_END_PROGRAM = re.compile(r"end(?:\s*program(?:\s+\w+)?)?")
+
+# An INCLUDE line read as a statement: ``include 'grid.inc'``.
+_INCLUDE = re.compile(r"include\s*['\"]")
 
 # The statements that open a unit with a scope, and give its name.
 _UNITS = [
@@ -437,7 +464,7 @@ def _read_declarations(
     ``("flow",)``, and ``inner`` for ``("flow", "step")``.
 
     Empty where the statements that open and end units, routines and blocks
-    do not pair up.
+    do not pair up. An END that may be a whole main program needs no pair.
     """
     # The units, routines and blocks open at a statement, from the outermost:
     # for each one with a scope, the name of the scope.
@@ -451,10 +478,17 @@ def _read_declarations(
             continue
 
         statement = item.line.lower()
+
+        # An INCLUDE line outside every unit does not tell whether a main
+        # program begins.
+        if not open_blocks and _INCLUDE.match(statement):
+            continue
+
         if _END.fullmatch(statement):
-            if not open_blocks:
+            if open_blocks:
+                open_blocks.pop()
+            elif not _END_PROGRAM.fullmatch(statement):
                 return {}
-            open_blocks.pop()
             continue
 
         header = _HEADER.match(statement)
@@ -718,6 +752,19 @@ def get_assignment_value(statement: Base) -> Base:
     Read the expression an assignment statement assigns: ``b`` in ``a = b``.
     """
     return statement.items[2]
+
+
+def get_condition(statement: Base) -> Base:
+    """
+    Read the condition of an IF statement, or of the IF or ELSE IF that opens a
+    branch: ``n > 0`` of ``if (n > 0) then``.
+    """
+    return statement.items[0]
+
+
+def get_conditional_statement(statement: Base) -> Base:
+    """Read what an IF statement runs: ``x = 1`` of ``if (n > 0) x = 1``."""
+    return statement.items[1]
 
 
 def get_pointer_target(statement: Base) -> Base:
@@ -1226,19 +1273,6 @@ def read_constant_definitions(statement: Base) -> dict[str, Base]:
     return values
 
 
-def list_cray_pointees(statement: Base) -> list[str]:
-    """
-    List the lower-case names that a Cray POINTER statement gives storage:
-    ``["w", "v"]`` for ``pointer (ip, w), (iq, v(4))``.
-    """
-    _keyword, pairs = statement.items
-    pointees = [pair.items[1] for pair in list_children(pairs)]
-    return [
-        str(item if kind_of(item) == "Name" else item.items[0]).lower()
-        for item in pointees
-    ]
-
-
 def read_implicit_types(statement: Base) -> dict[str, str] | None:
     """
     Read the type that an IMPLICIT statement gives each lower-case letter.
@@ -1572,20 +1606,25 @@ def list_common_blocks(statement: Base) -> list[CommonBlock]:
 
 def get_array_specs(statement: Base) -> dict[str, Base | None]:
     """
-    Read the lower-case names that a DIMENSION, ALLOCATABLE, TARGET, POINTER
-    or COMMON statement names, each with the array spec it gives, or None.
+    Read the lower-case names and array specs of a separate statement.
 
-    ``{"c": 4, "q": None}`` for ``common /work/ c(4), q``.
+    DIMENSION, ALLOCATABLE, TARGET and POINTER list variables directly.
+    COMMON lists them by block (``{"c": 4, "q": None}`` for
+    ``common /work/ c(4), q``). A Cray POINTER gives the pointee's shape.
     """
-    entities = (
-        [
+    kind = kind_of(statement)
+    if kind == "Common_Stmt":
+        entities = [
             entity
             for block in list_common_blocks(statement)
             for entity in block.objects
         ]
-        if kind_of(statement) == "Common_Stmt"
-        else list_children(statement.items[-1])
-    )
+    elif kind == "Cray_Pointer_Stmt":
+        _keyword, pairs = statement.items
+        entities = [pair.items[1] for pair in list_children(pairs)]
+    else:
+        entities = list_children(statement.items[-1])
+
     specs: dict[str, Base | None] = {}
     for entity in entities:
         # A name alone, or a name and its array spec: in a tuple for a
@@ -1717,6 +1756,16 @@ def require_header(node: Base) -> Base:
             f"A {kind_of(node)} without its SUBROUTINE or FUNCTION statement"
         )
     return header
+
+
+def get_end_name(unit: Base) -> str | None:
+    """
+    Get the name that the END of a program unit gives, as it is written.
+
+    It is ``Flow`` for ``end module Flow``, and None for a bare ``end``.
+    """
+    name = unit.content[-1].items[1]
+    return None if name is None else str(name)
 
 
 def get_routine_name(statement: Base, *, lower: bool = True) -> str:

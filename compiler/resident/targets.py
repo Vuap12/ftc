@@ -63,7 +63,6 @@ from compiler.resident.callees import (
     qualify_external,
     read_derived_type_name,
     read_receiver_type_name,
-    read_type_bindings,
     resolve_c_binding,
     takes_arguments,
 )
@@ -508,12 +507,16 @@ class _Targets:
                 selected = self.resolve(lookup, typename, type_name=True)
                 if selected:
                     self.components[key][component] = selected
-        members = self.model.routines.type_bindings.get(id(derived.definition))
-        if members is None:
-            # An interface body can declare its own derived types.
-            members = read_type_bindings(derived.definition)
-        self.constructors[key] = members.components
-        for node in members.pointers:
+        members = self.model.routines.types.read_definition(
+            derived.definition, lookup
+        )
+        fields = self.constructors[key] = []
+        for node in walk(derived.definition):
+            kind = kind_of(node)
+            if kind in {"Data_Component_Def_Stmt", "Proc_Component_Def_Stmt"}:
+                fields.extend(list_declared_names(node))
+            if kind != "Proc_Component_Def_Stmt":
+                continue
             declared = self.read_declared_interface(node, lookup)
             if declared is None:
                 continue
@@ -529,11 +532,9 @@ class _Targets:
                     interface, passed, pointer=True
                 )
             self.read_initial_targets(lookup, node, interface)
-        for generic in members.generics:
-            self.generics[key].setdefault(generic.spec.lower(), []).extend(
-                generic.bindings
-            )
-        for binding in members.specifics:
+        self.generics[key].update(members.generics)
+        for specific in members.specifics.values():
+            binding = specific.syntax
             body = self.find_explicit_body(lookup, binding.routine)
             if body is not None:
                 passed = find_passed_dummy(

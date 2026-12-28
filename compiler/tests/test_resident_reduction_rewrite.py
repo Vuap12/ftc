@@ -4,6 +4,7 @@ partial results.
 """
 
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from textwrap import dedent, indent
@@ -739,12 +740,7 @@ def test_nest_that_accumulates_beside_other_assignments_is_split_in_two():
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        # The second nest would read what the first one has written for later
-        # iterations as well.
-        (
-            "          bnorm = max(bnorm, t)",
-            "          bnorm = max(bnorm, abs(r(i,j,k)))",
-        ),
+        # Another iteration writes the element.
         ("          t = abs(b(i,j,k))", "          t = abs(r(i,j+1,k))"),
         # Without a stated reduction the nest says nothing of its accumulation.
         ("    !$fort reduction(max: bnorm) private(i, j, k, t)\n", ""),
@@ -782,6 +778,659 @@ def test_nest_whose_parts_depend_on_each_other_is_not_split(old, new):
     text, records = lower_reductions(changed, ["solve::residual"])
     assert not any("split" in record for record in records)
     assert "r(i,j,k) = " in text[text.index("bnorm = 0") :]
+
+
+def test_split_copies_each_commented_statement_once():
+    commented = _edit(
+        RESIDUAL,
+        [
+            ("do i = 1, nx", "do i = 1, nx  ! points"),
+            ("t = abs(b(i,j,k))", "t = abs(b(i,j,k))  ! size"),
+            (
+                "          r(i,j,k) = b(i,j,k) - a(i,j,k)",
+                """\
+          ! Update.
+          r(i,j,k) = r(i,j,k) - a(i,j,k)  ! step""",
+            ),
+            ("bnorm = max(bnorm, t)", "bnorm = max(bnorm, t)  ! largest"),
+        ],
+    )
+    text, records = lower_reductions(commented, ["solve::residual"])
+    assert records[0].get("split") == ["bnorm"]
+    assert (
+        """\
+    do k = 1, nz  !$fort private(i, j, k, t)
+      do j = 1, ny
+        do i = 1, nx  ! points
+          t = abs(b(i,j,k))  ! size
+          ! Update.
+          r(i,j,k) = r(i,j,k) - a(i,j,k)  ! step
+        end do
+      end do
+    end do
+"""
+        in text
+    )
+    assert text.count("bnorm = max(bnorm, t)  ! largest\n") == 1
+    assert "tag" in records[1]
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        [
+            ("do k = 1, nz", "planes: do k = 1, nz"),
+            ("    end do\n    bnorm", "    end do planes\n    bnorm"),
+        ],
+        [("          t = abs", "       10 t = abs")],
+        [("    end do\n    bnorm", " 10 end do\n    bnorm")],
+    ],
+    ids=["construct name", "label", "label of end"],
+)
+def test_nest_whose_copies_would_repeat_name_or_label_is_not_split(edits):
+    assert not _is_split(_edit(RESIDUAL, edits))
+
+
+# A loop that accumulates the maximum of x beside other assignments.
+STEP = dedent("""\
+    module sweep
+      implicit none
+    contains
+      subroutine step(x, y, s)
+        real(8), contiguous, intent(inout) :: x(:), y(:)
+        real(8), intent(inout) :: s
+        real(8) :: p, z(5)
+        integer :: i
+        !$fort reduction(max: s) private(i, p)
+        do i = 1, size(x)
+    @BODY@
+        end do
+      end subroutine
+    end module
+    """)
+
+# Two sweeps, the first of which supplies the maximum, a start above every
+# value, and no iterations.
+STEP_MAIN = dedent("""\
+    program main
+      use sweep
+      implicit none
+      real(8) :: x(5), y(5), s
+      x = [-4d0, 1d0, 2d0, -3d0, 0d0]
+      y = [1d0, -1d0, 7d0, 0d0, 2d0]
+      s = 0.5d0
+      call step(x, y, s)
+      print *, s, x, y
+      call step(x, y, s)
+      print *, s, x, y
+      s = 100
+      call step(x, y, s)
+      print *, s, x, y
+      call step(x(:0), y(:0), s)
+      print *, s
+    end program
+    """)
+
+
+def _write_step(body: str) -> str:
+    return STEP.replace("@BODY@", indent(dedent(body).strip(), " " * 6))
+
+
+def _list_loop_bodies(text: str) -> list[str]:
+    """
+    List the statements of each loop over ``i`` that a split left, without the
+    comment that marks the original of a rewritten reduction.
+    """
+    return [
+        dedent(re.sub(r"(?m)^ *! fort_red\d+_original\n", "", body)).strip()
+        for body in re.findall(
+            r"(?ms)^ *do i = 1, size\(x\)[^\n]*\n(.*?)^ {4}end do", text
+        )
+    ]
+
+
+class SplitCase(NamedTuple):
+    """The body of STEP's loop and those of the two nests it is split in."""
+
+    body: str
+    first: str
+    second: str
+
+
+ORDERED_SPLITS = {
+    "read before write": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        x(i) = x(i) + 1
+        """,
+        "s = max(s, abs(x(i)))",
+        "x(i) = x(i) + 1",
+    ),
+    "read after write": SplitCase(
+        """\
+        x(i) = x(i) + 1
+        s = max(s, abs(x(i)))
+        """,
+        "x(i) = x(i) + 1",
+        "s = max(s, abs(x(i)))",
+    ),
+    "read by copied scalar": SplitCase(
+        """\
+        p = abs(X( i ))
+        s = max(s, p)
+        x(i) = p + 1
+        """,
+        """\
+        p = abs(X( i ))
+        s = max(s, p)
+        """,
+        """\
+        p = abs(X( i ))
+        x(i) = p + 1
+        """,
+    ),
+    "unwritten array read": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        y(i) = x(i) + 1
+        """,
+        "y(i) = x(i) + 1",
+        "s = max(s, abs(x(i)))",
+    ),
+    "one array of two": SplitCase(
+        """\
+        s = max(s, x(i) + y(i))
+        y(i) = x(i) + 1
+        """,
+        "s = max(s, x(i) + y(i))",
+        "y(i) = x(i) + 1",
+    ),
+}
+
+MASKED_SPLITS = {
+    "masked update": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        if (x(i) > 0) x(i) = x(i) + 1
+        """,
+        "s = max(s, abs(x(i)))",
+        "if (x(i) > 0) x(i) = x(i) + 1",
+    ),
+    "masked accumulation": SplitCase(
+        """\
+        x(i) = x(i) + 1
+        if (x(i) < 2) s = max(s, abs(x(i)))
+        """,
+        "x(i) = x(i) + 1",
+        "if (x(i) < 2) s = max(s, abs(x(i)))",
+    ),
+    "masked update of another array": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        if (x(i) > 0) y(i) = x(i) + 1
+        """,
+        "if (x(i) > 0) y(i) = x(i) + 1",
+        "s = max(s, abs(x(i)))",
+    ),
+    # The nest of the accumulation keeps the headers that decide whether its
+    # branch runs, and no later ones.
+    "branches": SplitCase(
+        """\
+        if (x(i) > 1) then
+          y(i) = 1
+        else if (x(i) > 0) then
+          s = max(s, x(i))
+          y(i) = 2
+        else if (x(i) > -1) then
+          y(i) = 3
+        else
+          y(i) = 4
+        end if
+        """,
+        """\
+        if (x(i) > 1) then
+          y(i) = 1
+        else if (x(i) > 0) then
+          y(i) = 2
+        else if (x(i) > -1) then
+          y(i) = 3
+        else
+          y(i) = 4
+        end if
+        """,
+        """\
+        if (x(i) > 1) then
+        else if (x(i) > 0) then
+          s = max(s, x(i))
+        end if
+        """,
+    ),
+    "branches apart": SplitCase(
+        """\
+        ! Which half.
+        if (x(i) > 0) then  ! upper
+          s = max(s, x(i))
+        else
+          ! Reset.
+          x(i) = 0  ! none
+        end if
+        """,
+        """\
+        if (x(i) > 0) then  ! upper
+          s = max(s, x(i))
+        end if
+        """,
+        """\
+        ! Which half.
+        if (x(i) > 0) then  ! upper
+        else
+          ! Reset.
+          x(i) = 0  ! none
+        end if
+        """,
+    ),
+    "nested": SplitCase(
+        """\
+        if (y(i) > 0) then
+          if (x(i) > 0) then
+            s = max(s, x(i))
+          end if
+          x(i) = x(i) - 1
+        end if
+        """,
+        """\
+        if (y(i) > 0) then
+          if (x(i) > 0) then
+            s = max(s, x(i))
+          end if
+        end if
+        """,
+        """\
+        if (y(i) > 0) then
+          x(i) = x(i) - 1
+        end if
+        """,
+    ),
+    "scalar of condition": SplitCase(
+        """\
+        p = x(i) * 2
+        if (p > 1) s = max(s, y(i))
+        x(i) = 0
+        """,
+        """\
+        p = x(i) * 2
+        if (p > 1) s = max(s, y(i))
+        """,
+        """\
+        p = x(i) * 2
+        x(i) = 0
+        """,
+    ),
+    "scalar assigned in every branch": SplitCase(
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else
+          p = -2 * x(i)
+        end if
+        s = max(s, p)
+        x(i) = p
+        """,
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else
+          p = -2 * x(i)
+        end if
+        s = max(s, p)
+        """,
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else
+          p = -2 * x(i)
+        end if
+        x(i) = p
+        """,
+    ),
+    "scalar of one branch": SplitCase(
+        """\
+        if (x(i) > 0) then
+          p = 3 * x(i)
+          s = max(s, p)
+          x(i) = p
+        end if
+        """,
+        """\
+        if (x(i) > 0) then
+          p = 3 * x(i)
+          s = max(s, p)
+        end if
+        """,
+        """\
+        if (x(i) > 0) then
+          p = 3 * x(i)
+          x(i) = p
+        end if
+        """,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [*ORDERED_SPLITS.values(), *MASKED_SPLITS.values()],
+    ids=[*ORDERED_SPLITS, *MASKED_SPLITS],
+)
+def test_split_orders_nests_so_that_each_element_keeps_its_value(
+    tmp_path, case
+):
+    source = _write_step(case.body)
+    text, records = lower_reductions(source, ["sweep::step"])
+    split, rewritten = records
+    assert split == {"routine": "sweep::step", "line": 10, "split": ["s"]}
+    assert "tag" in rewritten
+    assert _list_loop_bodies(text) == [
+        dedent(case.first).strip(),
+        dedent(case.second).strip(),
+    ]
+    assert _run_step(tmp_path / "split", text) == _run_step(
+        tmp_path / "whole", source
+    )
+
+
+def _run_step(directory: Path, text: str) -> str:
+    return run_fortran_program(
+        directory, [text], ["-O0", "-fcheck=bounds"], main=STEP_MAIN
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Another iteration writes the element that this one reads.
+        """\
+        s = max(s, abs(x(min(i + 1, size(x)))))
+        x(i) = x(i) + 1
+        """,
+        """\
+        s = max(s, x(i) + x(1))
+        x(i) = x(i) + 1
+        """,
+        # One iteration writes two elements.
+        """\
+        s = max(s, abs(x(i)))
+        x(i) = x(i) + 1
+        x(size(x) + 1 - i) = 0
+        """,
+        # The value before the write and the one after it are both read.
+        """\
+        p = x(i)
+        x(i) = x(i) + 1
+        s = max(s, x(i) - p)
+        """,
+        # Either order would change a value: x is read before its write, y
+        # after.
+        """\
+        s = max(s, abs(x(i)))
+        x(i) = x(i) + 1
+        y(i) = y(i) + 1
+        s = max(s, abs(y(i)))
+        """,
+        # The accumulation reads the array as a whole.
+        """\
+        s = max(s, abs(x(i)) + maxval(x))
+        x(i) = x(i) + 1
+        """,
+        # The i of the implied DO is another variable: x(i) is an element that
+        # other iterations write.
+        """\
+        s = max(s, sum([(x(i), i=1,2)]))
+        x(i) = x(i) + 1
+        """,
+        # Every iteration writes the whole array, and one element after that.
+        """\
+        z = y(i)
+        z(i) = x(i)
+        s = max(s, z(i))
+        """,
+        """\
+        z = y(i)
+        if (x(i) > 0) z(i) = x(i)
+        s = max(s, z(i))
+        """,
+        # Every iteration writes one element.
+        """\
+        s = max(s, abs(x(1)))
+        x(1) = x(1) + y(i)
+        """,
+        # The condition reads the element before its write, the accumulation
+        # after it.
+        """\
+        if (x(i) > 0) then
+          x(i) = x(i) - 5
+          s = max(s, abs(x(i)))
+        end if
+        """,
+        """\
+        if (x(i) > 0) then
+          x(i) = 0
+        else if (y(i) > 0) then
+          s = max(s, y(i))
+        end if
+        x(i) = x(i) + 1
+        if (x(i) > 0) s = max(s, 1d0)
+        """,
+        # An iteration may read the scalar of an earlier one.
+        """\
+        if (x(i) > 0) p = x(i)
+        s = max(s, p)
+        y(i) = p
+        """,
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else if (x(i) < 0) then
+          p = -x(i)
+        end if
+        s = max(s, p)
+        y(i) = p
+        """,
+        """\
+        if (p > 0) y(i) = 0
+        p = x(i)
+        s = max(s, p)
+        """,
+        # The accumulated scalar decides the update.
+        """\
+        s = max(s, x(i))
+        if (s > 1) y(i) = 0
+        """,
+        # Both nests would hold the name of the construct.
+        """\
+        sign: if (x(i) > 0) then
+          s = max(s, x(i))
+          y(i) = 0
+        end if sign
+        """,
+        # The iteration computes the subscript.
+        """\
+        p = i
+        s = max(s, abs(x(int(p))))
+        x(int(p)) = x(int(p)) + 1
+        """,
+    ],
+)
+def test_nest_without_order_that_keeps_each_value_is_not_split(body):
+    _, records = lower_reductions(_write_step(body), ["sweep::step"])
+    assert not any("split" in record for record in records)
+
+
+@pytest.mark.parametrize(
+    ("subscripts", "split"),
+    [
+        ("i,j,k", True),
+        ("k,j,i", True),
+        # Several iterations share an element.
+        ("i,j,1", False),
+        # Only bare iterators are known to give each iteration its own.
+        ("i,j+k,k", False),
+    ],
+)
+def test_nest_is_split_where_each_iteration_has_its_own_element(
+    subscripts, split
+):
+    source = RESIDUAL.replace("r(i,j,k)", f"r({subscripts})").replace(
+        "t = abs(b(i,j,k))", f"t = abs(r({subscripts}))"
+    )
+    assert _is_split(source) == split
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        """\
+        p = abs(x(i))
+        s = max(s, p)
+        """,
+        """\
+        p = abs(x(i))
+        if (p > 1) s = max(s, p)
+        """,
+    ],
+    ids=["plain", "masked"],
+)
+def test_nest_that_only_accumulates_stays_whole(body):
+    _, (record,) = lower_reductions(_write_step(body), ["sweep::step"])
+    assert "tag" in record
+
+
+def test_flag_set_beside_masked_accumulation_stays_with_it():
+    source = _write_step("""\
+        if (x(i) > 1) s = max(s, x(i))
+        if (y(i) > 6) found = .true.
+        """).replace("integer :: i\n", "integer :: i\n    logical :: found\n")
+    _, (record,) = lower_reductions(source, ["sweep::step"])
+    assert record.get("variables") == ["found", "s"]
+
+
+def test_masked_accumulation_is_split_from_scalar_needed_afterwards():
+    source = _write_step("""\
+        if (x(i) > 1) s = max(s, x(i))
+        last = y(i)
+        """).replace(
+        "integer :: i\n", "integer :: i\n    real(8), save :: last\n"
+    )
+    text, records = lower_reductions(source, ["sweep::step"])
+    assert _list_loop_bodies(text) == [
+        "last = y(i)",
+        "if (x(i) > 1) s = max(s, x(i))",
+    ]
+    assert records[0].get("split") == ["s"]
+    assert "tag" in records[1]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        """\
+        last = x(i)
+        s = max(s, last)
+        """,
+        """\
+        last = x(i)
+        if (last > 1) s = max(s, last)
+        """,
+        """\
+        last = x(i)
+        if (last > 1) s = max(s, last)
+        other = y(i)
+        """,
+    ],
+    ids=["plain", "masked", "beside another scalar"],
+)
+def test_nest_without_elements_is_not_split_for_rejected_accumulation(body):
+    # The value of last is needed after the nest.
+    source = _write_step(body).replace(
+        "integer :: i\n", "integer :: i\n    real(8), save :: last, other\n"
+    )
+    _, (record,) = lower_reductions(source, ["sweep::step"])
+    assert "last is not local" in record.get("reason", "")
+
+
+@pytest.mark.parametrize("scalar", ["last", "p"])
+def test_directive_in_nest_does_not_keep_accumulation_from_split(scalar):
+    # The nest of the accumulation holds no comment lines.
+    source = _write_step(f"""\
+        !$acc cache(x)
+        {scalar} = abs(x(i))
+        s = max(s, abs(x(i)))
+        """).replace(
+        "integer :: i\n", "integer :: i\n    real(8), save :: last\n"
+    )
+    _, records = lower_reductions(source, ["sweep::step"])
+    assert records[0].get("split") == ["s"]
+    assert any(record.get("variables") == ["s"] for record in records)
+
+
+def test_condition_that_does_more_than_compute_keeps_nest_whole():
+    counting = _edit(
+        INNER,
+        [
+            (
+                "          r(i,j,k) = b(i,j,k) - a(i,j,k)",
+                "          if (width(i) > 1) r(i,j,k) = b(i,j,k)",
+            )
+        ],
+    )
+    assert _is_split(counting)
+    assert not _is_split(counting.replace("(width(i)", "(counted(i)"))
+
+    # Neither nest would hold the empty branch, and its condition counts.
+    assert not _is_split(
+        counting.replace(
+            "          if (width(i) > 1) r(i,j,k) = b(i,j,k)",
+            """\
+          if (width(i) > 1) then
+            r(i,j,k) = b(i,j,k)
+          else if (counted(i) > 1) then
+          end if""",
+        )
+    )
+
+
+def test_bound_may_ask_extent_of_array_written_by_element_alone():
+    # Assigning a whole allocatable array may change its extent, and an
+    # element may decide the bound.
+    whole = _edit(
+        RESIDUAL,
+        [
+            ("do i = 1, nx", "do i = 1, size(c)"),
+            ("integer :: nx, ny, nz", "integer, allocatable :: c(:)"),
+            ("do k = 1, nz", "do k = 1, 3"),
+            ("do j = 1, ny", "do j = 1, 3"),
+            ("r(i,j,k) = b(i,j,k) - a(i,j,k)", "c(i) = k"),
+        ],
+    )
+    assert _is_split(whole)
+    assert not _is_split(whole.replace("c(i) = k", "c = [k]"))
+    assert not _is_split(whole.replace("size(c)", "size(c) + c(1)"))
+
+
+def test_subscript_that_nest_leaves_alone_may_stand_beside_iterators():
+    # The time level of a leapfrog field.
+    source = _edit(
+        RESIDUAL.replace("(:,:,:)", "(:,:,:,:)")
+        .replace("(i,j,k)", "(i,j,k,now)")
+        .replace("t = abs(b(", "t = abs(r("),
+        [("integer :: nx, ny, nz", "integer :: nx, ny, nz, now")],
+    )
+    assert _is_split(source)
+    assert not _is_split(
+        source.replace(
+            "bnorm = max(bnorm, t)", "bnorm = max(bnorm, t)\nnow = 1"
+        )
+    )
 
 
 # RESIDUAL with r a dummy argument, which no function written elsewhere sees,

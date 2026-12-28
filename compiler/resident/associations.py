@@ -919,7 +919,7 @@ class Scopes:
         if isinstance(found, _Associated) and len(path) == 1:
             return found
 
-        start = self._follow(found, path[1:])
+        start = self._follow(path, at)
         if start is None or start.named is None:
             return None
         return self.names.find_component_of(start.named, start.components)
@@ -959,11 +959,10 @@ class Scopes:
         An associate name is none: it stands for what its selector selected
         where its construct began.
         """
-        found = self.find(path[0], at)
-        if isinstance(found, _Associated) and len(path) == 1:
+        if len(path) == 1 and self.is_associate_name(path[0], at):
             return False
 
-        start = self._follow(found, path[1:])
+        start = self._follow(path, at)
         if start is None:
             return False
 
@@ -1060,7 +1059,7 @@ class Scopes:
         if path is None:
             return None
 
-        return self._follow(self.find(path[0], at), path[1:])
+        return self._follow(path, at)
 
     def locate_receiver(
         self, path: Sequence[str], at: Base
@@ -1098,7 +1097,7 @@ class Scopes:
         origin = self.find_declaration(name, at)
         lookup = self.names.look_at(at)
         if origin is not None:
-            lookup = lookup.enter_declaring(origin)
+            lookup = lookup.enter_declaration(origin)
         return Receiver(found.type_spec, lookup, components)
 
     def _follow_selector(
@@ -1108,12 +1107,31 @@ class Scopes:
         selected = self.read_variable_path(found.selector, found.construct)
         return None if not selected else [*selected, *components]
 
-    def _follow(
-        self, found: _Associated | Named | None, components: Sequence[str]
-    ) -> _Start | None:
+    def find_start(self, path: Sequence[str], at: Base) -> DeclaredStart | None:
         """
-        Follow what ``find`` found for the first name of a path to the variable
-        that the path starts from.
+        Find the variable that a path of names at ``at`` starts from and its
+        declaration, following associate names to their selectors.
+
+        Returns None where the sources do not show it.
+        """
+        start = self._follow(path, at)
+        origin = (
+            None
+            if start is None
+            else self.find_declaration(start.name, start.at)
+        )
+        if start is None or origin is None:
+            return None
+
+        return DeclaredStart(
+            origin,
+            self.names.look_at(start.at).enter_declaration(origin),
+            start.components,
+        )
+
+    def _follow(self, path: Sequence[str], at: Base) -> _Start | None:
+        """
+        Follow a path of names at ``at`` to the variable that it starts from.
 
         The components of an associate name are those of what it stands for:
         under ``associate(p => points(j)%at)``, ``p%x`` starts from ``points``
@@ -1121,13 +1139,14 @@ class Scopes:
         Returns None where a selector on the way is no path of names (see
         ``read_path``).
         """
-        while isinstance(found, _Associated):
-            selected = self._follow_selector(found, components)
+        while isinstance(found := self.find(path[0], at), _Associated):
+            selected = self._follow_selector(found, path[1:])
             if selected is None:
                 return None
-            name, *components = selected
-            found = self.find(name, found.construct)
-        return _Start(found, components)
+
+            path = selected
+            at = found.construct
+        return _Start(path[0], at, found, path[1:])
 
     def is_associate_name(self, name: str, at: Base) -> bool:
         """Does ASSOCIATE or SELECT TYPE give ``name`` its meaning here?"""
@@ -1389,10 +1408,27 @@ class _Start(NamedTuple):
     path selects of it (see ``Scopes._follow``).
     """
 
+    name: str
+
+    # The node whose scopes say what the name means.
+    at: Base
+
     # What the innermost scope that names the variable makes it.
     # None where no scope names it.
     named: Named | None
 
+    components: Sequence[str]
+
+
+class DeclaredStart(NamedTuple):
+    """Where the variable that a path of names starts from is declared."""
+
+    origin: Declared
+
+    # The names that the scope declaring it sees.
+    lookup: VisibleNames
+
+    # What the path selects of it.
     components: Sequence[str]
 
 

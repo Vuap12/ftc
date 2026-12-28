@@ -18,7 +18,7 @@ from typing import Any, NamedTuple, TypedDict
 
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import list_specification_statements
+from compiler.frontend.resolver import SHAPING, list_specification_statements
 from compiler.frontend.syntax import (
     DoCounter,
     Module_Routine_Stmt,
@@ -28,6 +28,7 @@ from compiler.frontend.syntax import (
     find_entity_shape,
     find_header,
     find_part,
+    get_array_specs,
     get_designator,
     get_literal_kind,
     get_module_name,
@@ -39,9 +40,13 @@ from compiler.frontend.syntax import (
     join_module_routine,
     kind_of,
     list_children,
+    list_constant_names,
     list_dummy_argument_names,
+    list_entity_names,
+    list_equivalence_objects,
     list_written_in,
     parse_fortran,
+    read_base_name,
     require_part,
     walk_ancestors,
     walk_nodes,
@@ -65,13 +70,6 @@ from compiler.resident.editing import (
 )
 from compiler.scopes.resident_syntax import find_do_variable as find_do_variable
 from compiler.scopes.resident_syntax import write_text_of
-
-# A line that may end a main program without a name: END or END PROGRAM, also
-# where the statement, or the word END itself, goes on in the next line.
-_NAMELESS_END = re.compile(
-    r"^[ \t&\d]*(?:en?&|end[ \t]*(?:p[a-z]*[ \t]*)?(?:[&!;]|$))",
-    re.IGNORECASE | re.MULTILINE,
-)
 
 
 class Place(TypedDict):
@@ -714,10 +712,6 @@ def list_routines(
 
 def find_unnamed_program(text: str) -> Base | None:
     """Find the main program of a source that has no PROGRAM statement."""
-    # It ends without a name, unlike most units, so few sources are parsed.
-    if _NAMELESS_END.search(text) is None:
-        return None
-
     return next(
         (
             unit
@@ -1033,6 +1027,48 @@ def list_type_declarations(node: Base) -> Iterator[TypeDeclaration]:
         for statement in list_specification_statements(node)
         if kind_of(statement) == "Type_Declaration_Stmt"
     )
+
+
+def read_attributed_names(statement: Base) -> Mapping[str, Base | None]:
+    """
+    Read the lower-case names that a separate statement gives an attribute or
+    a shape.
+
+    Each has the array spec that the statement gives it, or None.
+    A type declaration and other statements give no names.
+    """
+    kind = kind_of(statement)
+    if kind == "Parameter_Stmt":
+        return dict.fromkeys(list_constant_names(statement))
+    if kind == "Intent_Stmt":
+        return dict.fromkeys(list_entity_names(statement))
+    if kind == "Equivalence_Stmt":
+        return dict.fromkeys(
+            map(read_base_name, list_equivalence_objects(statement))
+        )
+    if kind in SHAPING or kind == "Cray_Pointer_Stmt":
+        return get_array_specs(statement)
+    return {}
+
+
+def read_separate_attributes(
+    statements: Iterable[Base], kinds: Container[str] | None = None
+) -> dict[str, dict[str, Base | None]]:
+    """
+    Read the separate statements of the selected kinds by lower-case name.
+
+    Each kind gives its array spec or None. For ``target :: w(n), t``, only
+    ``w`` and ``t`` have a Target_Stmt, and only ``w`` has an array spec.
+    """
+    found: dict[str, dict[str, Base | None]] = {}
+    for statement in statements:
+        kind = kind_of(statement)
+        if kinds is not None and kind not in kinds:
+            continue
+
+        for name, spec in read_attributed_names(statement).items():
+            found.setdefault(name, {})[kind] = spec
+    return found
 
 
 def _list_component_definitions(definition: Base) -> Iterator[TypeDeclaration]:

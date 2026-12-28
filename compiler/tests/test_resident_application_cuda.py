@@ -4,6 +4,7 @@ writes.
 """
 
 import re
+from textwrap import dedent
 from typing import NamedTuple
 
 import pytest
@@ -14,11 +15,13 @@ from compiler.tests.resident_application_support import (
     BOX_OPTIONS,
     BOX_SELECTION,
     FieldRun,
+    build_and_run,
     build_programs,
     count_events,
     count_launches,
     run_field,
 )
+from compiler.tests.source_paths import RESIDENT
 
 pytestmark = pytest.mark.cuda
 
@@ -259,3 +262,37 @@ def test_budget_that_is_too_small_costs_time_and_says_so_once(
         == 1
     )
     assert consequence in "\n".join(trace)
+
+
+def test_calls_of_each_receiver_type_match_native_run(
+    tmp_path, resident_builder
+):
+    main = dedent("""\
+        program main
+          use frames
+          implicit none
+          real(8), allocatable, target :: a(:)
+          allocate(a(n))
+          a = 0
+          !$fort enter
+          call step(a, .true.)
+          call step(a, .true.)
+          !$fort leave
+          print '(*(f6.1))', a(1), planes%kept, top%kept
+          !$fort close
+        end program
+        """)
+    runs = build_and_run(
+        tmp_path,
+        resident_builder,
+        (RESIDENT / "application/shelves.f90").read_text(),
+        main,
+        "frames::step",
+        "frames::save_all",
+        "frames::frame_save",
+        "frames::fill_plane",
+        "frames::refill_frame",
+    )
+    assert count_launches(runs.device.trace) == 2
+    assert runs.device.output == runs.native.output
+    assert runs.native.output.split() == ["2.0", "6.0", "3.0", "60.0"]
