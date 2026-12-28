@@ -2159,10 +2159,10 @@ def test_cxx_extra_source_gets_its_options_in_generated_project(
     )
 
 
-def test_missing_header_stops_build_before_preparation(
+def test_missing_cxx_header_stops_build_before_preparation(
     tmp_path, monkeypatch, capsys
 ):
-    # `CPATH` leads to one of the two headers.
+    # `CPATH` leads to one of the two C++ headers.
     (tmp_path / "include/shapes").mkdir(parents=True)
     (tmp_path / "include/shapes/box.hpp").write_text("")
     monkeypatch.setenv("CPATH", str(tmp_path / "include"))
@@ -2210,7 +2210,7 @@ def test_missing_header_stops_build_before_preparation(
     assert capsys.readouterr().err == message
     assert not output.exists()
 
-    # `--prepare-only` needs no header.
+    # `--prepare-only` needs no C++ header.
     # `--build-prepared` does.
     main([*preparation, "--prepare-only"])
     capsys.readouterr()

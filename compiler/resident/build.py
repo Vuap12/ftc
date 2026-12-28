@@ -96,7 +96,7 @@ RUNTIME_LANGUAGES = "CXX;CUDA;Fortran"
 TOOLCHAIN_PROJECT = "toolchain"
 
 # Seconds a compiler may take to print its version, for a **Build cache** key,
-# or to look for headers.
+# or to look for C++ headers.
 PROBE_TIMEOUT = 60
 
 # What of a directory is no source of a build.
@@ -170,7 +170,7 @@ class Toolchain:
         )
         if result.returncode:
             raise RuntimeError(
-                f"{self.cxx} could not look for headers: {result.stderr.strip()}"
+                f"{self.cxx} could not look for C++ headers: {result.stderr.strip()}"
             )
 
         missing = result.stdout.splitlines()
