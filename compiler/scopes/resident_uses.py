@@ -78,7 +78,7 @@ from compiler.resident.callees import (
     INTRINSIC,
     INTRINSIC_ROUTINES,
     Callee,
-    has_intrinsic_type,
+    excludes_scalar_object,
     means_intrinsic,
 )
 from compiler.resident.names import Variable
@@ -355,8 +355,8 @@ class ArrayUses(NamedTuple):
     # ``is_askable_pointer``).
     pointers: set[str]
 
-    # Expressions evaluated before the old allocation goes, including the
-    # right side of an assignment and subscripts in a status specifier.
+    # Expressions evaluated before replacement and objects that can
+    # survive failure of a multi-object DEALLOCATE with STAT.
     before_release: tuple[Base, ...] = ()
 
 
@@ -758,13 +758,9 @@ class _ArrayUses:
             # is possible even for an unknown result.
             value = unwrap_parentheses(get_assignment_value(site.node))
             scopes = self.facts.get_call_model().scopes[self.routine.qualified]
-            defined = (
-                kind_of(value) == "Array_Constructor"
-                or has_intrinsic_type(value, scopes)
-                or any(
-                    matches_assignment(self.analysis, routine, (left, left))
-                    for routine in routines.values()
-                )
+            defined = excludes_scalar_object(value, scopes) or any(
+                matches_assignment(self.analysis, routine, (left, left))
+                for routine in routines.values()
             )
 
         if not defined:
@@ -1393,11 +1389,11 @@ def is_askable_pointer(binding: Binding, assigned: Collection[str]) -> bool:
     )
 
 
-def find_replacement_reads(
+def find_arrays_to_preserve(
     facts: ExportFacts, routine: Routine, uses: ArrayUses
 ) -> set[str]:
     """
-    Find arrays the host may read before replacing them.
+    Find arrays that may be read before replacement or survive a failure.
 
     A function can read a module array even when no argument names it.
     Include followed routines here since their own Host access comes too
@@ -1408,16 +1404,14 @@ def find_replacement_reads(
 
     def scan_body(owner: Routine) -> ArrayUses:
         # Bounds and character lengths can read module data on entry.
-        spec = find_part(owner.scope.node, "Specification_Part")
-        nodes = (
-            [
-                item
-                for item in walk(spec)
-                if kind_of(item) in SPECIFICATION_EXPRESSIONS
-            ]
-            if spec is not None
-            else []
-        )
+        # A result length can appear on the FUNCTION statement itself.
+        nodes = [
+            item
+            for part in ("Function_Stmt", "Specification_Part")
+            if (declarations := find_part(owner.scope.node, part)) is not None
+            for item in walk(declarations)
+            if kind_of(item) in SPECIFICATION_EXPRESSIONS
+        ]
         if owner.execution is not None:
             nodes.append(owner.execution)
         return collect_array_uses(facts, owner, nodes, checking_reads=True)
@@ -1429,13 +1423,20 @@ def find_replacement_reads(
             lambda: scan_body(owner),
         )
 
+    def is_target(binding: Binding) -> bool:
+        """Include a separate TARGET statement on the owning object."""
+        if "target" in binding.attributes:
+            return True
+        owner = getattr(binding, "component_object", binding)
+        scope = owner.declaring_scope
+        if scope is None:
+            return False
+        declared = facts.get_call_model().modules.read_scope(scope.node)
+        return owner.name in declared.targets
+
     # A TARGET dummy and the module object passed to it can name the
     # same storage even when the function reads only the module name.
-    targets = {
-        root
-        for root in uses.released
-        if "target" in uses.arrays[root].attributes
-    }
+    targets = {root for root in uses.released if is_target(uses.arrays[root])}
     dummy_targets = {root for root in targets if root.startswith("argument::")}
     needed: set[str] = set()
     seen: set[str] = set()
@@ -1453,7 +1454,7 @@ def find_replacement_reads(
         needed.update(reads.arrays)
         if targets:
             for root, binding in reads.arrays.items():
-                if "target" in binding.attributes:
+                if is_target(binding):
                     needed.update(
                         targets
                         if root.startswith("argument::")

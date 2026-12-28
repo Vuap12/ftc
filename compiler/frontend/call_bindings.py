@@ -521,16 +521,17 @@ class _OriginalTypes:
                 part.items[0] if kind_of(part) == "Part_Ref" else part
             ).lower()
             found = find_declaring_schema(schema, name, self.resolve)
-            if isinstance(found, ComponentSchema) and kind_of(part) == "Name":
-                schema = found
-                dtype, width = f"type({schema.name})", None
-                continue
-            if found is None or isinstance(found, ComponentSchema):
+            if found is None or (
+                found.component is None and kind_of(part) != "Name"
+            ):
                 raise CompilationError(
                     "original call component declaration unavailable: " + name
                 )
 
             schema, component = found
+            if component is None:
+                dtype, width = found.dtype, None
+                continue
             if schema.hides(component, scope):
                 raise CompilationError(
                     "original call component is inaccessible: " + name

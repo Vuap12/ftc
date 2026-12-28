@@ -98,7 +98,7 @@ from compiler.scopes.resident_uses import (
     check_lists_as_bound,
     collect_array_uses,
     collect_structure_fields,
-    find_replacement_reads,
+    find_arrays_to_preserve,
     find_table_uses,
     is_askable_pointer,
     list_fields_inside,
@@ -566,7 +566,7 @@ class _RoutineScan:
         )
         found: HostUses = {
             "arrays": list_touched_arrays(
-                uses, find_replacement_reads(self.facts, self.routine, uses)
+                uses, find_arrays_to_preserve(self.facts, self.routine, uses)
             ),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
         }

@@ -1680,21 +1680,33 @@ def _read_result_category(
     return None
 
 
-def has_intrinsic_type(operand: Base, scopes: Scopes) -> bool:
-    """Tell whether an operand cannot have a derived type."""
+def excludes_scalar_object(operand: Base, scopes: Scopes) -> bool:
+    """Tell whether the value cannot be a scalar of derived type."""
     value = unwrap_parentheses(operand)
+    if kind_of(value) == "Array_Constructor":
+        return True
     if _read_operand_type(value, value, scopes) is not None:
         return True
     if kind_of(value) != "Intrinsic_Function_Reference":
         return False
 
-    # Of the intrinsics in the IR, only MERGE can return a derived type.
     name = str(get_designator(value)).lower()
-    return (
-        name in INTRINSICS
-        and name != "merge"
-        and means_intrinsic(name, value, scopes)
-    )
+    if name not in INTRINSIC_FUNCTIONS or not means_intrinsic(
+        name, value, scopes
+    ):
+        return False
+
+    # Of the parser's intrinsics, only MERGE, TRANSFER and NULL can
+    # produce a scalar of derived type.
+    if name == "merge":
+        return any(
+            excludes_scalar_object(argument, scopes)
+            for argument, dummy in pair_actuals(
+                INTRINSICS[name].keywords, list_actual_arguments(value)
+            )
+            if dummy in {"tsource", "fsource"}
+        )
+    return name not in {"transfer", "null"}
 
 
 def _read_operand_type(

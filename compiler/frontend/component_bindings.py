@@ -212,11 +212,25 @@ def register_types(scope: Scope, spec: Base | None) -> None:
     scope.component_types = schemas
 
 
+class ComponentDeclaration(NamedTuple):
+    """The declaring type and component, or the selected parent type alone."""
+
+    schema: ComponentSchema
+    component: Component | None
+
+    @property
+    def dtype(self) -> str:
+        """The selected type as a lower-case declaration."""
+        if self.component is None:
+            return f"type({self.schema.name})"
+        return str(self.component.dtype).lower()
+
+
 def find_declaring_schema(
     schema: ComponentSchema,
     member: str,
     resolve: Callable[[Scope, str], ComponentSchema | None],
-) -> tuple[ComponentSchema, Component] | ComponentSchema | None:
+) -> ComponentDeclaration | None:
     """
     Find the type that declares a component of a type, and the declaration.
 
@@ -232,9 +246,10 @@ def find_declaring_schema(
     """
     for current in _list_schemas(schema, resolve):
         if member in current.members:
-            return current, current.members[member]
+            return ComponentDeclaration(current, current.members[member])
         if current.parent == member:
-            return resolve(current.scope, member)
+            parent = resolve(current.scope, member)
+            return ComponentDeclaration(parent, None) if parent else None
     return None
 
 
@@ -449,7 +464,7 @@ def holds_unlisted_array(
 
 def _find_declaration(
     analysis: SourceEffects, scope: Scope, typename: str | None, member: str
-) -> tuple[ComponentSchema, Component] | None:
+) -> ComponentDeclaration | None:
     """
     Find the type that declares a component of the type that ``typename`` means
     in ``scope``, and the declaration.
@@ -461,10 +476,7 @@ def _find_declaration(
     )
     if schema is None:
         return None
-    found = find_declaring_schema(
-        schema, member, analysis.derived_types.resolve
-    )
-    return None if isinstance(found, ComponentSchema) else found
+    return find_declaring_schema(schema, member, analysis.derived_types.resolve)
 
 
 def find_declaring_type(
@@ -480,7 +492,7 @@ def find_declaring_type(
     found = _find_declaration(
         analysis, scope, _read_typename(dtype) or _read_classname(dtype), member
     )
-    return found[0].name if found is not None else None
+    return found.schema.name if found is not None else None
 
 
 def find_member(
@@ -497,23 +509,18 @@ def find_member(
     Returns None where the sources do not say. Unlike a binding, this is also
     there for a pointer or an allocatable component.
     """
-    typename = _read_typename(dtype) or _read_classname(dtype)
-    resolve = analysis.derived_types.resolve
-    owner = resolve(scope, typename) if typename else None
-    if owner is None:
-        return None
-    found = find_declaring_schema(owner, member, resolve)
+    found = _find_declaration(
+        analysis, scope, _read_typename(dtype) or _read_classname(dtype), member
+    )
     if found is None:
         return None
-    if isinstance(found, ComponentSchema):
-        return Member(f"type({found.name})", frozenset(), 0, found.scope)
 
-    schema, component = found
+    component = found.component
     return Member(
-        str(component.dtype).lower(),
-        component.flags,
-        len(component.axes),
-        schema.scope,
+        found.dtype,
+        component.flags if component else frozenset(),
+        len(component.axes) if component else 0,
+        found.schema.scope,
     )
 
 
@@ -575,19 +582,19 @@ def _bind_field(
             "source component declaration is unavailable: " + member
         )
 
-    if isinstance(found, ComponentSchema):
+    if found.component is None:
         # A parent component narrows the declared type without changing
         # storage: ext%base%c and ext%c have the same resource.
         binding = replace(
             parent,
             name=str(node).lower(),
-            dtype=f"type({found.name})",
-            declaring_scope=found.scope,
+            dtype=found.dtype,
+            declaring_scope=found.schema.scope,
         )
         binding.component_object = getattr(parent, "component_object", parent)
-        return binding, found.scope
+        return binding, found.schema.scope
 
-    schema, component = found
+    schema, component = found.schema, found.component
     flags = component.flags
     if schema.hides(component, consumer_scope):
         raise CompilationError(
@@ -770,10 +777,10 @@ def _bind_list(
         _read_typename(table.dtype),
         member,
     )
-    if found is None:
+    if found is None or found.component is None:
         raise unsupported
 
-    schema, component = found
+    schema, component = found.schema, found.component
     flags, axes = component.flags, component.axes
     if (
         len(axes) != 1

@@ -82,13 +82,17 @@ REPLACEMENTS = [
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
 @pytest.mark.parametrize(
-    "guard",
-    ["{x}(1) > 3", "size({x}) > 3", "allocated({x}) .and. n > 3", "n > 3"],
+    ("label", "guard"),
+    [
+        ("", "{x}(1) > 3"),
+        ("", "size({x}) > 3"),
+        ("", "allocated({x}) .and. n > 3"),
+        ("20 ", "n > 3"),
+    ],
 )
 def test_conditional_replacement_takes_before_test(
-    tmp_path, array, action, guard
+    tmp_path, array, action, label, guard
 ):
-    label = "20 " if guard == "n > 3" else ""
     statement = f"{label}if ({guard.format(x=array)}) {action}"
     host = extract_host_code(prepare_step(tmp_path, statement, array=array))
     assert host.index(take(array)) < host.index(statement.replace(" ", ""))
@@ -325,37 +329,46 @@ def test_constant_size_component(tmp_path, statement, access):
     ("statement", "access"),
     [
         ("out%in = other", release),
-        ("if (n > 3) out%in = other", release),
         ("if (out%in%c(1) > 3) out%in = other", take),
         ("out%in = scaled(out%in)", take),
         ("other = out%in", observe),
-        ("read(10, *) out%in", take),
         ("out = outer_t(other)", release),
         ("out = outer_t(out%in)", take),
     ],
 )
 def test_nested_object_access(tmp_path, statement, access):
-    component = (
-        "real(8) :: c(10)"
-        if statement.startswith("read")
-        else "real(8), allocatable :: c(:)"
+    host = extract_host_code(
+        prepare_step(tmp_path, statement, array="out%in%c", routines=SCALE)
     )
+    assert host.index(access("out%in%c")) < host.index(
+        statement.replace(" ", "")
+    )
+    if access != release:
+        assert release("out%in%c") not in host
+
+
+def test_nested_object_releases_inside_if(tmp_path):
+    host = extract_host_code(
+        prepare_step(tmp_path, "if (n > 3) out%in = other", array="out%in%c")
+    )
+    assert (
+        host.index("if(n>3)then")
+        < host.index(release("out%in%c"))
+        < host.index("out%in=other")
+    )
+
+
+def test_read_into_nested_object_takes_constant_size_array(tmp_path):
     host = extract_host_code(
         prepare_step(
             tmp_path,
-            statement,
+            "read(10, *) out%in",
             array="out%in%c",
-            routines=SCALE,
-            component=component,
+            component="real(8) :: c(10)",
         )
     )
-    position = host.index(access("out%in%c"))
-    if statement.startswith("if (n"):
-        assert host.index("if(n>3)then") < position < host.index("out%in=other")
-    else:
-        assert position < host.index(statement.replace(" ", ""))
-    if access != release:
-        assert release("out%in%c") not in host
+    assert host.index(take("out%in%c")) < host.index("read(10,*)out%in")
+    assert release("out%in%c") not in host
 
 
 def test_nested_object_replaced_between_entries(tmp_path):
@@ -457,6 +470,9 @@ class Assignment(NamedTuple):
         Assignment("3", "integer", "r", take("l%c")),
         Assignment("int(b(1))", "integer", "r", take("l%c")),
         Assignment("size(b)", "integer", "r", take("l%c")),
+        Assignment("shape(b)", "integer, dimension(:)", "r(1)", take("l%c")),
+        Assignment("sum([1, 2])", "integer", "r", take("l%c")),
+        Assignment("merge(1, 2, n > 0)", "integer", "r", take("l%c")),
     ],
 )
 @pytest.mark.parametrize("explicit_call", [False, True])
@@ -677,9 +693,16 @@ def test_bound_calls_operator_reading_old_values(tmp_path, extent):
 
 @pytest.mark.parametrize("separate", [False, True])
 @pytest.mark.parametrize(
-    "rhs", ["values", "+values", "values + 1", "make()", "other"]
+    ("rhs", "defined"),
+    [
+        ("values", True),
+        ("+values", True),
+        ("values + 1", True),
+        ("make()", True),
+        ("other", False),
+    ],
 )
-def test_array_operand_of_defined_assignment(tmp_path, rhs, separate):
+def test_array_operand_of_defined_assignment(tmp_path, rhs, defined, separate):
     declaration = "integer :: values(2)"
     if separate:
         declaration = dedent("""\
@@ -711,8 +734,8 @@ def test_array_operand_of_defined_assignment(tmp_path, rhs, separate):
     )
     _, body = host.split("subroutineassign()")
     caller, callee = body.split("subroutineadd_to(l,r)")
-    if rhs == "other":
-        assert caller.index(release("obj%c")) < caller.index("obj=other")
+    if not defined:
+        assert caller.index(release("obj%c")) < caller.index(f"obj={rhs}")
     else:
         assert "resident%" not in caller
         assert callee.index(take("l%c")) < callee.index("l%c=l%c+r(1)")
@@ -772,10 +795,14 @@ def test_failed_deallocation_can_leave_another_array_allocated(
         ("obj = x", "obj%c"),
     ],
 )
-def test_dummy_target_can_alias_module_object(tmp_path, statement, array):
+@pytest.mark.parametrize("separate", [False, True])
+def test_dummy_target_can_alias_module_object(
+    tmp_path, statement, array, separate
+):
     routine = dedent(f"""\
         subroutine repl(x)
-          type(holder), target, intent(inout) :: x
+          type(holder), intent(inout){"" if separate else ", target"} :: x
+          {"target :: x" if separate else ""}
           {statement}
         end subroutine""")
     host = extract_host_code(
@@ -812,3 +839,27 @@ def test_outer_assignment_calls_component_assignment(tmp_path, passed):
     assert release("out%in%c") not in host
     assert host.index(take("out%in%c")) < host.index("out=other_out")
     assert host.index(take("l%c")) < host.index("l%c=l%c+r%c")
+
+
+@pytest.mark.parametrize("length", ["int(obj%c(1))", "getsize()"])
+@pytest.mark.parametrize("prefix", [True, False])
+def test_result_length_reads_old_values(tmp_path, length, prefix):
+    dtype = f"character(len={length})"
+    routines = dedent(f"""\
+        pure integer function getsize()
+          getsize = int(obj%c(1))
+        end function
+        {dtype if prefix else ""} function chars()
+          {"" if prefix else f"{dtype} :: chars"}
+          chars = repeat('a', len(chars))
+        end function""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            "obj = holder([real(len_trim(chars()), 8)])",
+            array="obj%c",
+            routines=routines,
+        )
+    )
+    assert release("obj%c") not in host
+    assert host.index(take("obj%c")) < host.index("obj=holder(")
