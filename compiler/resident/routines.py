@@ -22,7 +22,6 @@ from compiler.frontend.syntax import (
     DoCounter,
     Module_Routine_Stmt,
     Separate_Module_Subprogram,
-    collect_contiguous_names,
     find_dimension,
     find_do_counter,
     find_entity_shape,
@@ -41,7 +40,7 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_written_in,
     parse_fortran,
-    read_array_statements,
+    read_attribute_statements,
     require_part,
     walk_ancestors,
     walk_nodes,
@@ -1062,8 +1061,8 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
     definitions of a derived type.
     """
     spec = find_part(node, "Specification_Part")
-    contiguous = collect_contiguous_names(spec)
-    assumed_rank = read_array_statements(spec).assumed_rank
+    separate = read_attribute_statements(spec)
+    contiguous = separate.contiguous
     found: dict[str, Declaration] = {}
     for declaration in (
         *list_type_declarations(node),
@@ -1079,7 +1078,7 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
 
         for entity in declaration.entities:
             name = read_entity_name(entity)
-            bounds = assumed_rank.get(name) or find_entity_shape(
+            bounds = separate.assumed_rank.get(name) or find_entity_shape(
                 entity, dimension
             )
             attributes = common

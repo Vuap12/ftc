@@ -341,7 +341,7 @@ def write_out_association(
     )
 
 
-def _list_associations(construct: Base) -> list[Association]:
+def _list_construct_associations(construct: Base) -> list[Association]:
     """
     List the ``(associate name, selector)`` pairs of an ASSOCIATE or a SELECT
     TYPE or SELECT RANK construct.
@@ -358,7 +358,9 @@ def list_associate_names(construct: Base) -> list[str]:
     List the lower-case associate names of a construct: ``p`` and ``w`` for
     ``associate(p => points(j), w => a(j))``.
     """
-    return [str(name).lower() for name, _ in _list_associations(construct)]
+    return [
+        str(name).lower() for name, _ in _list_construct_associations(construct)
+    ]
 
 
 def _find_reason_to_keep(
@@ -373,7 +375,7 @@ def _find_reason_to_keep(
     """
     subscripted: set[str] = set()
     bases: set[str] = set()
-    for name, selector in _list_associations(construct):
+    for name, selector in _list_construct_associations(construct):
         if _may_call_function(selector, construct, scopes):
             return f"the selector of {name} may call a function: {collapse_blanks(selector)}"
 
@@ -438,7 +440,7 @@ def _find_reason_to_keep(
     reach = {name: scopes.find_reach(name, construct) for name in subscripted}
     through_pointers = sorted(
         str(name).lower()
-        for name, selector in _list_associations(construct)
+        for name, selector in _list_construct_associations(construct)
         if scopes.may_go_through_pointer(read_path(selector) or [], construct)
     )
     calls = (Reach.CALLS in reach.values() or bool(through_pointers)) and (
@@ -463,7 +465,7 @@ def _find_reason_to_keep(
     # A use of an associate name that it hides is a use of the inner one.
     for inner in _list_inner_scopes(construct, scopes):
         used = set(list_names_in(inner.region))
-        for name, selector in _list_associations(construct):
+        for name, selector in _list_construct_associations(construct):
             hidden = inner.names & set(list_names_in(selector))
             if hidden and str(name).lower() in used - inner.names:
                 return f"the selector of {name} reads {', '.join(sorted(hidden))}, which an inner scope hides"
@@ -560,7 +562,7 @@ def _list_inner_scopes(
         *list_associate_names(construct),
         *(
             name
-            for _name, selector in _list_associations(construct)
+            for _name, selector in _list_construct_associations(construct)
             for name in list_names_in(selector)
         ),
     }
@@ -1242,7 +1244,9 @@ class Scopes:
             ):
                 selectors = {
                     str(associate_name).lower(): selector
-                    for associate_name, selector in _list_associations(outer)
+                    for associate_name, selector in _list_construct_associations(
+                        outer
+                    )
                 }
                 if name in selectors:
                     return _Associated(outer, selectors[name])
@@ -1440,7 +1444,7 @@ def _write_out(construct: Base, lines: Sequence[str]) -> list[str]:
     # Its components are written without blanks around ``%``.
     replacements = {
         str(name).lower(): re.sub(r"\s*%\s*", "%", collapse_blanks(selector))
-        for name, selector in _list_associations(construct)
+        for name, selector in _list_construct_associations(construct)
     }
 
     inner_names = _map_inner_names(construct)

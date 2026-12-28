@@ -227,8 +227,8 @@ class Select_Rank_Stmt(StmtBase, ScopingRegionMixin):
         return None
 
     def get_scope_name(self) -> str:
-        # Distinguish even unnamed constructs in this parse. The table
-        # lives only as long as the parse, and ':' cannot occur in a name.
+        # Distinguish even unnamed constructs in this parse.
+        # The table lives only for the parse and ':' cannot occur in a name.
         return f"rank:{id(self)}"
 
     def get_start_name(self) -> str | None:
@@ -283,10 +283,22 @@ class Select_Rank_Construct(BlockBase):
             match_name_classes=(Select_Rank_Case_Stmt,),
         )
         if block:
+            # Check repeated guards without evaluating constant expressions.
+            guards: set[str] = set()
             for node in block[0]:
-                if isinstance(node, (Select_Rank_Case_Stmt, End_Select_Stmt)):
-                    break
-                if kind_of(node) not in {"Comment", "Select_Rank_Stmt"}:
+                if isinstance(node, Select_Rank_Case_Stmt):
+                    keyword, rank, _ = node.items
+                    guard = keyword if rank is None else str(rank)
+                    if guard in guards:
+                        raise FortranSyntaxError(
+                            reader, "duplicate RANK branch"
+                        )
+                    guards.add(guard)
+                elif not guards and kind_of(node) not in {
+                    "Comment",
+                    "Select_Rank_Stmt",
+                    "End_Select_Stmt",
+                }:
                     raise FortranSyntaxError(reader, "expected a RANK branch")
         return block
 
@@ -1526,16 +1538,6 @@ def list_entity_names(statement: Base) -> list[str]:
     ]
 
 
-def collect_contiguous_names(spec: Base | None) -> set[str]:
-    """Collect names given CONTIGUOUS by statements in this scope alone."""
-    return {
-        name
-        for statement in list_children(spec)
-        if kind_of(statement) == "Contiguous_Stmt"
-        for name in list_entity_names(statement)
-    }
-
-
 def list_equivalence_objects(statement: Base) -> list[Base]:
     """
     List the objects that an EQUIVALENCE statement makes share storage:
@@ -1803,28 +1805,49 @@ def get_array_specs(statement: Base) -> dict[str, Base | None]:
     return specs
 
 
+# Statements that may give Dummy arguments an array specification.
+ARRAY_ATTRIBUTES = frozenset(
+    {"Dimension_Stmt", "Target_Stmt", "Allocatable_Stmt", "Pointer_Stmt"}
+)
+_DUMMY_ATTRIBUTES = frozenset(
+    {"Contiguous_Stmt", "Intent_Stmt", "Optional_Stmt", "Value_Stmt"}
+)
+
+
 @dataclass
-class ArrayStatements:
-    """The names and assumed ranks given by DIMENSION and TARGET statements."""
+class AttributeStatements:
+    """Attributes given separately from the type in one specification part."""
 
     names_by_kind: dict[str, set[str]] = field(default_factory=dict)
     assumed_rank: dict[str, Base] = field(default_factory=dict)
 
+    @property
+    def contiguous(self) -> set[str]:
+        return self.names_by_kind.get("Contiguous_Stmt", set())
 
-def read_array_statements(spec: Base | None) -> ArrayStatements:
-    """Collect array specifications given separately from the type."""
-    arrays = ArrayStatements()
+
+def read_attribute_statements(spec: Base | None) -> AttributeStatements:
+    """Collect names and assumed ranks given by separate Dummy attributes."""
+    attributes = AttributeStatements()
     for statement in list_children(spec):
         kind = kind_of(statement)
-        if kind in {"Dimension_Stmt", "Target_Stmt"}:
+        if kind in ARRAY_ATTRIBUTES:
             specs = get_array_specs(statement)
-            arrays.names_by_kind.setdefault(kind, set()).update(specs)
-            arrays.assumed_rank.update(
+            names = list(specs)
+            attributes.assumed_rank.update(
                 (name, shape)
                 for name, shape in specs.items()
                 if isinstance(shape, Assumed_Rank_Spec)
             )
-    return arrays
+        elif kind in _DUMMY_ATTRIBUTES or kind in {
+            "Asynchronous_Stmt",
+            "Volatile_Stmt",
+        }:
+            names = list_entity_names(statement)
+        else:
+            continue
+        attributes.names_by_kind.setdefault(kind, set()).update(names)
+    return attributes
 
 
 def _inherit_declarations(header: Base) -> Iterator[Base]:
@@ -1847,19 +1870,9 @@ def _inherit_declarations(header: Base) -> Iterator[Base]:
             "External_Stmt",
         }:
             declared = list_declared_names(statement)
-        elif kind in {
-            "Contiguous_Stmt",
-            "Intent_Stmt",
-            "Value_Stmt",
-            "Optional_Stmt",
-        }:
+        elif kind in _DUMMY_ATTRIBUTES:
             declared = list_entity_names(statement)
-        elif kind in {
-            "Dimension_Stmt",
-            "Pointer_Stmt",
-            "Target_Stmt",
-            "Allocatable_Stmt",
-        }:
+        elif kind in ARRAY_ATTRIBUTES:
             declared = list(get_array_specs(statement))
         else:
             continue

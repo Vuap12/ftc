@@ -48,7 +48,6 @@ from compiler.frontend.source_scopes import (
     make_schema_lookup,
 )
 from compiler.frontend.syntax import (
-    collect_contiguous_names,
     find_dimension,
     find_entity_initializer,
     find_entity_shape,
@@ -64,7 +63,7 @@ from compiler.frontend.syntax import (
     list_children,
     list_dummy_argument_names,
     list_written_in,
-    read_array_statements,
+    read_attribute_statements,
     read_entity_name,
     require_header,
     require_part,
@@ -272,7 +271,7 @@ def _can_resolve_call(origins: Origins) -> bool:
     )
 
 
-def _names_no_variable(scope: Scope, name: str) -> bool:
+def _blocks_fixed_rank_lookup(scope: Scope, name: str) -> bool:
     """
     Stop lookup where a name cannot resolve to a fixed-rank variable.
 
@@ -435,7 +434,7 @@ class SourceEffects:
             self.resolver,
             self.modules,
             lambda scope, name: scope.bindings.get(name),
-            closed=_names_no_variable,
+            closed=_blocks_fixed_rank_lookup,
         )
         self.assumed_rank = Lookup(
             self.resolver,
@@ -764,8 +763,8 @@ class SourceEffects:
         scope.kinds = KindScope(
             spec, scope.parent.kinds if scope.parent else None
         )
-        arrays = read_array_statements(spec)
-        scope.assumed_rank = set(arrays.assumed_rank)
+        attributes = read_attribute_statements(spec)
+        scope.assumed_rank = set(attributes.assumed_rank)
         issues: list[str] = []
         for node in list_children(spec):
             name = kind_of(node)
@@ -785,21 +784,24 @@ class SourceEffects:
                 )
             elif name == "Type_Declaration_Stmt":
                 self._declare(scope, node, arguments, qualified)
-            elif name not in arrays.names_by_kind and name not in {
+            elif name not in attributes.names_by_kind and name not in {
                 "Access_Stmt",
-                "Contiguous_Stmt",
                 "Implicit_Part",
                 "Comment",
                 "Derived_Type_Def",
             }:
                 issues.append(f"specification effect unavailable: {name}")
 
-        # A TARGET statement can precede the assumed-rank declaration.
-        for kind, names in arrays.names_by_kind.items():
-            if not scope.assumed_rank.issuperset(names):
+        # Attributes may precede the type declaration.
+        # An unsupported attribute on host-only data does not prevent
+        # other Nests from becoming Entries.
+        for kind, names in attributes.names_by_kind.items():
+            if kind != "Contiguous_Stmt" and not scope.assumed_rank.issuperset(
+                names
+            ):
                 issues.append(f"specification effect unavailable: {kind}")
 
-        for name in collect_contiguous_names(spec):
+        for name in attributes.contiguous:
             if name in scope.bindings:
                 scope.bindings[name].attributes |= {"contiguous"}
 

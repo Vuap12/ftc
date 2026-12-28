@@ -33,7 +33,6 @@ from compiler.frontend.kinds import (
 )
 from compiler.frontend.resolver import Resolver
 from compiler.frontend.syntax import (
-    collect_contiguous_names,
     find_entity_shape,
     find_part,
     find_result_type_spec,
@@ -48,6 +47,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_children,
     list_dummy_argument_names,
+    list_entity_names,
     list_written_in,
     open_file_reader,
     read_implicit_types,
@@ -1107,18 +1107,10 @@ class _Lowerer:
         Also accept CONTIGUOUS statements, IMPLICIT NONE and USE of an
         intrinsic module, such as `use iso_fortran_env`.
         """
-        # A separate DIMENSION can follow the type. Report the unsupported
-        # statement before mistaking a CONTIGUOUS array for a scalar.
-        if (dimension := find_part(node, "Dimension_Stmt")) is not None:
-            raise self.make_error(
-                f"unsupported specification statement Dimension_Stmt: {dimension}",
-                dimension,
-            )
-
-        declarations: list[_Declaration] = []
-        scope = _DeclarationScope(
-            arguments, kinds, collect_contiguous_names(node)
-        )
+        # Check separate statements before deciding whether a CONTIGUOUS
+        # entity is a scalar, since one of them can supply its shape.
+        statements: list[Base] = []
+        contiguous: set[str] = set()
         for child in node.content:
             kind = kind_of(child)
             if kind == "Type_Declaration_Stmt":
@@ -1150,7 +1142,9 @@ class _Lowerer:
                         )
                     continue
 
-                declarations.extend(self.read_declaration(child, scope))
+                statements.append(child)
+            elif kind == "Contiguous_Stmt":
+                contiguous.update(list_entity_names(child))
             elif kind == "Use_Stmt" and (
                 use := read_use_statement(child)
             ).module in {*INTRINSIC_KINDS, *IEEE_MODULES}:
@@ -1168,13 +1162,18 @@ class _Lowerer:
                         raise self.make_error(
                             "only IMPLICIT NONE is supported", item
                         )
-            elif kind not in {"Comment", "Contiguous_Stmt"}:
+            elif kind != "Comment":
                 raise self.make_error(
                     f"unsupported specification statement {kind}: {child}",
                     child,
                 )
 
-        return declarations
+        scope = _DeclarationScope(arguments, kinds, contiguous)
+        return [
+            declaration
+            for statement in statements
+            for declaration in self.read_declaration(statement, scope)
+        ]
 
     def read_declaration(
         self,

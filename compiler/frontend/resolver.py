@@ -38,6 +38,7 @@ from typing import NamedTuple, Protocol
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.syntax import (
+    ARRAY_ATTRIBUTES,
     find_header,
     find_part,
     get_access_spec,
@@ -99,15 +100,7 @@ _UNDECIDING = frozenset({"Asynchronous_Stmt", "Volatile_Stmt"})
 
 # The statements that give names an array spec or storage, which
 # ``syntax.get_array_specs`` reads.
-SHAPING = frozenset(
-    {
-        "Allocatable_Stmt",
-        "Common_Stmt",
-        "Dimension_Stmt",
-        "Pointer_Stmt",
-        "Target_Stmt",
-    }
-)
+SHAPING = ARRAY_ATTRIBUTES | {"Common_Stmt"}
 
 # The statements whose names are no variables.
 _NO_VARIABLES = frozenset(

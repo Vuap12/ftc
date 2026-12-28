@@ -145,6 +145,12 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
     [
         "real :: x(..)",
         "real, dimension(..) :: x",
+        "real :: x(..)\nintent(in) :: x",
+        "optional :: x\nreal :: x(..)",
+        "real :: x(..)\nallocatable :: x",
+        "real :: x(..)\npointer :: x",
+        "real :: x(..)\nasynchronous :: x",
+        "real :: x(..)\nvolatile :: x",
         dedent("""\
             target x
             real :: x(..)"""),
@@ -281,6 +287,9 @@ def test_separate_module_body_inherits_contiguity_per_dummy():
         ("select rank (x)", "rank ( )"),
         ("select rank (x)", "rank (1, 2)"),
         ("select rank (x)", "continue"),
+        ("select rank (x)", "rank default\n        rank default"),
+        ("select rank (x)", "rank (*)\n        rank (*)"),
+        ("select rank (x)", "rank (1)\n        rank (1)"),
     ],
 )
 def test_malformed_select_rank_fails_parsing(opening, guard):
@@ -294,21 +303,6 @@ def test_malformed_select_rank_fails_parsing(opening, guard):
         """)
     with pytest.raises(FortranSyntaxError):
         parse_fortran(source)
-
-
-@pytest.mark.parametrize(
-    ("attribute", "statement"),
-    [(", contiguous", ""), ("", "contiguous :: x")],
-)
-def test_lowering_rejects_contiguous_scalar(tmp_path, attribute, statement):
-    routine = dedent(f"""\
-        subroutine fill(x)
-        real{attribute} :: x
-        {statement}
-        end subroutine
-        """)
-    with pytest.raises(CompilationError, match="CONTIGUOUS requires an array"):
-        lower_file(write_module(tmp_path, routine), "fill")
 
 
 def test_contiguous_statement_allows_inlining(tmp_path):
@@ -365,18 +359,67 @@ def test_rank_associate_can_shadow_intrinsic(tmp_path, rank, indices):
     ("attribute", "statement"),
     [(", contiguous", ""), ("", "contiguous :: x")],
 )
-def test_lowering_reports_unsupported_separate_shape(
-    tmp_path, attribute, statement
+@pytest.mark.parametrize(
+    ("shape", "error"),
+    [
+        ("", "CONTIGUOUS requires an array"),
+        (
+            "dimension x(:)",
+            "unsupported specification statement Dimension_Stmt",
+        ),
+        ("target x(:)", "unsupported specification statement Target_Stmt"),
+        ("pointer x(:)", "unsupported specification statement Pointer_Stmt"),
+    ],
+)
+def test_lowering_checks_contiguous_shape(
+    tmp_path, attribute, statement, shape, error
 ):
     routine = dedent(f"""\
         subroutine fill(x)
         real{attribute} :: x
-        dimension x(:)
+        {shape}
         {statement}
         end subroutine
         """)
-    with pytest.raises(
-        CompilationError,
-        match="unsupported specification statement Dimension_Stmt",
-    ):
+    with pytest.raises(CompilationError, match=error):
         lower_file(write_module(tmp_path, routine), "fill")
+
+
+def test_section_of_rank_associate_keeps_nest_on_host(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..)
+          real, intent(out) :: a(:)
+          integer :: i
+          select rank (v => x)
+          rank (1)
+            associate (w => v(:))
+              do i = 1, 10
+                a(i) = w(i)
+              end do
+            end associate
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 0
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]
+
+
+def test_separate_attribute_on_mixed_ranks_keeps_fixed_rank_check(tmp_path):
+    path = write_module(
+        tmp_path,
+        dedent("""\
+        subroutine fill(x, y)
+          real :: x(..), y(:)
+          intent(in) :: x, y
+        end subroutine
+        """),
+    )
+    fill = SourceEffects([path]).routines["example::fill"]
+    assert "specification effect unavailable: Intent_Stmt" in fill.issues
