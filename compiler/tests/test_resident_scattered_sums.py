@@ -656,6 +656,16 @@ def test_nest_whose_additions_depend_on_each_other_is_not_split(old, new):
     ) == (changed, [])
 
 
+def test_scattered_split_leaves_nest_with_masked_addition_whole():
+    masked = SOURCES.replace(
+        "  q(xi+1,yj,zk) =", "  if (xi > 0) q(xi+1,yj,zk) ="
+    )
+    assert masked != SOURCES
+    assert lower_scattered_sums(
+        masked, ["forcing::sources"], unordered=["*"]
+    ) == (masked, [])
+
+
 def test_nest_whose_copies_would_repeat_label_is_not_split():
     labelled = SOURCES.replace("  xi = up(i)%xi", "10 xi = up(i)%xi")
     assert labelled != SOURCES

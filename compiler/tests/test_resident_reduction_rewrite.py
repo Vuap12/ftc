@@ -945,9 +945,180 @@ ORDERED_SPLITS = {
     ),
 }
 
+MASKED_SPLITS = {
+    "masked update": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        if (x(i) > 0) x(i) = x(i) + 1
+        """,
+        "s = max(s, abs(x(i)))",
+        "if (x(i) > 0) x(i) = x(i) + 1",
+    ),
+    "masked accumulation": SplitCase(
+        """\
+        x(i) = x(i) + 1
+        if (x(i) < 2) s = max(s, abs(x(i)))
+        """,
+        "x(i) = x(i) + 1",
+        "if (x(i) < 2) s = max(s, abs(x(i)))",
+    ),
+    "masked update of another array": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        if (x(i) > 0) y(i) = x(i) + 1
+        """,
+        "if (x(i) > 0) y(i) = x(i) + 1",
+        "s = max(s, abs(x(i)))",
+    ),
+    # The nest of the accumulation keeps the headers that decide whether its
+    # branch runs, and no later ones.
+    "branches": SplitCase(
+        """\
+        if (x(i) > 1) then
+          y(i) = 1
+        else if (x(i) > 0) then
+          s = max(s, x(i))
+          y(i) = 2
+        else if (x(i) > -1) then
+          y(i) = 3
+        else
+          y(i) = 4
+        end if
+        """,
+        """\
+        if (x(i) > 1) then
+          y(i) = 1
+        else if (x(i) > 0) then
+          y(i) = 2
+        else if (x(i) > -1) then
+          y(i) = 3
+        else
+          y(i) = 4
+        end if
+        """,
+        """\
+        if (x(i) > 1) then
+        else if (x(i) > 0) then
+          s = max(s, x(i))
+        end if
+        """,
+    ),
+    "branches apart": SplitCase(
+        """\
+        ! Which half.
+        if (x(i) > 0) then  ! upper
+          s = max(s, x(i))
+        else
+          ! Reset.
+          x(i) = 0  ! none
+        end if
+        """,
+        """\
+        if (x(i) > 0) then  ! upper
+          s = max(s, x(i))
+        end if
+        """,
+        """\
+        ! Which half.
+        if (x(i) > 0) then  ! upper
+        else
+          ! Reset.
+          x(i) = 0  ! none
+        end if
+        """,
+    ),
+    "nested": SplitCase(
+        """\
+        if (y(i) > 0) then
+          if (x(i) > 0) then
+            s = max(s, x(i))
+          end if
+          x(i) = x(i) - 1
+        end if
+        """,
+        """\
+        if (y(i) > 0) then
+          if (x(i) > 0) then
+            s = max(s, x(i))
+          end if
+        end if
+        """,
+        """\
+        if (y(i) > 0) then
+          x(i) = x(i) - 1
+        end if
+        """,
+    ),
+    "scalar of condition": SplitCase(
+        """\
+        p = x(i) * 2
+        if (p > 1) s = max(s, y(i))
+        x(i) = 0
+        """,
+        """\
+        p = x(i) * 2
+        if (p > 1) s = max(s, y(i))
+        """,
+        """\
+        p = x(i) * 2
+        x(i) = 0
+        """,
+    ),
+    "scalar assigned in every branch": SplitCase(
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else
+          p = -2 * x(i)
+        end if
+        s = max(s, p)
+        x(i) = p
+        """,
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else
+          p = -2 * x(i)
+        end if
+        s = max(s, p)
+        """,
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else
+          p = -2 * x(i)
+        end if
+        x(i) = p
+        """,
+    ),
+    "scalar of one branch": SplitCase(
+        """\
+        if (x(i) > 0) then
+          p = 3 * x(i)
+          s = max(s, p)
+          x(i) = p
+        end if
+        """,
+        """\
+        if (x(i) > 0) then
+          p = 3 * x(i)
+          s = max(s, p)
+        end if
+        """,
+        """\
+        if (x(i) > 0) then
+          p = 3 * x(i)
+          x(i) = p
+        end if
+        """,
+    ),
+}
+
 
 @pytest.mark.parametrize(
-    "case", ORDERED_SPLITS.values(), ids=ORDERED_SPLITS.keys()
+    "case",
+    [*ORDERED_SPLITS.values(), *MASKED_SPLITS.values()],
+    ids=[*ORDERED_SPLITS, *MASKED_SPLITS],
 )
 def test_split_orders_nests_so_that_each_element_keeps_its_value(
     tmp_path, case
@@ -1014,6 +1185,55 @@ def _run_step(directory: Path, text: str) -> str:
         s = max(s, abs(x(1)))
         x(1) = x(1) + y(i)
         """,
+        # The condition reads the element before its write, the accumulation
+        # after it.
+        """\
+        if (x(i) > 0) then
+          x(i) = x(i) - 5
+          s = max(s, abs(x(i)))
+        end if
+        """,
+        """\
+        if (x(i) > 0) then
+          x(i) = 0
+        else if (y(i) > 0) then
+          s = max(s, y(i))
+        end if
+        x(i) = x(i) + 1
+        if (x(i) > 0) s = max(s, 1d0)
+        """,
+        # An iteration may read the scalar of an earlier one.
+        """\
+        if (x(i) > 0) p = x(i)
+        s = max(s, p)
+        y(i) = p
+        """,
+        """\
+        if (x(i) > 0) then
+          p = x(i)
+        else if (x(i) < 0) then
+          p = -x(i)
+        end if
+        s = max(s, p)
+        y(i) = p
+        """,
+        """\
+        if (p > 0) y(i) = 0
+        p = x(i)
+        s = max(s, p)
+        """,
+        # The accumulated scalar decides the update.
+        """\
+        s = max(s, x(i))
+        if (s > 1) y(i) = 0
+        """,
+        # Both nests would hold the name of the construct.
+        """\
+        sign: if (x(i) > 0) then
+          s = max(s, x(i))
+          y(i) = 0
+        end if sign
+        """,
         # The iteration computes the subscript.
         """\
         p = i
@@ -1024,9 +1244,7 @@ def _run_step(directory: Path, text: str) -> str:
 )
 def test_nest_without_order_that_keeps_each_value_is_not_split(body):
     _, records = lower_reductions(_write_step(body), ["sweep::step"])
-    assert [record.get("reason") for record in records] == [
-        "an assignment to an array element or a field"
-    ]
+    assert not any("split" in record for record in records)
 
 
 @pytest.mark.parametrize(
@@ -1046,6 +1264,41 @@ def test_nest_is_split_where_each_iteration_has_its_own_element(
         "t = abs(b(i,j,k))", f"t = abs(r({subscripts}))"
     )
     assert _is_split(source) == split
+
+
+def test_nest_that_only_accumulates_under_mask_stays_whole():
+    source = _write_step("""\
+        p = abs(x(i))
+        if (p > 1) s = max(s, p)
+        """)
+    _, (record,) = lower_reductions(source, ["sweep::step"])
+    assert "tag" in record
+
+
+def test_condition_that_does_more_than_compute_keeps_nest_whole():
+    counting = _edit(
+        INNER,
+        [
+            (
+                "          r(i,j,k) = b(i,j,k) - a(i,j,k)",
+                "          if (width(i) > 1) r(i,j,k) = b(i,j,k)",
+            )
+        ],
+    )
+    assert _is_split(counting)
+    assert not _is_split(counting.replace("(width(i)", "(counted(i)"))
+
+    # Neither nest would hold the empty branch, and its condition counts.
+    assert not _is_split(
+        counting.replace(
+            "          if (width(i) > 1) r(i,j,k) = b(i,j,k)",
+            """\
+          if (width(i) > 1) then
+            r(i,j,k) = b(i,j,k)
+          else if (counted(i) > 1) then
+          end if""",
+        )
+    )
 
 
 def test_bound_may_ask_extent_of_array_written_by_element_alone():

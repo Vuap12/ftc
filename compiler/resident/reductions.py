@@ -107,6 +107,8 @@ from compiler.frontend.syntax import (
     find_part,
     get_assignment_target,
     get_assignment_value,
+    get_condition,
+    get_conditional_statement,
     get_construct_name,
     get_label,
     get_reference_name,
@@ -2253,22 +2255,65 @@ def _loops_count_alike(
     )
 
 
-def _carries_scalars(
-    statements: Sequence[Base], scalars: Collection[str]
-) -> bool:
+def _carries_scalars(body: Sequence[Base], scalars: Collection[str]) -> bool:
     """
-    Tell whether one of the assignments ``statements`` reads one of ``scalars``
+    Tell whether the assignments and IFs of ``body`` may read one of ``scalars``
     before they assign it in the iteration: a value that one iteration leaves
     for the next.
     """
-    unassigned = set(scalars)
-    for item in statements:
-        if not unassigned.isdisjoint(_list_names_read(item)):
-            return True
+    return _find_unassigned(body, frozenset(scalars)) is None
 
-        if kind_of(get_assignment_target(item)) == "Name":
-            unassigned.discard(str(get_assignment_target(item)).lower())
-    return False
+
+def _find_unassigned(
+    body: Sequence[Base], unassigned: frozenset[str]
+) -> frozenset[str] | None:
+    """
+    Find which of the scalars ``unassigned`` some path through ``body`` leaves
+    so.
+
+    After ``if (x > 0) p = x`` that is ``p`` still.
+    None where a path reads one of them before it assigns it.
+    """
+    for item in body:
+        if kind_of(item) == "If_Construct":
+            after = _find_unassigned_after_branches(item, unassigned)
+            if after is None:
+                return None
+            unassigned = after
+        elif not unassigned.isdisjoint(_list_names_read(item)):
+            return None
+        elif (
+            kind_of(item) == "Assignment_Stmt"
+            and kind_of(get_assignment_target(item)) == "Name"
+        ):
+            unassigned -= {str(get_assignment_target(item)).lower()}
+    return unassigned
+
+
+def _find_unassigned_after_branches(
+    construct: Base, unassigned: frozenset[str]
+) -> frozenset[str] | None:
+    """Find what ``_find_unassigned`` does for one IF construct."""
+    after: set[str] = set()
+    path = unassigned
+    has_else = False
+    for item in construct.content:
+        kind = kind_of(item)
+        if kind in _BRANCH_HEADERS:
+            if not unassigned.isdisjoint(_list_names_read(item)):
+                return None
+
+            # The branch before this header ends here.
+            # Before the first header, nothing has run.
+            after |= path if kind != "If_Then_Stmt" else set()
+            has_else = has_else or kind == "Else_Stmt"
+            path = unassigned
+        else:
+            left = _find_unassigned([item], path)
+            if left is None:
+                return None
+            path = left
+    return frozenset(after) if has_else else unassigned
 
 
 def _is_unaliased(names: Names, name: str) -> bool:
@@ -2680,15 +2725,117 @@ def _is_trailing_comment(node: Base) -> bool:
     ).lstrip().startswith("!")
 
 
-def _list_names_read(assignment: Base) -> list[str]:
+# The statements that open and close the branches of an IF construct.
+_BRANCH_HEADERS = frozenset(
+    {"If_Then_Stmt", "Else_If_Stmt", "Else_Stmt", "End_If_Stmt"}
+)
+
+
+def _get_assignment(part: Base) -> Base | None:
     """
-    List the names that an assignment reads, those of its target's subscripts
-    first.
+    Read the assignment that a part of a split nest is or, as an IF statement,
+    runs; None for the header of a branch and a comment.
     """
-    return [
-        *list_names_in(get_assignment_target(assignment))[1:],
-        *list_names_in(get_assignment_value(assignment)),
-    ]
+    if kind_of(part) == "If_Stmt":
+        part = get_conditional_statement(part)
+    return part if kind_of(part) == "Assignment_Stmt" else None
+
+
+def _get_part_condition(part: Base) -> Base | None:
+    """Read the condition that a part of a split nest evaluates, if any."""
+    return (
+        get_condition(part)
+        if kind_of(part) in {"If_Stmt", "If_Then_Stmt", "Else_If_Stmt"}
+        else None
+    )
+
+
+def _list_names_read(part: Base) -> list[str]:
+    """
+    List the names that an assignment, an IF statement or the header of a branch
+    reads.
+    """
+    read = list_names_in(_get_part_condition(part))
+    assignment = _get_assignment(part)
+    if assignment is not None:
+        # The target's first name is what the assignment writes.
+        read += list_names_in(get_assignment_target(assignment))[1:]
+        read += list_names_in(get_assignment_value(assignment))
+    return read
+
+
+def _list_split_parts(
+    body: Sequence[Base], *, masked: bool
+) -> list[Base] | None:
+    """
+    List the assignments, IF statements and headers of branches in ``body``, in
+    the order of the source.
+
+    None where the body holds anything but assignments, comments and, with
+    ``masked``, IFs around assignments.
+    """
+    parts: list[Base] = []
+    for item in body:
+        kind = kind_of(item)
+        if kind == "Comment":
+            continue
+
+        if kind == "If_Construct" and masked:
+            inner = _list_split_parts(item.content, masked=True)
+            if inner is None:
+                return None
+            parts += inner
+        elif kind == "Assignment_Stmt" or (
+            masked
+            and (kind in _BRANCH_HEADERS or _get_assignment(item) is not None)
+        ):
+            parts.append(item)
+        else:
+            return None
+    return parts
+
+
+def _list_kept_parts(body: Sequence[Base], kept: Collection[int]) -> list[Base]:
+    """
+    List what a nest of the assignments whose ids are ``kept`` holds of
+    ``body``: them with the IFs around them, and the comments.
+
+    An IF construct goes where it keeps no assignment, and so do its branches
+    after the last that keeps one.
+    An empty branch before that one stays, since it decides whether the later
+    one runs: without its update, ``if (a) then; x(i) = 0; else; s = s + 1;
+    end if`` still accumulates only where ``a`` is false.
+    """
+    parts: list[Base] = []
+    for item in body:
+        kind = kind_of(item)
+        if kind == "Comment":
+            if not _is_trailing_comment(item):
+                parts.append(item)
+        elif kind == "If_Construct":
+            parts += _list_kept_branches(item, kept)
+        elif id(_get_assignment(item)) in kept:
+            parts.append(item)
+    return parts
+
+
+def _list_kept_branches(construct: Base, kept: Collection[int]) -> list[Base]:
+    """List what ``_list_kept_parts`` does for one IF construct."""
+    parts: list[Base] = []
+    needed = 0
+    for item in construct.content:
+        if kind_of(item) == "End_If_Stmt":
+            return [*parts[:needed], item] if needed else []
+
+        if kind_of(item) in _BRANCH_HEADERS:
+            parts.append(item)
+            continue
+
+        inner = _list_kept_parts([item], kept)
+        parts += inner
+        if any(kind_of(part) != "Comment" for part in inner):
+            needed = len(parts)
+    raise ValueError("An IF construct without END IF")
 
 
 def _count_element_reads(part: Base, element: str) -> int:
@@ -2709,16 +2856,36 @@ def _count_element_reads(part: Base, element: str) -> int:
 
 class _SplitBody(NamedTuple):
     """
-    Assignments under counted loops, with comments on lines of their own for
-    the first copy.
+    Assignments under counted loops, and under IFs where a split takes them.
     """
 
     chain: list[Loop]
+
+    # What the innermost loop holds, comments included.
     body: list[Base]
+
+    # The assignments, IF statements and headers of branches, and of those the
+    # assignments alone, in the order of the source.
+    parts: list[Base]
     statements: list[Base]
+
+    # The names that the assignments give values, the assignments to elements
+    # and the arrays of those.
     computed: set[str]
     elements: list[Base]
     arrays: set[str]
+
+    @property
+    def conditions(self) -> list[Base]:
+        return [
+            condition
+            for part in self.parts
+            if (condition := _get_part_condition(part)) is not None
+        ]
+
+    def list_kept(self, statements: Iterable[Base]) -> list[Base]:
+        """List the parts and comments of a nest of some of the statements."""
+        return _list_kept_parts(self.body, {id(item) for item in statements})
 
     def can_split(
         self,
@@ -2732,7 +2899,7 @@ class _SplitBody(NamedTuple):
             not any(_has_name_or_label(loop.statement) for loop in self.chain)
             and _loops_count_alike(self.chain, self.statements, calls)
             and not _carries_scalars(
-                self.statements, self.computed.difference(accumulating)
+                self.body, self.computed.difference(accumulating)
             )
             and _has_unaliased_names(nest, self.chain, self.computed, names)
             and all(
@@ -2777,8 +2944,8 @@ class _SplitBody(NamedTuple):
         self, taken: Sequence[Base], calls: _SplitCalls
     ) -> _Order | None:
         """
-        Find the order in which a nest of the statements ``taken`` and one of
-        the rest, which writes the elements, leave every value as it was.
+        Find the order in which a nest of the parts ``taken`` and one of the
+        rest, which writes the elements, leave every value as it was.
 
         For ``s = max(s, x(i))`` before ``x(i) = x(i) + 1``, the nest that
         reads ``x`` goes first; for the opposite order of the two, the nest
@@ -2790,38 +2957,38 @@ class _SplitBody(NamedTuple):
         for array in self.arrays:
             reads = [
                 position
-                for position, item in enumerate(self.statements)
+                for position, item in enumerate(self.parts)
                 if any(item is one for one in taken)
                 and array in _list_names_read(item)
             ]
             if not reads:
                 continue
 
-            writes = [
-                position
-                for position, item in enumerate(self.statements)
-                if kind_of(get_assignment_target(item)) != "Name"
-                and find_target_base(get_assignment_target(item)) == array
-            ]
-            targets = [
-                get_assignment_target(self.statements[position])
-                for position in writes
-            ]
-            element = normalize(targets[0])
+            targets = {
+                position: get_assignment_target(assignment)
+                for position, item in enumerate(self.parts)
+                if (assignment := _get_assignment(item)) is not None
+                and any(assignment is one for one in self.elements)
+                and find_target_base(get_assignment_target(assignment)) == array
+            }
+            target = next(iter(targets.values()))
+            element = normalize(target)
             if (
-                any(normalize(target) != element for target in targets)
-                or not self.gives_own_elements(targets[0], calls)
+                any(normalize(other) != element for other in targets.values())
+                or not self.gives_own_elements(target, calls)
                 or any(
-                    _list_names_read(self.statements[position]).count(array)
-                    != _count_element_reads(self.statements[position], element)
+                    _list_names_read(self.parts[position]).count(array)
+                    != _count_element_reads(self.parts[position], element)
                     for position in reads
                 )
             ):
                 return None
 
-            if max(reads) < min(writes):
+            # Two branches of one construct never run both, so that the order
+            # of the source is also that of each iteration.
+            if max(reads) < min(targets):
                 orders.add(_Order.READS_FIRST)
-            elif min(reads) > max(writes):
+            elif min(reads) > max(targets):
                 orders.add(_Order.WRITES_FIRST)
             else:
                 return None
@@ -2841,8 +3008,11 @@ class _Order(Enum):
     WRITES_FIRST = auto()
 
 
-def _read_split_body(nest: Base) -> _SplitBody | None:
-    """Read a chain of counted loops around assignments alone."""
+def _read_split_body(nest: Base, *, masked: bool = False) -> _SplitBody | None:
+    """
+    Read a chain of counted loops around assignments alone or, with ``masked``,
+    around assignments and IFs around assignments.
+    """
     loop = Loop.match(nest)
     if loop is None:
         return None
@@ -2851,15 +3021,16 @@ def _read_split_body(nest: Base) -> _SplitBody | None:
     if any(item.read_counting() is None for item in chain):
         return None
 
-    body = [
-        item
-        for item in chain[-1].list_body(comments=True)
-        if not _is_trailing_comment(item)
-    ]
-    statements = [item for item in body if kind_of(item) != "Comment"]
-    if any(kind_of(item) != "Assignment_Stmt" for item in statements):
+    body = chain[-1].list_body(comments=True)
+    parts = _list_split_parts(body, masked=masked)
+    if parts is None:
         return None
 
+    statements = [
+        assignment
+        for part in parts
+        if (assignment := _get_assignment(part)) is not None
+    ]
     elements = [
         item
         for item in statements
@@ -2869,6 +3040,7 @@ def _read_split_body(nest: Base) -> _SplitBody | None:
     return _SplitBody(
         chain,
         body,
+        parts,
         statements,
         collect_assigned_names(statements),
         elements,
@@ -4782,12 +4954,12 @@ class _RoutineReductions:
 class _Division(NamedTuple):
     """The statements of a nest's innermost loop, divided between two nests."""
 
-    # The statements that accumulate none of the stated scalars, comments
-    # included.
+    # The statements that accumulate none of the stated scalars, with the IFs
+    # around them and comments.
     others: list[Base]
 
     # The accumulations, with the assignments of the scalars of the nest that
-    # they read, in the order of the source.
+    # they read and the IFs around both, in the order of the source.
     accumulating: list[Base]
 
     # The scalars that the nest of the accumulations accumulates.
@@ -4806,11 +4978,13 @@ def _divide_accumulations(
     Divide the statements of a nest between the accumulations of the scalars
     that ``operators`` names and the rest.
 
-    The accumulations take the assignments of the scalars they read with them,
-    which stay among the rest as well.
+    The accumulations take the assignments of the scalars that they and the
+    conditions around them read with them, which stay among the rest as well.
+    Each of the two keeps the IFs around its statements.
 
     None where the nest:
-    - is not a chain of counted loops around assignments alone;
+    - is not a chain of counted loops around assignments and IFs;
+    - has IFs and assigns no element: it needs no split;
     - accumulates none of the scalars, or does nothing else;
     - names one of them in another way than in its accumulation;
     - has a construct name or a label that both nests would hold;
@@ -4824,8 +4998,8 @@ def _divide_accumulations(
       what the other nest writes or a scalar the nest computes
       (``_SplitCalls.can_repeat``).
     """
-    split = _read_split_body(nest)
-    if split is None:
+    split = _read_split_body(nest, masked=True)
+    if split is None or (split.conditions and not split.elements):
         return None
 
     statements = split.statements
@@ -4855,41 +5029,34 @@ def _divide_accumulations(
         return None
 
     accumulations = [item for items in accumulating.values() for item in items]
-    others = [
-        item for item in split.body if all(item is not s for s in accumulations)
-    ]
+    others = split.list_kept(
+        item for item in statements if all(item is not s for s in accumulations)
+    )
     if all(
         kind_of(item) == "Comment" for item in others
     ) or not split.can_split(nest, calls, accumulating):
         return None
 
     # The scalars the accumulations read come with their assignments, and so
-    # do the scalars those read.
+    # do the scalars those read, conditions included.
     scalars: dict[str, list[Base]] = {}
-    for statement in others:
+    for statement in statements:
+        target = get_assignment_target(statement)
         if (
-            kind_of(statement) != "Comment"
-            and kind_of(get_assignment_target(statement)) == "Name"
+            kind_of(target) == "Name"
+            and (name := str(target).lower()) not in accumulating
         ):
-            scalars.setdefault(
-                str(get_assignment_target(statement)).lower(), []
-            ).append(statement)
-    taken = list(accumulations)
-    wanted = [
-        name
-        for item in accumulations
-        for name in list_names_in(get_assignment_value(item))
-        if name in scalars
-    ]
-    while wanted:
-        name = wanted.pop()
-        for statement in scalars.pop(name, []):
-            taken.append(statement)
-            wanted += [
-                read
-                for read in list_names_in(get_assignment_value(statement))
-                if read in scalars
-            ]
+            scalars.setdefault(name, []).append(statement)
+    kept = list(accumulations)
+    while True:
+        taken = [
+            part for part in split.list_kept(kept) if kind_of(part) != "Comment"
+        ]
+        wanted = {name for part in taken for name in _list_names_read(part)}
+        added = [scalars.pop(name) for name in wanted & scalars.keys()]
+        if not added:
+            break
+        kept += [statement for group in added for statement in group]
 
     order = split.find_order(taken, calls)
     if (
@@ -4900,13 +5067,15 @@ def _divide_accumulations(
             if any(item is other for other in others)
         )
         or not split.can_copy(calls, taken, split.arrays)
-        or not split.can_copy(calls, others, set(accumulating))
+        or not split.can_copy(
+            calls, [*others, *split.conditions], set(accumulating)
+        )
     ):
         return None
 
     return _Division(
         others,
-        [item for item in statements if any(item is s for s in taken)],
+        taken,
         sorted(accumulating),
         order,
     )
@@ -5008,6 +5177,9 @@ def _split_accumulations(
         do i = 1, size(x)
           x(i) = x(i) + 1
         end do
+
+    Each nest keeps the IFs around its statements. In place of the update,
+    ``if (x(i) > 0) x(i) = x(i) + 1`` would stand in the second nest.
 
     See ``_divide_accumulations`` for the nests split; ``sources`` are the texts
     of the project's other sources, for what the names of a module stand for.

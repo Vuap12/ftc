@@ -654,6 +654,19 @@ def get_assignment_value(statement: Base) -> Base:
     return statement.items[2]
 
 
+def get_condition(statement: Base) -> Base:
+    """
+    Read the condition of an IF statement, or of the IF or ELSE IF that opens a
+    branch: ``n > 0`` of ``if (n > 0) then``.
+    """
+    return statement.items[0]
+
+
+def get_conditional_statement(statement: Base) -> Base:
+    """Read what an IF statement runs: ``x = 1`` of ``if (n > 0) x = 1``."""
+    return statement.items[1]
+
+
 def get_pointer_target(statement: Base) -> Base:
     """
     Read the target of a pointer assignment statement: ``b`` in ``p => b``.
