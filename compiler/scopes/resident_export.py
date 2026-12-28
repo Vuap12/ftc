@@ -29,7 +29,6 @@ from compiler.frontend.component_bindings import ComponentAccess
 from compiler.frontend.source_effects import Binding, PartRecord
 from compiler.frontend.syntax import (
     get_label,
-    is_inside,
     kind_of,
     list_children,
     list_source_lines,
@@ -796,19 +795,17 @@ class _SelectedRoutine(_RoutineScan):
     def record_host_statements(
         self, nodes: Sequence[Base], acknowledged: bool, outer: Outer = ()
     ) -> None:
-        """Report a rank dependency inside a host SELECT TYPE."""
+        """Report rank dependencies in labeled DO and other host constructs."""
         if (
             len(nodes) == 1
-            and kind_of(nodes[0]) == "Select_Type_Construct"
+            and kind_of(nodes[0]).endswith("_Construct")
             and self.routine.scope.has_assumed_rank()
             and not acknowledged
         ):
             # One Host access covers the construct, so keep it as one
             # span even where its Nests depend on an assumed-rank array.
             for node in walk(nodes[0]):
-                if kind_of(node) != DO_CONSTRUCT or is_inside(
-                    node, {DO_CONSTRUCT}, nodes[0]
-                ):
+                if not kind_of(node).endswith("_Do_Construct"):
                     continue
 
                 try:

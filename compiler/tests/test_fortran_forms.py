@@ -268,6 +268,28 @@ def check_rank_rejection(tmp_path, prepared):
     check_prepared_fortran(tmp_path, prepared)
 
 
+@pytest.mark.parametrize(("selector", "array"), [("x", "x"), ("v => x", "v")])
+def test_labeled_do_records_rank_dependency(tmp_path, selector, array):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..), a(:)
+          integer :: i
+          select rank ({selector})
+          rank (1)
+            do 10 i = 1, 10
+              a(i) = {array}(i)
+        10  continue
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    check_rank_rejection(tmp_path, prepared)
+
+
 @pytest.mark.parametrize("alias", ["v", "resident"])
 def test_rank_dependent_branch_keeps_entire_nest_on_host(tmp_path, alias):
     source = dedent(f"""\
