@@ -806,7 +806,7 @@ class FunctionSummaries:
         if qualified not in self._specification_calls:
             scopes = self._scopes[qualified]
             calls = _Changes()
-            for part in _list_specifications(scopes.routine.node):
+            for part in list_specifications(scopes.routine.node):
                 _add_calls(part, [part], scopes, self.routines, calls)
             self._specification_calls[qualified] = calls
         return self._specification_calls[qualified]
@@ -857,7 +857,7 @@ class FunctionSummaries:
             scopes = self._scopes[routine]
             if any(
                 may_access_exposed_storage(part, scopes)
-                for part in _list_specifications(scopes.routine.node)
+                for part in list_specifications(scopes.routine.node)
             ):
                 return True
 
@@ -1306,7 +1306,7 @@ def _collect_own_changes(
     return direct
 
 
-def _list_specifications(node: Base) -> Iterator[Base]:
+def list_specifications(node: Base) -> Iterator[Base]:
     """Yield parts that can evaluate bounds or lengths on routine entry."""
     header = find_part(node, "Function_Stmt")
     if header is not None:

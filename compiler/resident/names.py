@@ -288,6 +288,13 @@ class Reach(Enum):
     ANYTHING = "anything"
 
 
+class ScopedName(NamedTuple):
+    """A name in one scope, distinguished even from identical source text."""
+
+    scope: int
+    name: str
+
+
 class Entity(NamedTuple):
     """
     What a name stands for: the module that declares it and the name it has

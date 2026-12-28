@@ -102,6 +102,7 @@ from compiler.resident.names import (
     Named,
     Names,
     Redefinitions,
+    ScopedName,
     Variable,
     VisibleNames,
     declaration_keeps_value,
@@ -509,7 +510,13 @@ def pair_call_arguments(
         )
         return
     mapped = dict(zip(target.interface_dummies, dummies, strict=False))
-    written = [key for key, name in mapped.items() if name != target.passed]
+
+    # Every alternate return occupies a position, even though all map to *.
+    written = [
+        key
+        for key in target.interface_dummies
+        if mapped.get(key) != target.passed
+    ]
     for value, name in pair_actuals(written, actuals):
         yield Actual(value, mapped.get(name) if name else None)
 
@@ -1169,7 +1176,7 @@ def _read_source_label(
 ) -> str | None:
     """Read a C label including named constants and concatenations."""
 
-    constants: dict[tuple[int, str], str | None] = {}
+    constants: dict[ScopedName, str | None] = {}
 
     def evaluate(value: Base, visible: VisibleNames) -> str | None:
         value = unwrap_parentheses(value)
@@ -1179,7 +1186,7 @@ def _read_source_label(
                 return None
             declared = visible.enter_declaring(origin)
             owner = declared.list_scopes()[0]
-            key = id(owner), origin.name
+            key = ScopedName(id(owner), origin.name)
             if key not in constants:
                 # A cycle leaves the name unknown while it is evaluated.
                 constants[key] = None
@@ -1201,6 +1208,7 @@ def _read_source_label(
                 if not arguments or "i" not in arguments:
                     return None
                 code = _evaluate_selector(str(arguments["i"]), visible)
+
                 # The supported compilers use ASCII for C label characters.
                 return (
                     chr(code) if code is not None and 0 <= code < 128 else None
@@ -1257,6 +1265,7 @@ def _collect_labels(
         binding = get_header_binding(header) if is_header(header) else None
         if binding is None:
             continue
+
         # Names in the header precede declarations in the body.
         lookup = (
             scopes.names.enter(routine.hosts[0])
@@ -2179,6 +2188,7 @@ def _parse_type_selector(dtype: str) -> _TypeSelector | None:
     base, selector = read_intrinsic_selector(spec)
     if isinstance(selector, int):
         return _TypeSelector(base, selector)
+
     # The legacy star form gives the size of both parts of a complex.
     if normalize(dtype).startswith("complex*") and str(selector).isdigit():
         return _TypeSelector(base, int(str(selector)) // 2)

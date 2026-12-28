@@ -1548,25 +1548,109 @@ def test_empty_c_label_excludes_unrelated_module_routine(tmp_path, label):
     check_syntax(tmp_path, texts)
 
 
-@pytest.mark.parametrize("returns", ["*", "*,*"])
-def test_alternate_returns_preserve_following_callback_position(
-    tmp_path, returns
-):
+@pytest.mark.parametrize("imports", ["use other", "use other, only: z"])
+def test_unprepared_import_can_supply_explicit_interface(tmp_path, imports):
+    module = dedent("""\
+        module client
+        use api
+        {imports}
+        implicit none
+        contains
+        {work}
+        subroutine choose()
+        procedure(work_i), pointer :: p
+        p => work
+        p => z
+        end subroutine
+        end module
+        """).format(work=WORK, imports=imports)
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
+    dependency = tmp_path / "other.f90"
+    dependency.write_text(
+        dedent("""\
+        module other
+        contains
+        subroutine z(y)
+        integer, target, intent(in) :: y(3)
+        end subroutine
+        end module
+        """)
+    )
+    check_syntax(tmp_path, texts, dependencies=[dependency])
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["integer :: arr(size_expr(quiet))", "dimension arr(size_expr(quiet))"],
+)
+def test_specification_expression_matches_callback(tmp_path, shape):
     module = dedent("""\
         module client
         use api
         contains
         {work}
+        pure subroutine quiet(b)
+        integer,intent(in)::b(3)
+        end subroutine
+        pure integer function size_expr(cb)
+        interface
+        pure subroutine cb(a)
+        integer,intent(in)::a(3)
+        end subroutine
+        end interface
+        size_expr=1
+        end function
+        subroutine choose()
+        {shape}
+        procedure(work_i),pointer :: p
+        p => work
+        p => quiet
+        end subroutine
+        end module
+        """).format(work=WORK, shape=shape)
+    client = check_client(tmp_path, module)
+    assert "TARGET :: a(3)" in client
+
+
+@pytest.mark.parametrize("returns", ["*", "*,*"])
+@pytest.mark.parametrize("external", [False, True])
+def test_alternate_returns_preserve_following_callback_position(
+    tmp_path, returns, external
+):
+    interface = dedent(f"""\
+        interface
         subroutine run({returns},cb)
+        import work_i
         procedure(work_i) :: cb
         end subroutine
+        end interface""")
+    body = dedent(f"""\
+        subroutine run({returns},act)
+        use api
+        procedure(work_i) :: act
+        end subroutine""")
+    module = dedent("""\
+        module client
+        use api
+        {interface}
+        contains
+        {work}
+        {internal}
         subroutine choose()
         call run({labels},work)
         10 continue
         end subroutine
         end module
+        {external}
         """).format(
-        returns=returns, labels=returns.replace("*", "*10"), work=WORK
+        labels=returns.replace("*", "*10"),
+        work=WORK,
+        interface=interface if external else "",
+        internal="" if external else body,
+        external=body if external else "",
     )
     check_client(tmp_path, module)
 

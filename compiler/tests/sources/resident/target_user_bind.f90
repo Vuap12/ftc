@@ -1,7 +1,8 @@
 module m
 type :: callbacks
 contains
-procedure, nopass :: bind => work
+procedure, nopass :: apply => work
+generic :: bind => apply
 end type
 type :: actions
 contains
