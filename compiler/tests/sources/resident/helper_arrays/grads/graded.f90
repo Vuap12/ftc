@@ -2,10 +2,10 @@ program graded
 use grads
 implicit none
 integer, parameter :: n = 8
-real(8) :: u(n+2,n+2), w(n+2,n+2), total(n)
+real(8) :: u(n+3,n+3), w(n+3,n+3), total(n)
 integer :: i, j
-do j = 1, n+2
-do i = 1, n+2
+do j = 1, n+3
+do i = 1, n+3
 u(i,j) = 0.25d0 * mod(i + 2*j, 5)
 w(i,j) = 0.125d0 * mod(3*i + j, 7)
 end do
