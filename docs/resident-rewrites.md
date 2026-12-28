@@ -101,10 +101,10 @@ end do
 ```
 
 Here the accumulation runs first, since it reads `x(i)` before the update. If the update came first, so would
-its Nest. The original Nest stays whole when:
+its Nest. The original Nest stays whole if, for example:
 
-- **Another iteration's element** is read, such as `x(i+1)` beside a write to `x(i)`.
-- **Both values** of an element are read, before and after its write.
+- **The accumulation reads another iteration's element**, such as `x(i+1)` beside a write to `x(i)`.
+- **The accumulation reads both values** of an element, before and after its write.
 - **A scalar** can keep its value from an earlier iteration, such as `p` after `if (x(i) > 0) p = x(i)`.
 
 **Order matters for REAL sums.** Permit reordering with an OpenMP reduction clause,

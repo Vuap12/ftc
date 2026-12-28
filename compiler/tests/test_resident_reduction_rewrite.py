@@ -811,6 +811,7 @@ def test_split_copies_each_commented_statement_once():
 """
         in text
     )
+    assert text.count("bnorm = max(bnorm, t)  ! largest\n") == 1
     assert "tag" in records[1]
 
 
@@ -928,7 +929,7 @@ ORDERED_SPLITS = {
         x(i) = p + 1
         """,
     ),
-    "no element of both": SplitCase(
+    "unwritten array read": SplitCase(
         """\
         s = max(s, abs(x(i)))
         y(i) = x(i) + 1

@@ -2900,7 +2900,10 @@ class _SplitBody(NamedTuple):
         calls: _SplitCalls,
         accumulating: Collection[str] = (),
     ) -> bool:
-        """Copies must count alike and only accumulations may carry values."""
+        """
+        Copies must count alike, repeat no construct name or label, and only
+        accumulations may carry values.
+        """
         names = calls.scopes.names
         return (
             not any(
@@ -2925,7 +2928,7 @@ class _SplitBody(NamedTuple):
         statements: Sequence[Base],
         hidden: Collection[str],
     ) -> bool:
-        """Rule out calls that see values left by an earlier nest."""
+        """Rule out calls that see values the other nest writes."""
         return all(
             calls.can_repeat(item, hidden, self.computed)
             for item in statements
@@ -2961,9 +2964,9 @@ class _SplitBody(NamedTuple):
         For ``s = max(s, x(i))`` before ``x(i) = x(i) + 1``, the nest that
         reads ``x`` goes first; for the opposite order of the two, the nest
         that writes it. Without such reads, that is also the order.
-        None where an iteration may read an element of another one, or reads
-        elements both before and after it writes them; so also where it reads an
-        array that it assigns as a whole too: ``z = 0`` before ``z(i) = 1``.
+        None where ``taken`` may read an element of another iteration, or reads
+        elements both before and after they are written; so also where it reads
+        an array assigned as a whole too: ``z = 0`` before ``z(i) = 1``.
         """
         read = {name for part in taken for name in _list_names_read(part)}
         if read & self.arrays & self.computed:
@@ -3082,7 +3085,7 @@ class _Copy(NamedTuple):
 def _write_split_nests(
     chain: Sequence[Loop], parts: Iterable[_Copy], lines: Sequence[str]
 ) -> list[str]:
-    """Copy the counted loops around each group of assignments."""
+    """Copy the counted loops around the statements of each part."""
 
     def copy(node: Base) -> Sequence[str]:
         first, last = read_line_span(node)
@@ -5125,14 +5128,14 @@ def _write_accumulations(
         division.others, target=find_target_base
     ) | {loop.variable for loop in chain}
     own = sorted(name for name in private if name in assigned)
-    writing = _Copy(division.others, write_private_marker(own) if own else "")
-    reading = _Copy(division.accumulating, marker=marker)
+    rest = _Copy(division.others, write_private_marker(own) if own else "")
+    accumulations = _Copy(division.accumulating, marker=marker)
     return _write_split_nests(
         chain,
         (
-            [reading, writing]
+            [accumulations, rest]
             if division.order is _Order.READS_FIRST
-            else [writing, reading]
+            else [rest, accumulations]
         ),
         lines,
     )
