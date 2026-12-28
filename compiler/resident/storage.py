@@ -835,7 +835,11 @@ def _read_variables(
 
 
 def _collect_bindable_names(
-    scope: Base, *, own: bool, required: Collection[str] | None
+    scope: Base,
+    *,
+    own: bool,
+    required: Collection[str] | None,
+    dummies: set[str],
 ) -> set[str]:
     """
     Collect the lower-case names of the variables declared in a scope that
@@ -854,7 +858,6 @@ def _collect_bindable_names(
     if owner is None:
         return set()
 
-    dummies = collect_dummy_names(scope)
     is_external = kind_of(get_parent(scope)) == "Program"
 
     def needs_target(name: str, variable: _Variable) -> bool:
@@ -897,7 +900,9 @@ def _collect_bindable_names(
 def collect_dummy_targets(scope: Base) -> set[str]:
     """Collect dummy arrays eligible for a new TARGET in a project."""
     dummies = collect_dummy_names(scope)
-    return dummies & _collect_bindable_names(scope, own=False, required=dummies)
+    return _collect_bindable_names(
+        scope, own=False, required=dummies, dummies=dummies
+    )
 
 
 def _write_targets(
@@ -1006,6 +1011,7 @@ def write_targets(
         bindable = _collect_bindable_names(
             scope,
             own=own,
+            dummies=collect_dummy_names(scope),
             required=None
             if required is None
             else required.get(id(scope), set()),

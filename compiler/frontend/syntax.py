@@ -1210,11 +1210,17 @@ def list_constant_names(statement: Base) -> list[str]:
     List the lower-case names of the named constants that a PARAMETER
     statement defines: ``["m"]`` for ``parameter (m = n + 1)``.
     """
+    return list(read_constant_definitions(statement))
+
+
+def read_constant_definitions(statement: Base) -> dict[str, Base]:
+    """Read each name and value defined by a PARAMETER statement."""
     _keyword, definitions = statement.items
-    return [
-        str(require_part(definition, "Name")).lower()
-        for definition in list_children(definitions)
-    ]
+    values = {}
+    for definition in list_children(definitions):
+        name, value = definition.items
+        values[str(name).lower()] = value
+    return values
 
 
 def list_cray_pointees(statement: Base) -> list[str]:

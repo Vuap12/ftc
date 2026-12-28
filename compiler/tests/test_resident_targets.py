@@ -13,12 +13,13 @@ from compiler.tests.resident_application_support import (
 from compiler.tests.source_paths import RESIDENT
 
 
-def check_syntax(directory, texts, entries=()):
+def check_syntax(directory, texts, entries=(), *, dependencies=()):
     """Compile the prepared sources with their runtime and Entry interfaces."""
     units = []
     if any("fort_resident_application" in text for text in texts.values()):
         units = list_resident_modules(entries)
 
+    units.extend(dependencies)
     build = directory / "build"
     build.mkdir()
     for name, text in texts.items():
@@ -170,7 +171,7 @@ WORK = dedent("""\
 
 
 CALLBACKS = RESIDENT / "target_callbacks"
-API = (CALLBACKS / "api.f90").read_text()
+API = CALLBACKS / "api.f90"
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -204,7 +205,7 @@ def test_unprepared_callback_interface_accepts_unbound_routine(
     )
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
     assert "TARGET" not in texts["m.f90"]
-    check_syntax(tmp_path, {"api.f90": API, **texts})
+    check_syntax(tmp_path, texts, dependencies=[API])
 
 
 def check_client(tmp_path, module):
@@ -512,7 +513,7 @@ def test_generic_call_excludes_incompatible_overload(tmp_path, binding):
         real, intent(in) :: second(3)
         {receiver}
         call {run}(first)
-        call {run}(second)
+        call {run}(second(:))
         end subroutine
         end module
         """).format(
@@ -675,14 +676,22 @@ def test_implicit_pointer_component_reports_conflict(tmp_path, assignment):
         prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
 
 
-@pytest.mark.parametrize("use", ["p => factory()", "call apply(factory())"])
-def test_function_result_matches_callback_interface(tmp_path, use):
+@pytest.mark.parametrize(
+    ("use", "generic"),
+    [
+        ("p => factory()", False),
+        ("call apply(factory())", False),
+        ("p => factory()", True),
+    ],
+)
+def test_function_result_matches_callback_interface(tmp_path, use, generic):
     module = dedent("""\
         module client
         use api
+        {interface}
         contains
         {work}
-        function factory() result(ptr)
+        function {specific}() result(ptr)
         procedure(work), pointer :: ptr
         ptr => work
         end function
@@ -691,7 +700,14 @@ def test_function_result_matches_callback_interface(tmp_path, use):
         {use}
         end subroutine
         end module
-        """).format(work=WORK, use=use)
+        """).format(
+        work=WORK,
+        use=use,
+        specific="build" if generic else "factory",
+        interface="interface factory; module procedure build; end interface"
+        if generic
+        else "",
+    )
     check_client(tmp_path, module)
 
 
@@ -856,13 +872,16 @@ def test_registration_in_alternate_entry_targets_its_own_dummy(tmp_path):
 
 
 @pytest.mark.parametrize("external", [False, True])
-@pytest.mark.parametrize("flag", ["1", "n", "-1"])
 @pytest.mark.parametrize(
-    ("dummies", "declaration"),
+    ("flag", "dummies", "declaration"),
     [
-        ("flag", "real :: flag"),
-        ("flag", "integer :: flag(3)"),
-        ("flag,extra", "integer :: flag,extra"),
+        ("1", "flag", "real :: flag"),
+        ("v(1)", "flag", "real :: flag"),
+        ("1_4", "flag", "integer(8) :: flag"),
+        ("n", "flag", "integer(8) :: flag"),
+        ("-1", "flag", "integer :: flag(3)"),
+        ("v(1)", "flag", "integer :: flag(3)"),
+        ("1", "flag,extra", "integer :: flag,extra"),
     ],
 )
 def test_generic_callback_excludes_known_argument_mismatch(
@@ -898,7 +917,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         end subroutine
         {implementation}
         subroutine choose(n)
-        integer :: n
+        integer :: n, v(1)
         procedure(quiet_i),pointer :: p
         external :: z
         p => z
@@ -937,13 +956,24 @@ def test_generic_c_overload_excludes_incompatible_source_routine(tmp_path):
     check_syntax(tmp_path, texts)
 
 
-@pytest.mark.parametrize("label", ["'lib'", "local_name"])
-def test_local_c_implementation_can_match_pointer_interface(tmp_path, label):
+@pytest.mark.parametrize(
+    ("label", "alias", "matches"),
+    [
+        ("'lib'", "'lib'", True),
+        ("local_name", "'lib'", True),
+        ("'l'//'ib'", "'lib'", True),
+        ("local_name", "'other'", False),
+        ("local_name", "'oth'//'er'", False),
+    ],
+)
+def test_c_implementation_must_match_pointer_interface(
+    tmp_path, label, alias, matches
+):
     module = dedent(f"""\
         module m
         character(*), parameter :: local_name='lib'
         interface
-        subroutine alias(a) bind(c, name='lib')
+        subroutine alias(a) bind(c, name={alias})
         integer, intent(in) :: a(3)
         end subroutine
         end interface
@@ -958,6 +988,12 @@ def test_local_c_implementation_can_match_pointer_interface(tmp_path, label):
         end subroutine
         end module
         """)
+    if not matches:
+        with pytest.raises(
+            ValueError, match=r"(?i)work\(x\).*alias\(a\).*BIND\(C\)"
+        ):
+            prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+        return
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
     assert "TARGET :: a(3)" in texts["m.f90"]
     check_syntax(tmp_path, texts)
@@ -1066,3 +1102,51 @@ def test_local_pointer_does_not_describe_same_named_external(
     )
     assert "TARGET :: q" not in texts["client.f90"]
     check_syntax(tmp_path, texts)
+
+
+def test_known_idle_binding_does_not_require_targets(tmp_path):
+    module = dedent("""\
+        module m
+        type :: actions
+        contains
+        procedure,nopass :: run => quiet
+        generic :: perform => run
+        end type
+        contains
+        subroutine quiet(x)
+        integer,intent(in),target :: x(3)
+        end subroutine
+        subroutine choose(first,second,third)
+        integer,intent(in) :: first(3),second(3),third(3)
+        type(actions) :: obj
+        call obj%run(first)
+        call obj%perform(second)
+        call quiet(third)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    assert texts["m.f90"].lower().count("target") == 1
+    check_syntax(tmp_path, texts)
+
+
+def test_implicit_call_cannot_follow_bound_interface_in_another_scope(tmp_path):
+    caller = dedent("""\
+        subroutine caller(y)
+        integer :: y(3)
+        external :: ext
+        call ext(y)
+        end subroutine
+        """)
+    with pytest.raises(
+        ValueError, match=r"(?i)work\(x\).*ext\([yz]\).*explicit interface"
+    ):
+        prepare_sources(
+            tmp_path,
+            {
+                "api.f90": API,
+                "unseen.f90": CALLBACKS / "unseen.f90",
+                "caller.f90": caller,
+            },
+            ("client::work",),
+        )

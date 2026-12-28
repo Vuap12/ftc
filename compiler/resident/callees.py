@@ -24,6 +24,7 @@ from compiler.frontend.arguments import (
     list_explicit_dummies,
     pair_actuals,
 )
+from compiler.frontend.kinds import is_double_literal
 from compiler.frontend.openmp import list_directives
 from compiler.frontend.resolver import (
     Declared,
@@ -31,6 +32,7 @@ from compiler.frontend.resolver import (
 )
 from compiler.frontend.syntax import (
     INTRINSIC_FUNCTIONS,
+    HeaderBinding,
     declares_routine_pointers,
     find_header,
     find_part,
@@ -67,8 +69,8 @@ from compiler.frontend.syntax import (
     list_written_in,
     parse_alone,
     read_binding_label,
+    read_constant_definitions,
     read_generic_binding,
-    read_label,
     read_specific_binding,
     require_part,
     unwrap_parentheses,
@@ -76,6 +78,7 @@ from compiler.frontend.syntax import (
     walk_nodes,
 )
 from compiler.frontend.uses import read_use_statement
+from compiler.ir.kinds import DEFAULT_KIND, DOUBLE_KIND
 from compiler.resident.associations import Scopes, calls_function
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
@@ -96,13 +99,16 @@ from compiler.resident.openmp_directives import read_directive
 from compiler.resident.routines import (
     Declaration,
     collapse_blanks,
+    find_entity_initializer,
     is_unit,
     list_dummy_names,
     list_interface_bodies,
     list_names_in,
+    list_type_declarations,
     list_unit_chain,
     normalize,
     read_declarations,
+    read_entity_name,
     read_header,
     read_routine_name,
     read_unit_name,
@@ -714,7 +720,7 @@ class SourceRoutines(NamedTuple):
     # change by their names.
     bound_variables: frozenset[Variable] = frozenset()
 
-    # Those whose binding labels a literal gives, by their labels:
+    # Those whose binding labels the sources give, by their labels:
     # ``{"step": ("config::step",)}`` for ``subroutine step() bind(c)``.
     labels: Mapping[str, tuple[str, ...]] = {}
 
@@ -1022,10 +1028,61 @@ def _has_pointer_result(names: Names) -> bool:
 
 def is_external_label(label: str | None, routines: SourceRoutines) -> bool:
     """Only complete binding labels can rule out a local implementation."""
-    return (
+    return not routines.bound_to_c or (
         label is not None
         and label not in routines.labels
         and len(routines.bound_to_c) == sum(map(len, routines.labels.values()))
+    )
+
+
+def _find_label_value(owner: Base, name: str) -> Base | None:
+    """Find a character parameter in a declaration or PARAMETER statement."""
+    for declaration in list_type_declarations(owner):
+        if "parameter" in map(str.lower, declaration.attributes):
+            for entity in declaration.entities:
+                if read_entity_name(entity) == name:
+                    return find_entity_initializer(entity)
+    for statement in _list_specification_statements(owner):
+        if kind_of(statement) == "Parameter_Stmt" and (
+            value := read_constant_definitions(statement).get(name)
+        ):
+            return value
+    return None
+
+
+def read_source_label(
+    binding: HeaderBinding, name: str, lookup: VisibleNames
+) -> str | None:
+    """Read a C label including named constants and concatenations."""
+
+    def evaluate(
+        value: Base, visible: VisibleNames, seen: set[int]
+    ) -> str | None:
+        value = unwrap_parentheses(value)
+        if id(value) in seen:
+            return None
+        if kind_of(value) == "Name":
+            origin = visible.find_meaning(str(value).lower())
+            if isinstance(origin, Declared):
+                declared = visible.enter_declaring(origin)
+                initial = _find_label_value(
+                    declared.list_scopes()[0], origin.name
+                )
+                if initial is not None:
+                    return evaluate(initial, declared, seen | {id(value)})
+            return None
+        if kind_of(value) == "Level_3_Expr" and get_operator(value) == "//":
+            parts = []
+            for part in list_operands(value):
+                text = evaluate(part, visible, seen)
+                if text is None:
+                    return None
+                parts.append(text)
+            return "".join(parts)
+        return read_binding_label(HeaderBinding(value), name)
+
+    return (
+        name if binding.name is None else evaluate(binding.name, lookup, set())
     )
 
 
@@ -1033,13 +1090,19 @@ def _collect_labels(
     routines: Sequence[Scopes],
 ) -> dict[str, tuple[str, ...]]:
     """
-    Collect the routines with BIND(C) whose binding labels a literal gives,
+    Collect the routines with BIND(C) whose binding labels the sources give,
     by their labels.
     """
     labels: dict[str, tuple[str, ...]] = {}
     for scopes in routines:
         routine = scopes.routine
-        label = read_label(read_header(routine.node))
+        header = read_header(routine.node)
+        binding = get_header_binding(header) if is_header(header) else None
+        if binding is None:
+            continue
+        label = read_source_label(
+            binding, get_routine_name(header), scopes.names
+        )
         if label is not None:
             labels[label] = (*labels.get(label, ()), routine.qualified)
     return labels
@@ -1764,6 +1827,23 @@ def _read_operand_type(
             return None
         return _OperandType(_LITERAL_CATEGORIES[kind], 0)
 
+    reference = _read_reference_type(operand, at, scopes)
+    if reference is None:
+        return None
+    category = _categorize(reference.dtype)
+    return None if category is None else _OperandType(category, reference.rank)
+
+
+class _ReferenceType(NamedTuple):
+    dtype: str
+    rank: int
+
+
+def _read_reference_type(
+    operand: Base, at: Base, scopes: Scopes
+) -> _ReferenceType | None:
+    """Read the selected type and rank of a variable or part of it."""
+    kind = kind_of(operand)
     path = read_path(operand)
     if path is None or kind not in {"Name", "Part_Ref", "Data_Ref"}:
         return None
@@ -1793,10 +1873,7 @@ def _read_operand_type(
             if component_rank is None:
                 return None
             rank += component_rank
-    category = _categorize(declared.dtype)
-    if category is None or rank is None:
-        return None
-    return _OperandType(category, rank)
+    return None if rank is None else _ReferenceType(declared.dtype, rank)
 
 
 def _read_intrinsic_result(
@@ -1906,6 +1983,42 @@ def _find_declaration(
     return None if declared is None else _FoundDeclaration(origin, declared)
 
 
+class _IntrinsicType(NamedTuple):
+    base: str
+    kind: int | None
+
+
+def _read_intrinsic_type(base: str, kind: str | None) -> _IntrinsicType:
+    if base == "doubleprecision":
+        return _IntrinsicType("real", DOUBLE_KIND)
+    if kind is None:
+        return _IntrinsicType(base, DEFAULT_KIND)
+    return _IntrinsicType(base, int(kind) if kind.isdigit() else None)
+
+
+def _read_actual_type(
+    value: Base, at: Base, scopes: Scopes
+) -> _ReferenceType | None:
+    """Read the type and rank of a reference or a signed literal."""
+    value = unwrap_parentheses(value)
+    while kind_of(value) == "Level_2_Unary_Expr":
+        (operand,) = list_operands(value)
+        value = unwrap_parentheses(operand)
+    base = {
+        "Int_Literal_Constant": "integer",
+        "Real_Literal_Constant": "real",
+        "Logical_Literal_Constant": "logical",
+    }.get(kind_of(value))
+    if base is None:
+        return _read_reference_type(value, at, scopes)
+    kind = get_literal_kind(value)
+    if kind is not None:
+        base += f"({kind})"
+    elif base == "real" and is_double_literal(str(value)):
+        base = "doubleprecision"
+    return _ReferenceType(base, 0)
+
+
 def has_type_mismatch(
     arguments: Mapping[str, Base],
     at: Base,
@@ -1941,30 +2054,27 @@ def has_type_mismatch(
         if expected is None:
             continue
 
-        value = unwrap_parentheses(get_actual_value(actual))
-        while kind_of(value) == "Level_2_Unary_Expr":
-            (operand,) = list_operands(value)
-            value = unwrap_parentheses(operand)
-        given = _read_argument_type(value, at, scopes)
-        if given is not None:
-            base = given.type_and_kind.partition("(")[0]
-        else:
-            base = {
-                "Int_Literal_Constant": "integer",
-                "Real_Literal_Constant": "real",
-                "Complex_Literal_Constant": "complex",
-                "Logical_Literal_Constant": "logical",
-                "Char_Literal_Constant": "character",
-            }.get(kind_of(value))
-        if base is None:
+        value = get_actual_value(actual)
+        given = _read_actual_type(value, at, scopes)
+        if given is None:
+            if kind_of(value) == "Char_Literal_Constant" or (
+                kind_of(value) == "Complex_Literal_Constant"
+                and expected[1] != "complex"
+            ):
+                return True
             continue
-        rank = given.rank if given is not None else 0
-        if not elemental and _read_rank(dummy) not in {None, rank}:
+        if not elemental and _read_rank(dummy) not in {None, given.rank}:
             return True
-        if base != expected[1] and {base, expected[1]} != {
-            "real",
-            "doubleprecision",
-        }:
+        actual_type = _TYPE_AND_KIND.fullmatch(normalize(given.dtype))
+        if actual_type is None:
+            continue
+        wanted = _read_intrinsic_type(expected[1], expected[2])
+        supplied = _read_intrinsic_type(actual_type[1], actual_type[2])
+        if supplied.base != wanted.base or (
+            supplied.kind is not None
+            and wanted.kind is not None
+            and supplied.kind != wanted.kind
+        ):
             return True
     return False
 
@@ -2422,7 +2532,7 @@ def _resolve_declared(
         return Callees(unresolved=f"calls {name}, which no source defines")
 
     resolved = _resolve_external(name, routines) or _resolve_interface(
-        name, body, routines
+        name, body, routines, lookup.enter(node)
     )
     return _with_interface(name, body, resolved, routines)
 
@@ -2502,7 +2612,7 @@ def _resolve_declared_routine(
     body = find_declared_interface(declaration, lookup)
     binding = get_declared_binding(declaration)
     if binding is not None:
-        label = read_binding_label(binding, name)
+        label = read_source_label(binding, name, lookup)
         if label is not None and label in routines.labels:
             resolved = Callees(
                 tuple(Callee(each) for each in routines.labels[label])
@@ -2523,7 +2633,7 @@ def _resolve_declared_routine(
         return _note_missing_body(
             body, f"calls {name}, which no source defines"
         )
-    return _resolve_interface(name, body, routines)
+    return _resolve_interface(name, body, routines, lookup)
 
 
 def find_declared_interface(
@@ -2577,7 +2687,7 @@ def _note_missing_body(body: Base, reason: str) -> Callees:
 
 
 def _resolve_interface(
-    name: str, body: Base | None, routines: SourceRoutines
+    name: str, body: Base | None, routines: SourceRoutines, lookup: VisibleNames
 ) -> Callees:
     """
     Resolve the name of an external routine that no source defines, by the
@@ -2593,13 +2703,14 @@ def _resolve_interface(
         )
     if header is None or body is None:
         return Callees(unresolved=f"calls {name}, which no source defines")
-    if get_header_binding(header) is None:
+    binding = get_header_binding(header)
+    if binding is None:
         return _note_missing_body(
             body,
             f"calls {name}, which has an interface but no body in the sources",
         )
 
-    label = read_label(header)
+    label = read_source_label(binding, name, lookup)
     if label is None:
         return _note_missing_body(
             body,

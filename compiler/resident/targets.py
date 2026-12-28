@@ -34,7 +34,6 @@ from compiler.frontend.syntax import (
     list_operands,
     list_reference_parts,
     read_base_name,
-    read_binding_label,
     read_generic_binding,
     read_specific_binding,
     walk_ancestors,
@@ -44,6 +43,7 @@ from compiler.resident.callees import (
     INTRINSIC,
     Call,
     Callee,
+    MatchedCall,
     find_declared_interface,
     find_passed_dummy,
     has_type_mismatch,
@@ -55,6 +55,7 @@ from compiler.resident.callees import (
     qualify_external,
     read_derived_type_name,
     read_receiver_type_name,
+    read_source_label,
     takes_arguments,
 )
 from compiler.resident.change_summaries import (
@@ -67,7 +68,6 @@ from compiler.resident.names import (
     DerivedType,
     VisibleNames,
     list_path_parts,
-    read_derived_types,
 )
 from compiler.resident.routines import (
     Routine,
@@ -154,6 +154,11 @@ class _Initializer(NamedTuple):
     interface: Base | None
 
 
+class _Candidates(NamedTuple):
+    matches: list[MatchedCall]
+    overloaded: bool
+
+
 class _Targets:
     """
     Propagate TARGET from each binding to declarations that must agree.
@@ -169,7 +174,6 @@ class _Targets:
         self.dummies: dict[int, set[str]] = {}
         self.eligible: dict[int, set[str]] = {}
         self.entries: dict[int, _Signature] = {}
-        self.external_entries: dict[str, Base] = {}
         self.external_interfaces: dict[str, Base] = {}
         self.implicit_interfaces: dict[_Name, str | None] = {}
         self.generics: dict[_Name, dict[str, list[str]]] = defaultdict(dict)
@@ -264,7 +268,9 @@ class _Targets:
             name = get_routine_name(header)
             if name in local or is_separate_module_procedure(header):
                 continue
-            self.match_external(name, body, header, get_header_binding(header))
+            self.match_external(
+                name, body, header, get_header_binding(header), lookup
+            )
 
         for statement in list_children(find_part(scope, "Specification_Part")):
             kind = kind_of(statement)
@@ -295,7 +301,6 @@ class _Targets:
             if routine.hosts:
                 self.interfaces[_Name(id(routine.hosts[0]), names.name)] = entry
             else:
-                self.external_entries[names.name] = entry
                 other = self.external_interfaces.setdefault(names.name, entry)
                 self.match(other, entry)
         if routine.hosts:
@@ -319,6 +324,7 @@ class _Targets:
         body: Base,
         declaration: Base,
         binding: HeaderBinding | None,
+        lookup: VisibleNames,
     ) -> None:
         """Match definitions by external name or C label."""
         if binding is None:
@@ -330,7 +336,7 @@ class _Targets:
                 return
             implementations = (qualify_external(name),)
         else:
-            label = read_binding_label(binding, name)
+            label = read_source_label(binding, name, lookup)
             implementations = (
                 self.model.routines.labels.get(label, ())
                 if label is not None
@@ -394,6 +400,7 @@ class _Targets:
                             interface,
                             statement,
                             get_declared_binding(statement),
+                            lookup,
                         )
 
         for initializer in initializers:
@@ -466,7 +473,9 @@ class _Targets:
         """Match a binding to the nearest ancestor that declares it."""
         for lookup in self.scopes:
             scope = lookup.list_scopes()[0]
-            for name, derived in read_derived_types(scope).items():
+            for name, derived in self.model.modules.read_scope(
+                scope
+            ).types.items():
                 self.index_type(lookup, name, derived)
 
         for key, bindings in self.bindings.items():
@@ -604,9 +613,28 @@ class _Targets:
                             f"{node} requires an explicit interface for {reference}",
                         )
         if called:
-            if interface is None or interface.body is None:
+            if interface is not None and interface.body is not None:
+                return self.find_result(interface.body)
+            if scopes is None:
                 return None
-            return self.find_result(interface.body)
+            # A generic can return a procedure pointer through a specific.
+            result = None
+            for call in list_calls(value, scopes, self.model.routines):
+                candidates = self.match_implementations(scopes, node, call)
+                for target, _ in candidates.matches:
+                    callee = self.model.scopes.get(target.routine)
+                    if callee is None:
+                        continue
+                    found = self.find_result(callee.routine.node)
+                    if found is not None:
+                        if (
+                            result
+                            and result.body is not None
+                            and found.body is not None
+                        ):
+                            self.match(result.body, found.body)
+                        result = found
+            return result
         return interface
 
     def read_constructor(self, scopes: Scopes, node: Base, call: Call) -> None:
@@ -745,9 +773,10 @@ class _Targets:
             return False
         self.forward(scopes, node, signature.scope, arguments)
         # An unseen callback can retain an explicitly targeted argument.
-        declared = self.model.modules.read_scope(signature.scope)
-        for name in declared.targets & declared.arrays & arguments.keys():
-            self.require(scopes, arguments[name], node)
+        if kind_of(signature.scope) in {"Function_Body", "Subroutine_Body"}:
+            declared = self.model.modules.read_scope(signature.scope)
+            for name in declared.targets & declared.arrays & arguments.keys():
+                self.require(scopes, arguments[name], node)
         return True
 
     def match_generic(self, key: _Name | None, name: str, call: Call) -> Call:
@@ -771,6 +800,44 @@ class _Targets:
         if not routines:
             return call
         return call._replace(callees=call.callees._replace(routines=routines))
+
+    def match_implementations(
+        self, scopes: Scopes, node: Base, call: Call
+    ) -> _Candidates:
+        """Filter generic calls by argument names, positions and types."""
+        matches = list(match_calls(call, self.model.routines))
+        overloaded = (
+            len(matches) + len(call.callees.outside) + len(call.callees.missing)
+            > 1
+        )
+        if overloaded:
+            matches = [
+                match
+                for match in matches
+                if (candidate := self.model.scopes.get(match.callee.routine))
+                is None
+                or not has_type_mismatch(
+                    match.arguments,
+                    node,
+                    scopes,
+                    candidate.routine.node,
+                )
+            ]
+            # One specific routine of a generic interface can accept the
+            # argument types.
+            # Keep the remaining candidates if an exact match is unknown.
+            matches = [
+                match
+                for match in matches
+                if takes_arguments(
+                    match.callee.routine,
+                    match.arguments,
+                    node,
+                    scopes,
+                    self.model.routines,
+                )
+            ] or matches
+        return _Candidates(matches, overloaded)
 
     def read_call(self, scopes: Scopes, node: Base, call: Call) -> None:
         if not call.actuals:
@@ -808,38 +875,7 @@ class _Targets:
             self.require(scopes, values, node)
             return
 
-        matches = list(match_calls(call, self.model.routines))
-        overloaded = (
-            len(matches) + len(call.callees.outside) + len(call.callees.missing)
-            > 1
-        )
-        if overloaded:
-            matches = [
-                match
-                for match in matches
-                if (candidate := self.model.scopes.get(match.callee.routine))
-                is None
-                or not has_type_mismatch(
-                    match.arguments,
-                    node,
-                    scopes,
-                    candidate.routine.node,
-                )
-            ]
-            # One specific routine of a generic interface can accept the
-            # argument types.
-            # Keep the remaining candidates if an exact match is unknown.
-            matches = [
-                match
-                for match in matches
-                if takes_arguments(
-                    match.callee.routine,
-                    match.arguments,
-                    node,
-                    scopes,
-                    self.model.routines,
-                )
-            ] or matches
+        matches, overloaded = self.match_implementations(scopes, node, call)
         for target, arguments in matches:
             callee = self.model.scopes.get(target.routine)
             if callee:
@@ -859,7 +895,7 @@ class _Targets:
 
         # A generic name can still select a visible callback interface
         # when its specific implementation is outside the sources.
-        unknown = False
+        matched_missing_body = False
         for missing in call.callees.missing:
             if self.forward_interface(
                 scopes,
@@ -869,7 +905,7 @@ class _Targets:
                 missing.passed,
                 overloaded=overloaded,
             ):
-                unknown = True
+                matched_missing_body = True
         for outside in call.callees.outside:
             if outside.interface is not None:
                 self.forward_interface(
@@ -881,9 +917,13 @@ class _Targets:
                     overloaded=overloaded,
                 )
 
-        if unknown or call.callees.unresolved or call.callees.dummies:
+        if (
+            matched_missing_body
+            or call.callees.unresolved
+            or call.callees.dummies
+        ):
             if (
-                not unknown
+                not matched_missing_body
                 and not call.implicit_binding
                 and method is None
                 and kind_of(node) != "Data_Ref"
@@ -894,12 +934,12 @@ class _Targets:
                 if interface is not None:
                     self.forward_interface(scopes, node, call, interface)
                     return
-                entry = self.external_entries.get(name)
-                if entry is not None:
+                external = self.external_interfaces.get(name)
+                if external is not None:
                     key = self.resolve(lookup, name)
                     if key is None or self.implicit_interfaces.get(key) == name:
                         self.forbid(
-                            entry,
+                            external,
                             node,
                             f"{node} needs an explicit interface for {name}",
                         )
