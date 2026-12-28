@@ -56,6 +56,17 @@ outer loop may be a nest whose every iteration accumulates for itself.
 without it, such a scalar must be declared in the routine and not be named again
 after the nest.
 
+A nest with the directive may accumulate scalars beside other assignments. It is
+split in two, each with the IFs around its statements
+(``_split_accumulations``). The accumulations go first where they read an
+element before the nest writes it, as here, and second otherwise:
+
+    !$fort reduction(max: s)
+    do i = 1, size(x)
+      s = max(s, abs(x(i)))
+      if (x(i) > 0) x(i) = x(i) + 1
+    end do
+
 A nest may also sum into elements of an array that its outer loops choose,
 beside whatever else it does:
 
