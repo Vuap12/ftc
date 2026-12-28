@@ -3,9 +3,9 @@
 command on small temporary repositories that hold the compiler,
 `benchmarks/cdu` and a tiny application.
 
-The tests of the cache and of failures prepare the tiny application, which
-takes a fraction of CDU's time.
 Two tests prepare CDU, to run the command on a real application.
+The other tests that prepare use the tiny application, which takes a fraction
+of CDU's time.
 """
 
 import json
@@ -15,11 +15,16 @@ import subprocess
 import sys
 from pathlib import Path
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
 from compiler.resident.files import make_distinct_name
-from compiler.resident.yields import collect_entry_sequential, compute_yield
+from compiler.resident.yields import (
+    EntryKey,
+    collect_entry_sequential,
+    compute_yield,
+)
 from compiler.tests.resident_application_support import find_fortran_compiler
 from scripts.check_elmm import (
     CANNOT_COMPARE,
@@ -748,24 +753,25 @@ def test_entry_with_old_routine_key_is_incomplete_preparation(tmp_path):
         read_preparation(base)
 
 
-def write_generated(folder, files, entries=(), sources=()):
+def write_generated(folder, files, entries=None, sources=()):
     """
     Write a preparation of generated `files`, texts by path, into `folder`.
 
-    `entries` gives the folder, **Routine key** and lines of each **Entry**,
-    and `sources` the paths of the originals.
+    `entries` gives the **Routine key** and lines of the **Entry** in each
+    folder, and `sources` the paths of the originals.
     Returns the side whose preparation it is.
     """
     side = Side(folder.name, "0" * 40, folder)
+    side.preparation.mkdir(parents=True)
     records = {
         "packages.json": [
             {
                 "entries": [
                     {
-                        **make_entry(routine, *spans),
+                        **make_entry(key.routine, *key.spans),
                         "directory": str(side.preparation / directory),
                     }
-                    for directory, routine, *spans in entries
+                    for directory, key in (entries or {}).items()
                 ]
             }
         ],
@@ -787,7 +793,8 @@ def write_generated(folder, files, entries=(), sources=()):
 # The folders of two **Entries**.
 STEP = "resident/entries/0f3a91c2b7d40011"
 WALLS = "resident/entries/77aa91c2b7d40022"
-BOTH_ENTRIES = [(STEP, "m::step", (10, 20)), (WALLS, "m::walls", (5, 8))]
+STEP_ENTRY = {STEP: EntryKey("m::step", ((10, 20),))}
+BOTH_ENTRIES = {**STEP_ENTRY, WALLS: EntryKey("m::walls", ((5, 8),))}
 
 
 def test_files_on_one_side_are_listed_with_counts_for_each(tmp_path, capsys):
@@ -808,7 +815,7 @@ def test_files_on_one_side_are_listed_with_counts_for_each(tmp_path, capsys):
             "resident/sources/flow.f90": "module flow\n",
             "application/extra.f90": "module extra\n",
         },
-        BOTH_ENTRIES[:1],
+        STEP_ENTRY,
     )
 
     compare_files(base, head)
@@ -829,8 +836,6 @@ def write_step(
     digit,
     graph,
     member="3",
-    root=None,
-    routine_id=None,
     site="5338653481534593679",
     digest="a" * 64,
     source="flow.f90",
@@ -842,21 +847,20 @@ def write_step(
     comparison must not take for a hash or an ID.
     """
     name = digit * 12
-    trace = routine_id or digit * 64
-    root = root or folder
+    trace = digit * 64
     return write_generated(
         folder,
         {
             f"resident/entries/{digit * 16}/shared_entry.cu": dedent(f"""\
-                // Compiler numerical build contract: separate-v1 {digit * 64}
+                // Compiler numerical build contract: separate-v1 {trace}
                 namespace generated_kernels::fort_shared_{name} {{}}
                 extern "C" int cpp_fort_shared_{name}(fort_scope_t c) {{
                     fort_scoped::TracePosition fort_entry_trace(c, "{trace}", "");
-                    fort_scoped::TracePosition fort_worker_trace(c, "{trace}", fort_gpu ? "{digit * 64}" : "{digit * 64}");
-                    fort_worker_trace.implementation("{digit * 64}");
-                    std::cerr << "{root}/preparation/resident/extracted/fort_inline_{name}.f90:9: DO stride";
-                    std::cerr << "{root}/preparation/resident/configured/{name}_flow.f90:9: DO stride";
-                    std::cerr << "{root}/preparation/resident/entries/{digit * 16}/runtime.hpp";
+                    fort_scoped::TracePosition fort_worker_trace(c, "{trace}", fort_gpu ? "{trace}" : "{trace}");
+                    fort_worker_trace.implementation("{trace}");
+                    std::cerr << "{folder}/preparation/resident/extracted/fort_inline_{name}.f90:9: DO stride";
+                    std::cerr << "{folder}/preparation/resident/configured/{name}_flow.f90:9: DO stride";
+                    std::cerr << "{folder}/preparation/resident/entries/{digit * 16}/runtime.hpp";
                     return fort_scope_graph_enqueue_v1(c, {graph}1ULL, tasks, {member});
                     CHECK(fort_scope_graph_enqueue_members_v1(c, {graph}2ULL, &kernel, {member}));
                 }}
@@ -866,7 +870,7 @@ def write_step(
                 end module fort_inline_{name}
                 """),
             f"resident/configured/{name}_flow.f90": dedent(f"""\
-                print *, "{root}/export/src/{source}"
+                print *, "{folder}/export/src/{source}"
                 print *, "{digest}"
                 """),
             "resident/sources/flow.f90": dedent(f"""\
@@ -875,7 +879,7 @@ def write_step(
                 call resident%work({site}_c_int64_t, fort_{digit * 16})
                 """),
         },
-        [(f"resident/entries/{digit * 16}", "m::step", (10, 20))],
+        {f"resident/entries/{digit * 16}": EntryKey("m::step", ((10, 20),))},
     )
 
 
@@ -952,39 +956,52 @@ def test_change_in_each_file_type_names_file(tmp_path, capsys, path):
     )
 
 
-def write_entry(digits, *, nests, cuda):
-    """Write the files of an **Entry** whose hash starts with `digits`."""
-    return {
-        f"resident/entries/{digits}0000/shared_entry.cu": cuda,
-        f"resident/entries/{digits}0000/runtime.hpp": "#pragma once\n",
-        f"resident/extracted/fort_inline_{digits}.f90": nests,
-    }
+class Written(NamedTuple):
+    """The files of an **Entry** at one line."""
+
+    # The first digits of its hash.
+    digits: str
+
+    line: int
+    nests: str
+    cuda: str
+    routine: str = "m::step"
+
+
+def write_entries(folder, *entries, files=None):
+    """Write a preparation of `entries` and other `files`."""
+    texts = dict(files or {})
+    keys = {}
+    for entry in entries:
+        directory = f"resident/entries/{entry.digits}0000"
+        keys[directory] = EntryKey(entry.routine, ((entry.line, entry.line),))
+        texts |= {
+            f"{directory}/shared_entry.cu": entry.cuda,
+            f"{directory}/runtime.hpp": "#pragma once\n",
+            f"resident/extracted/fort_inline_{entry.digits}.f90": entry.nests,
+        }
+
+    return write_generated(folder, texts, keys)
+
+
+ONE = "x = 1;\n"
+TWO = "x = 2;\n"
 
 
 def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
-    # The two loops of m::step are the same text.
+    # The first two Entries have the same nests and code.
     # All lines move by one, so that one Entry takes the lines of another.
-    base = write_generated(
+    base = write_entries(
         tmp_path / "base",
-        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n")
-        | write_entry("aaaaaaaaaaa2", nests=FIRST, cuda="x = 1;\n")
-        | write_entry("aaaaaaaaaaa3", nests=SECOND, cuda="y = 2;\n"),
-        [
-            ("resident/entries/aaaaaaaaaaa10000", "m::step", (9, 9)),
-            ("resident/entries/aaaaaaaaaaa20000", "m::step", (10, 10)),
-            ("resident/entries/aaaaaaaaaaa30000", "m::step", (11, 11)),
-        ],
+        Written("aaaaaaaaaaa1", 9, FIRST, ONE),
+        Written("aaaaaaaaaaa2", 10, FIRST, ONE),
+        Written("aaaaaaaaaaa3", 11, SECOND, ONE),
     )
-    head = write_generated(
+    head = write_entries(
         tmp_path / "head",
-        write_entry("bbbbbbbbbbb3", nests=FIRST, cuda="x = 1;\n")
-        | write_entry("bbbbbbbbbbb2", nests=FIRST, cuda="x = 1;\n")
-        | write_entry("bbbbbbbbbbb1", nests=SECOND, cuda="y = 3;\n"),
-        [
-            ("resident/entries/bbbbbbbbbbb30000", "m::step", (10, 10)),
-            ("resident/entries/bbbbbbbbbbb20000", "m::step", (11, 11)),
-            ("resident/entries/bbbbbbbbbbb10000", "m::step", (12, 12)),
-        ],
+        Written("bbbbbbbbbbb3", 10, FIRST, ONE),
+        Written("bbbbbbbbbbb2", 11, FIRST, ONE),
+        Written("bbbbbbbbbbb1", 12, SECOND, TWO),
     )
 
     compare_files(base, head)
@@ -999,17 +1016,57 @@ def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
     )
 
 
-def test_entry_with_same_cuda_from_longer_nests_is_compared(tmp_path, capsys):
-    base = write_generated(
-        tmp_path / "base",
-        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n"),
-        [("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1))],
+@pytest.mark.parametrize("shift", [1, 5])
+@pytest.mark.parametrize(
+    ("nests", "cuda", "changed"),
+    [
+        (FIRST, ONE, []),
+        (FIRST, TWO, ["shared_entry.cu"]),
+        (FIRST + "\n", ONE, ["fort_inline_"]),
+    ],
+    ids=["same", "other-cuda", "other-nests"],
+)
+def test_moved_copies_of_repeated_nests_pair_in_order(
+    tmp_path, capsys, shift, nests, cuda, changed
+):
+    def write_copies(folder, digits, line, *, nests=FIRST, cuda=ONE):
+        """Write two copies, whose modules a source uses in order."""
+        copies = [f"{digits}1", f"{digits}2"]
+        return write_entries(
+            folder,
+            Written(copies[0], line, nests, f"fort_shared_{copies[0]}\n{cuda}"),
+            Written(
+                copies[1], line + 1, FIRST, f"fort_shared_{copies[1]}\n{ONE}"
+            ),
+            files={
+                "resident/sources/flow.f90": "".join(
+                    f"use fort_shared_{copy}\n" for copy in copies
+                )
+            },
+        )
+
+    base = write_copies(tmp_path / "base", "a" * 11, 1)
+    head = write_copies(
+        tmp_path / "head", "b" * 11, 1 + shift, nests=nests, cuda=cuda
     )
-    head = write_generated(
+
+    compare_files(base, head)
+    first, *listed = capsys.readouterr().out.splitlines()
+    assert f"7 compared, {len(changed)} changed, 0 only in base" in first
+    for file, line in zip(changed, listed[1:], strict=True):
+        assert file in line
+        assert line.count("(m::step, lines 1-1) -> ") == 1
+        assert line.endswith(f"(m::step, lines {1 + shift}-{1 + shift})")
+
+
+def test_entry_with_same_cuda_from_longer_nests_is_compared(tmp_path, capsys):
+    base = write_entries(
+        tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
+    )
+    head = write_entries(
         tmp_path / "head",
-        write_entry("bbbbbbbbbbb1", nests=FIRST + "\n", cuda="x = 1;\n")
-        | {"resident/extracted/fort_inline_bbbbbbbbbbb2.f90": SECOND},
-        [("resident/entries/bbbbbbbbbbb10000", "m::step", (1, 2))],
+        Written("bbbbbbbbbbb1", 2, FIRST + "\n", ONE),
+        files={"resident/extracted/fort_inline_bbbbbbbbbbb2.f90": SECOND},
     )
 
     compare_files(base, head)
@@ -1020,7 +1077,7 @@ def test_entry_with_same_cuda_from_longer_nests_is_compared(tmp_path, capsys):
         "  resident/extracted/fort_inline_aaaaaaaaaaa1.f90 "
         "(m::step, lines 1-1) -> "
         "resident/extracted/fort_inline_bbbbbbbbbbb1.f90 "
-        "(m::step, lines 1-2)\n"
+        "(m::step, lines 2-2)\n"
         "Generated files only in head (1):\n"
         "  resident/extracted/fort_inline_bbbbbbbbbbb2.f90\n"
     )
@@ -1042,31 +1099,34 @@ def test_unrelated_nests_outside_entries_are_not_paired(tmp_path, capsys):
     )
 
 
-@pytest.mark.parametrize(
+# How the code of an **Entry** can change, and how many of its files do.
+CHANGES = pytest.mark.parametrize(
     ("nests", "cuda", "changed"),
-    [
-        (FIRST, "x = 1;\n", 0),
-        (FIRST, "x = 2;\n", 1),
-        (FIRST + "\n", "x = 1;\n", 1),
-    ],
+    [(FIRST, ONE, 0), (FIRST, TWO, 1), (FIRST + "\n", ONE, 1)],
     ids=["same", "other-cuda", "other-nests"],
 )
-def test_missing_copy_of_repeated_nests_is_named_by_lines(
-    tmp_path, capsys, nests, cuda, changed
+
+
+@CHANGES
+@pytest.mark.parametrize(
+    ("line", "missing", "kept"),
+    [
+        (2, "aaaaaaaaaaa1", "aaaaaaaaaaa2"),
+        # Nothing tells which copy moved.
+        (9, "aaaaaaaaaaa2", "aaaaaaaaaaa1"),
+    ],
+    ids=["same-line", "moved"],
+)
+def test_missing_copy_of_repeated_nests_is_listed(
+    tmp_path, capsys, nests, cuda, changed, line, missing, kept
 ):
-    base = write_generated(
+    base = write_entries(
         tmp_path / "base",
-        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n")
-        | write_entry("aaaaaaaaaaa2", nests=FIRST, cuda="x = 1;\n"),
-        [
-            ("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1)),
-            ("resident/entries/aaaaaaaaaaa20000", "m::step", (2, 2)),
-        ],
+        Written("aaaaaaaaaaa1", 1, FIRST, ONE),
+        Written("aaaaaaaaaaa2", 2, FIRST, ONE),
     )
-    head = write_generated(
-        tmp_path / "head",
-        write_entry("bbbbbbbbbbb2", nests=nests, cuda=cuda),
-        [("resident/entries/bbbbbbbbbbb20000", "m::step", (2, 2))],
+    head = write_entries(
+        tmp_path / "head", Written("bbbbbbbbbbb2", line, nests, cuda)
     )
 
     compare_files(base, head)
@@ -1074,29 +1134,58 @@ def test_missing_copy_of_repeated_nests_is_named_by_lines(
     assert (
         f"3 compared, {changed} changed, 3 only in base, 0 only in head" in out
     )
+    assert out.count(missing) == 3
+    assert out.count(kept) == changed
+
+
+@CHANGES
+def test_missing_copy_is_that_of_other_routine(
+    tmp_path, capsys, nests, cuda, changed
+):
+    base = write_entries(
+        tmp_path / "base",
+        Written("aaaaaaaaaaa1", 1, FIRST, ONE, routine="m::inner"),
+        Written("aaaaaaaaaaa2", 2, FIRST, ONE),
+    )
+    head = write_entries(
+        tmp_path / "head", Written("bbbbbbbbbbb2", 9, nests, cuda)
+    )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert f"3 compared, {changed} changed, 3 only in base" in out
     assert out.count("aaaaaaaaaaa1") == 3
-    assert out.count("aaaaaaaaaaa2") == changed
+
+
+@CHANGES
+def test_entry_in_other_routine_pairs_by_its_nests_or_code(
+    tmp_path, capsys, nests, cuda, changed
+):
+    base = write_entries(
+        tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
+    )
+    head = write_entries(
+        tmp_path / "head",
+        Written("bbbbbbbbbbb1", 1, nests, cuda, routine="m::step_fort_1"),
+    )
+
+    compare_files(base, head)
+    assert f"3 compared, {changed} changed, 0 only in base" in (
+        capsys.readouterr().out
+    )
 
 
 def test_moved_entries_of_same_nests_pair_by_their_code(tmp_path, capsys):
     # A helper that differs gives the same nests other code.
-    base = write_generated(
+    base = write_entries(
         tmp_path / "base",
-        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n")
-        | write_entry("aaaaaaaaaaa2", nests=FIRST, cuda="x = 2;\n"),
-        [
-            ("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1)),
-            ("resident/entries/aaaaaaaaaaa20000", "m::step", (2, 2)),
-        ],
+        Written("aaaaaaaaaaa1", 1, FIRST, ONE),
+        Written("aaaaaaaaaaa2", 2, FIRST, TWO),
     )
-    head = write_generated(
+    head = write_entries(
         tmp_path / "head",
-        write_entry("bbbbbbbbbbb2", nests=FIRST, cuda="x = 2;\n")
-        | write_entry("bbbbbbbbbbb1", nests=FIRST, cuda="x = 1;\n"),
-        [
-            ("resident/entries/bbbbbbbbbbb20000", "m::step", (3, 3)),
-            ("resident/entries/bbbbbbbbbbb10000", "m::step", (4, 4)),
-        ],
+        Written("bbbbbbbbbbb2", 3, FIRST, TWO),
+        Written("bbbbbbbbbbb1", 4, FIRST, ONE),
     )
 
     compare_files(base, head)
@@ -1104,19 +1193,13 @@ def test_moved_entries_of_same_nests_pair_by_their_code(tmp_path, capsys):
 
 
 def test_entry_with_other_nests_and_code_pairs_by_lines(tmp_path, capsys):
-    base = write_generated(
-        tmp_path / "base",
-        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n"),
-        [("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1))],
+    base = write_entries(
+        tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
     )
-    head = write_generated(
+    head = write_entries(
         tmp_path / "head",
-        write_entry("bbbbbbbbbbb1", nests=FIRST + "\n", cuda="x = 2;\n")
-        | write_entry("bbbbbbbbbbb2", nests=SECOND, cuda="y = 2;\n"),
-        [
-            ("resident/entries/bbbbbbbbbbb10000", "m::step", (1, 1)),
-            ("resident/entries/bbbbbbbbbbb20000", "m::step", (2, 2)),
-        ],
+        Written("bbbbbbbbbbb1", 1, FIRST + "\n", TWO),
+        Written("bbbbbbbbbbb2", 2, SECOND, TWO),
     )
 
     compare_files(base, head)
@@ -1125,19 +1208,54 @@ def test_entry_with_other_nests_and_code_pairs_by_lines(tmp_path, capsys):
     )
 
 
-def test_entry_with_old_record_is_compared_without_its_name(tmp_path, capsys):
-    files = {f"{STEP}/shared_entry.cu": "x = 1;\n"}
-    base = write_generated(tmp_path / "base", files, BOTH_ENTRIES[:1])
+def test_nests_that_become_entry_keep_their_module(tmp_path, capsys):
+    module = "resident/extracted/fort_inline_0f3a91c2b7d4.f90"
+    base = write_generated(tmp_path / "base", {module: FIRST})
+    head = write_generated(
+        tmp_path / "head",
+        {module: SECOND, f"{STEP}/shared_entry.cu": ONE},
+        STEP_ENTRY,
+    )
+
+    compare_files(base, head)
+    assert "1 compared, 1 changed, 0 only in base, 1 only in head" in (
+        capsys.readouterr().out
+    )
+
+
+def test_entry_of_record_with_old_routine_key_is_named(tmp_path, capsys):
+    base = write_generated(
+        tmp_path / "base", {f"{STEP}/shared_entry.cu": ONE}, STEP_ENTRY
+    )
     packages = base.preparation / "packages.json"
     packages.write_text(packages.read_text().replace("routine", "procedure"))
     head = write_generated(
-        tmp_path / "head", {f"{STEP}/shared_entry.cu": "x = 2;\n"}
+        tmp_path / "head", {f"{STEP}/shared_entry.cu": TWO}, STEP_ENTRY
     )
 
     compare_files(base, head)
     assert capsys.readouterr().out.endswith(
-        f"Generated files changed (1):\n  {STEP}/shared_entry.cu\n"
+        "Generated files changed (1):\n"
+        f"  {STEP}/shared_entry.cu (m::step, lines 10-20)\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("record", "text"),
+    [
+        ("prepared.json", '{"sources": [{"original": null}]}'),
+        ("prepared.json", "{}"),
+        ("packages.json", '[{"entries": [{}]}]'),
+    ],
+)
+def test_record_that_does_not_name_files_cannot_be_compared(
+    tmp_path, record, text
+):
+    side = write_generated(tmp_path / "base", {})
+    (side.preparation / record).write_text(text)
+
+    with pytest.raises(SetupError, match=f"base .* {record}"):
+        compare_files(side, side)
 
 
 def test_folders_sharing_first_digits_stay_apart(tmp_path, capsys):
@@ -1192,39 +1310,76 @@ def test_hash_replaced_by_masked_form_counts_as_changed(tmp_path, capsys):
     assert "1 compared, 1 changed" in capsys.readouterr().out
 
 
-def test_exchanged_calls_of_entries_count_as_changed(tmp_path, capsys):
-    def write_calls(folder, first, second):
-        """Write a source that calls the **Entry** `first`, then `second`."""
-        return write_generated(
-            folder,
-            {
-                f"{directory}/shared_interface.f90": (
-                    f"module fort_shared_{name}\n! {comment}\n"
-                )
-                for directory, name, comment in (
-                    (STEP, "0" * 12, "step"),
-                    (WALLS, "1" * 12, "walls"),
-                )
-            }
-            | {
-                "resident/sources/flow.f90": (
-                    f"use fort_shared_{first * 12}\n"
-                    f"use fort_shared_{second * 12}\n"
-                )
-            },
-            BOTH_ENTRIES,
-        )
+def write_calls(folder, modules, calls, *, comment="!"):
+    """
+    Write the interface of an **Entry** in each folder of `modules`.
 
-    base = write_calls(tmp_path / "base", "0", "1")
-    head = write_calls(tmp_path / "head", "1", "0")
+    A module's name repeats the digit that `modules` gives, and a source calls
+    the **Entries** with the digits of `calls` in order.
+    """
+    files = {
+        f"{directory}/shared_interface.f90": dedent(f"""\
+            module fort_shared_{digit * 12}
+            {comment} {directory}
+            end module fort_shared_{digit * 12}
+            """)
+        for directory, digit in modules.items()
+    }
+    files["resident/sources/flow.f90"] = "".join(
+        f"use fort_shared_{digit * 12}\n" for digit in calls
+    )
+    return write_generated(folder, files)
+
+
+@pytest.mark.parametrize(
+    ("modules", "calls", "comment", "counts"),
+    [
+        (
+            {STEP: "0", WALLS: "1"},
+            "10",
+            "!",
+            "3 compared, 1 changed, 0 only in base, 0 only in head",
+        ),
+        (
+            {STEP: "0", WALLS: "1"},
+            "10",
+            "! Changed",
+            "3 compared, 3 changed, 0 only in base, 0 only in head",
+        ),
+        (
+            {STEP: "0", "resident/entries/3333333333333333": "3"},
+            "03",
+            "!",
+            "2 compared, 1 changed, 1 only in base, 1 only in head",
+        ),
+    ],
+    ids=["exchanged", "exchanged-and-changed", "replaced"],
+)
+def test_call_of_other_entry_counts_as_changed(
+    tmp_path, capsys, modules, calls, comment, counts
+):
+    base = write_calls(tmp_path / "base", {STEP: "0", WALLS: "1"}, "01")
+    head = write_calls(tmp_path / "head", modules, calls, comment=comment)
 
     compare_files(base, head)
-    assert capsys.readouterr().out == (
-        "Generated files: 3 compared, 1 changed, 0 only in base, "
-        "0 only in head\n"
-        "Generated files changed (1):\n"
-        "  resident/sources/flow.f90\n"
+    out = capsys.readouterr().out
+    assert counts in out
+    assert "\n  resident/sources/flow.f90\n" in out
+
+
+def test_call_of_changed_entry_with_other_hash_does_not_count(tmp_path, capsys):
+    base = write_calls(tmp_path / "base", {STEP: "0", WALLS: "1"}, "01")
+    head = write_calls(
+        tmp_path / "head",
+        {STEP: "1", WALLS: "0"},
+        "10",
+        comment="! Changed",
     )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "3 compared, 2 changed" in out
+    assert "flow.f90" not in out
 
 
 class Repository(GitRepository):
@@ -1439,9 +1594,7 @@ def test_expanded_file_path_changes_hashes_but_no_file(
     repository, tmp_path, monkeypatch
 ):
     repository.replace(
-        TINY_SOURCE,
-        "    !$omp parallel",
-        "    print *, __FILE__\n    !$omp parallel",
+        TINY_SOURCE, "integer :: i\n", "integer :: i\nprint *, __FILE__\n"
     )
     base = repository.commit_all("Print the path of the source")
     (repository.folder / "notes.txt").touch()
