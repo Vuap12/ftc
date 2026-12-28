@@ -758,7 +758,8 @@ def write_generated(folder, files, entries=None, sources=(), rewritten=None):
     Write a preparation of generated `files`, texts by path, into `folder`.
 
     `entries` gives the **Routine key** and lines of the **Entry** in each
-    folder, `sources` the paths of the originals, and `rewritten` the names in
+    of its folders. The lines are those of `configured/step.f90` in `folder`.
+    `sources` gives the paths of the originals, and `rewritten` the names in
     `resident/sources` of those that the compiler rewrote.
     Returns the side whose preparation it is.
     """
@@ -768,7 +769,7 @@ def write_generated(folder, files, entries=None, sources=(), rewritten=None):
         "resident/entries/device-entries.json": {
             "entries": [
                 {
-                    **make_entry(key.routine, *key.spans),
+                    **make_entry(key.routine, *key.spans, directory=folder),
                     "directory": str(side.preparation / directory),
                 }
                 for directory, key in (entries or {}).items()
@@ -961,7 +962,7 @@ def test_change_in_each_file_type_names_file(tmp_path, capsys, path):
 
 
 class Written(NamedTuple):
-    """The files of an **Entry** whose **Nests** take one line each."""
+    """The files of an **Entry** at one line."""
 
     # The first digits of its hash.
     digits: str
@@ -971,26 +972,33 @@ class Written(NamedTuple):
     cuda: str
     routine: str = "m::step"
 
-    # The line of a second **Nest**, if it has one.
-    second: int | None = None
 
+def write_entries(folder, *entries, files=None, source=None):
+    """
+    Write a preparation of `entries` and other `files`.
 
-def write_entries(folder, *entries, files=None):
-    """Write a preparation of `entries` and other `files`."""
+    The `source` that their lines refer to has the nests of each on its line,
+    if not given.
+    """
     texts = dict(files or {})
     keys = {}
+    lines = {}
     for entry in entries:
         directory = f"resident/entries/{entry.digits}0000"
-        lines = [entry.line, *([entry.second] if entry.second else [])]
-        keys[directory] = EntryKey(
-            entry.routine, tuple((line, line) for line in lines)
-        )
+        keys[directory] = EntryKey(entry.routine, ((entry.line, entry.line),))
+        lines[entry.line] = entry.nests.strip()
         texts |= {
             f"{directory}/shared_entry.cu": entry.cuda,
             f"{directory}/runtime.hpp": "#pragma once\n",
             f"resident/extracted/fort_inline_{entry.digits}.f90": entry.nests,
         }
 
+    configured = folder / "configured/step.f90"
+    configured.parent.mkdir(parents=True)
+    configured.write_text(
+        source
+        or "\n".join(lines.get(line, "") for line in range(1, max(lines) + 1))
+    )
     return write_generated(folder, texts, keys)
 
 
@@ -1004,9 +1012,20 @@ CHANGES = pytest.mark.parametrize(
         (FIRST, ONE, []),
         (FIRST, TWO, ["shared_entry.cu"]),
         (FIRST + "\n", ONE, ["fort_inline_"]),
+        (FIRST + "\n", TWO, ["shared_entry.cu", "fort_inline_"]),
     ],
-    ids=["same", "other-cuda", "other-nests"],
+    ids=["same", "other-cuda", "other-nests", "both"],
 )
+
+
+def write_same_source(folder, *entries):
+    """
+    Write `entries` whose source has the same nests on every line.
+
+    It also names its folder, as `__FILE__` does.
+    """
+    source = f'{FIRST * 30}print *, "{folder}/export/step.f90"\n'
+    return write_entries(folder, *entries, source=source)
 
 
 def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
@@ -1042,9 +1061,8 @@ def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
 def test_moved_copies_of_repeated_nests_pair_in_order(
     tmp_path, capsys, shift, nests, cuda, changed
 ):
-    def write_copies(folder, digits, line, *, nests=FIRST, cuda=ONE):
+    def write_copies(folder, copies, line, *, nests=FIRST, cuda=ONE):
         """Write two copies, whose modules a source uses in order."""
-        copies = [f"{digits}1", f"{digits}2"]
         return write_entries(
             folder,
             Written(copies[0], line, nests, f"fort_shared_{copies[0]}\n{cuda}"),
@@ -1058,9 +1076,15 @@ def test_moved_copies_of_repeated_nests_pair_in_order(
             },
         )
 
-    base = write_copies(tmp_path / "base", "a" * 11, 1)
+    base = write_copies(tmp_path / "base", ["aaaaaaaaaaa1", "aaaaaaaaaaa2"], 1)
+
+    # The hashes do not follow the order of the lines.
     head = write_copies(
-        tmp_path / "head", "b" * 11, 1 + shift, nests=nests, cuda=cuda
+        tmp_path / "head",
+        ["bbbbbbbbbbb2", "bbbbbbbbbbb1"],
+        1 + shift,
+        nests=nests,
+        cuda=cuda,
     )
 
     compare_files(base, head)
@@ -1114,24 +1138,25 @@ def test_unrelated_nests_outside_entries_are_not_paired(tmp_path, capsys):
 
 @CHANGES
 @pytest.mark.parametrize(
-    ("line", "missing", "kept"),
+    ("write", "line", "missing", "kept"),
     [
-        (2, "aaaaaaaaaaa1", "aaaaaaaaaaa2"),
+        (write_same_source, 2, "aaaaaaaaaaa1", "aaaaaaaaaaa2"),
         # Nothing tells which copy moved.
-        (9, "aaaaaaaaaaa2", "aaaaaaaaaaa1"),
+        (write_entries, 9, "aaaaaaaaaaa2", "aaaaaaaaaaa1"),
     ],
-    ids=["same-line", "moved"],
+    ids=["same-source", "moved"],
 )
 def test_missing_copy_of_repeated_nests_is_listed(
-    tmp_path, capsys, nests, cuda, changed, line, missing, kept
+    tmp_path, capsys, nests, cuda, changed, write, line, missing, kept
 ):
-    base = write_entries(
+    base = write(
         tmp_path / "base",
         Written("aaaaaaaaaaa1", 1, FIRST, ONE),
         Written("aaaaaaaaaaa2", 2, FIRST, ONE),
     )
-    head = write_entries(
-        tmp_path / "head", Written("bbbbbbbbbbb2", line, nests, cuda)
+    head = write(
+        tmp_path / "head",
+        Written("bbbbbbbbbbb2", line, nests, cuda),
     )
 
     compare_files(base, head)
@@ -1163,20 +1188,17 @@ def test_missing_copy_is_that_of_other_routine(
     assert out.count("aaaaaaaaaaa1") == 3
 
 
-@CHANGES
-def test_entry_in_other_routine_pairs_by_its_nests_or_code(
-    tmp_path, capsys, nests, cuda, changed
-):
+def test_entry_of_other_routine_is_not_paired(tmp_path, capsys):
     base = write_entries(
         tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
     )
     head = write_entries(
         tmp_path / "head",
-        Written("bbbbbbbbbbb1", 1, nests, cuda, routine="m::step_fort_1"),
+        Written("bbbbbbbbbbb1", 2, FIRST, ONE, routine="m::other"),
     )
 
     compare_files(base, head)
-    assert f"3 compared, {len(changed)} changed, 0 only in base" in (
+    assert "0 compared, 0 changed, 3 only in base, 3 only in head" in (
         capsys.readouterr().out
     )
 
@@ -1221,77 +1243,89 @@ def test_moved_entries_of_same_nests_pair_by_their_code(tmp_path, capsys):
     assert "6 compared, 0 changed, 0 only in base" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("sides", ["base head", "head base"])
-@pytest.mark.parametrize("routine", ["m::step", "m::inner"])
+@CHANGES
 @pytest.mark.parametrize(
-    ("nests", "cuda", "changed"),
-    [(FIRST, TWO, 1), (FIRST + "\n", ONE, 1), (FIRST + "\n", TWO, 2)],
-    ids=["other-cuda", "other-nests", "both"],
+    ("first", "second"), [("base", "head"), ("head", "base")]
 )
-def test_changed_entry_at_same_lines_is_not_taken_for_one_sided(
-    tmp_path, capsys, sides, routine, nests, cuda, changed
+def test_entry_of_same_source_pairs_beside_new_copy(
+    tmp_path, capsys, nests, cuda, changed, first, second
 ):
-    # The second side has another copy of the code that the first **Entry** had.
-    first, second = sides.split()
-    one = write_entries(
-        tmp_path / first, Written("aaaaaaaaaaa1", 10, FIRST, ONE)
-    )
-    two = write_entries(
-        tmp_path / second,
-        Written("bbbbbbbbbbb1", 10, nests, cuda),
-        Written("bbbbbbbbbbb2", 20, FIRST, ONE, routine=routine),
-    )
+    # Only the second side also has an **Entry** for the copy at line 20.
+    sides = {
+        first: write_same_source(
+            tmp_path / first,
+            Written("aaaaaaaaaaa1", 10, FIRST, ONE),
+        ),
+        second: write_same_source(
+            tmp_path / second,
+            Written("bbbbbbbbbbb1", 10, nests, cuda),
+            Written("bbbbbbbbbbb2", 20, FIRST, ONE),
+        ),
+    }
 
-    compare_files(*((one, two) if first == "base" else (two, one)))
+    compare_files(sides["base"], sides["head"])
     out = capsys.readouterr().out
-    assert f"3 compared, {changed} changed, " in out
+    assert f"3 compared, {len(changed)} changed, " in out
     assert f"3 only in {second}" in out
-    assert out.count("lines 10-10) -> ") == changed
     assert out.count("bbbbbbbbbbb2") == out.count("lines 20-20") == 3
 
 
-@pytest.mark.parametrize("merged", [False, True])
-def test_entries_at_same_lines_pair_when_one_takes_code_of_other(
-    tmp_path, capsys, merged
+def test_lost_entry_is_not_paired_with_new_copy_in_same_source(
+    tmp_path, capsys
 ):
-    # The head can merge two other **Entries**, which moves no **Nest**.
-    base = write_entries(
+    base = write_same_source(
         tmp_path / "base",
         Written("aaaaaaaaaaa1", 10, FIRST, ONE),
-        Written("aaaaaaaaaaa2", 20, FIRST, TWO),
-        *([Written("aaaaaaaaaaa3", 1, SECOND, ONE)] if merged else []),
-        *([Written("aaaaaaaaaaa4", 2, SECOND, TWO)] if merged else []),
+        Written("aaaaaaaaaaa2", 20, FIRST, ONE),
     )
-    head = write_entries(
+    head = write_same_source(
         tmp_path / "head",
-        Written("bbbbbbbbbbb1", 10, FIRST, TWO),
-        Written("bbbbbbbbbbb2", 20, FIRST, "x = 3;\n"),
-        *([Written("bbbbbbbbbbb3", 1, "", "", second=2)] if merged else []),
+        Written("bbbbbbbbbbb2", 20, FIRST, TWO),
+        Written("bbbbbbbbbbb3", 30, FIRST, ONE),
     )
 
     compare_files(base, head)
     out = capsys.readouterr().out
-    assert "6 compared, 2 changed, " in out
-    assert out.count("lines 10-10") == out.count("lines 20-20") == 2
+    assert "3 compared, 1 changed, 3 only in base, 3 only in head" in out
+    assert out.count("aaaaaaaaaaa1") == out.count("bbbbbbbbbbb3") == 3
 
 
-def test_entry_with_other_nests_and_code_pairs_by_lines(tmp_path, capsys):
-    # The **Routine** also lost an **Entry** and gained one.
+def test_entries_that_take_lines_of_others_pair_by_their_nests(
+    tmp_path, capsys
+):
+    # The head lost the first of three **Nests**, and the others moved up.
     base = write_entries(
         tmp_path / "base",
-        Written("aaaaaaaaaaa1", 1, FIRST, ONE),
-        Written("aaaaaaaaaaa2", 2, "", ""),
+        Written("aaaaaaaaaaa1", 10, FIRST, ONE),
+        Written("aaaaaaaaaaa2", 20, SECOND, ONE),
+        Written("aaaaaaaaaaa3", 30, THIRD, ONE),
     )
     head = write_entries(
         tmp_path / "head",
-        Written("bbbbbbbbbbb1", 1, FIRST + "\n", TWO),
-        Written("bbbbbbbbbbb2", 3, SECOND, TWO),
+        Written("bbbbbbbbbbb2", 10, SECOND, ONE),
+        Written("bbbbbbbbbbb3", 20, THIRD, ONE),
     )
 
     compare_files(base, head)
-    assert "3 compared, 2 changed, 3 only in base, 3 only in head" in (
-        capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "6 compared, 0 changed, 3 only in base, 0 only in head" in out
+    assert out.count("aaaaaaaaaaa1") == 3
+
+
+def test_entry_with_other_nests_in_source_pairs_by_lines(tmp_path, capsys):
+    base = write_entries(
+        tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
     )
+    head = write_entries(
+        tmp_path / "head",
+        Written("bbbbbbbbbbb1", 1, SECOND, TWO),
+        Written("bbbbbbbbbbb2", 2, THIRD, TWO),
+    )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "3 compared, 2 changed, 0 only in base, 3 only in head" in out
+    assert out.count("bbbbbbbbbbb2") == 3
 
 
 def test_nests_that_become_entry_keep_their_module(tmp_path, capsys):

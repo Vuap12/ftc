@@ -569,6 +569,19 @@ class GroupKey(NamedTuple):
     identity: str
 
 
+class RecordedEntry(NamedTuple):
+    """An **Entry**, with the source that its lines refer to."""
+
+    key: EntryKey
+
+    # The text of that source without the path of its side's folder.
+    # Empty if there is no such file.
+    source: bytes
+
+    # The text of each of the **Entry nests** there.
+    nests: tuple[bytes, ...]
+
+
 class FileGroup(NamedTuple):
     """
     Generated files that belong together, or one file on its own.
@@ -580,43 +593,38 @@ class FileGroup(NamedTuple):
     identity: str
 
     # None for files of no **Entry**.
-    entry: EntryKey | None
+    entry: RecordedEntry | None
 
-    # By path, with the hash masked. The path of a copy whose name has no hash
-    # is written as if it had one.
+    # By path, with the hash masked.
+    # The path of a copy whose name has no hash is written as if it had one.
     files: dict[str, GeneratedFile]
 
     def describe(self, file: GeneratedFile) -> str:
         """Write the path of a file, with its **Entry**."""
         if self.entry is None:
             return file.path
-        return f"{file.path} ({self.entry.format()})"
+        return f"{file.path} ({self.entry.key.format()})"
 
     def get_module_path(self) -> str | None:
         """Get the path of the module of **Entry nests**, if there is one."""
         nests = self.files.get(NESTS_MODULE)
         return nests.path if nests else None
 
-    def get_digests(self) -> tuple[tuple[str, str], ...]:
-        """Get the digest of each file, by its path."""
-        return tuple(
-            (masked, file.digest) for masked, file in self.files.items()
-        )
+    def get_key(self) -> EntryKey | None:
+        """Get the **Routine** and lines of the **Entry**, if there is one."""
+        return self.entry.key if self.entry else None
 
-    def get_nests_digest(self) -> str | None:
-        """Get the digest of the **Entry nests**, if there are any."""
-        nests = self.files.get(NESTS_MODULE)
-        return nests.digest if nests else None
+    def get_nests(self) -> tuple[str, tuple[bytes, ...]] | None:
+        """Get the **Routine** and source text of an **Entry**'s **Nests**."""
+        if self.entry is None:
+            return None
+        return self.entry.key.routine, self.entry.nests
 
-    def get_code_digests(self) -> tuple[tuple[str, str], ...] | None:
-        """Get the digests without the **Entry nests**, if any are left."""
+    def get_code(self) -> tuple[str | None, tuple[tuple[str, str], ...]]:
+        """Get the **Routine** and the digest of each file, by its path."""
         return (
-            tuple(
-                (masked, digest)
-                for masked, digest in self.get_digests()
-                if masked != NESTS_MODULE
-            )
-            or None
+            self.entry.key.routine if self.entry else None,
+            tuple((masked, file.digest) for masked, file in self.files.items()),
         )
 
     def get_defined_hashes(self) -> dict[str, str]:
@@ -648,34 +656,6 @@ class Pairing(NamedTuple):
 # Reads what a group can share with one of the other side.
 # None is no evidence.
 ReadEvidence = Callable[[FileGroup], object]
-
-
-def limit_to_routine(read_evidence: ReadEvidence) -> ReadEvidence:
-    """
-    Make evidence count only between groups of one **Routine**, or between
-    groups without an **Entry**.
-    """
-
-    def read_with_routine(group: FileGroup) -> object:
-        evidence = read_evidence(group)
-        routine = group.entry.routine if group.entry else None
-        return None if evidence is None else (routine, evidence)
-
-    return read_with_routine
-
-
-# What two groups with different hashes can share that shows they are the same,
-# strongest first.
-# A hash covers the whole files of a **Routine** and its **Helpers**, so it can
-# change while the code of an **Entry** stays.
-EVIDENCE: tuple[ReadEvidence, ...] = (
-    FileGroup.get_module_path,
-    limit_to_routine(FileGroup.get_digests),
-    limit_to_routine(FileGroup.get_nests_digest),
-    limit_to_routine(FileGroup.get_code_digests),
-    FileGroup.get_nests_digest,
-    FileGroup.get_code_digests,
-)
 
 
 def pair_more(
@@ -712,95 +692,96 @@ def pair_more(
     )
 
 
-def find_unmoved_routines(
-    before: Sequence[FileGroup], now: Sequence[FileGroup]
-) -> set[str]:
-    """
-    Find the **Routines** whose **Nests** are at the same lines on both sides.
-
-    One side can have more of them in **Entries** than the other.
-    """
-
-    def read_lines(
-        groups: Sequence[FileGroup],
-    ) -> dict[str, set[tuple[int, int]]]:
-        """Read the lines of the **Nests** in **Entries**, by **Routine**."""
-        lines: dict[str, set[tuple[int, int]]] = {}
-        for group in groups:
-            if group.entry:
-                lines.setdefault(group.entry.routine, set()).update(
-                    group.entry.spans
-                )
-        return lines
-
-    old, new = read_lines(before), read_lines(now)
-    return {
-        routine
-        for routine in old.keys() & new.keys()
-        if old[routine] <= new[routine] or new[routine] <= old[routine]
-    }
-
-
 def pair_groups(
     kind: str, before: Sequence[FileGroup], now: Sequence[FileGroup]
 ) -> Pairing:
     """
     Pair the groups of one kind.
 
-    Equal hashes pair first, or equal source paths for copies. **Entries** then
-    pair by their lines in the **Routines** where no **Nest** moved.
-    The others pair by evidence, starting with evidence that equally many
-    groups share. Their order tells repeated ones apart, even where all moved.
+    Equal hashes pair first, or equal source paths for copies.
+    A hash covers the whole files of a **Routine** and its **Helpers**, so it
+    can change while an **Entry** stays the same.
     """
-    pairing = pair_more(
-        Pairing([], before, now),
-        lambda group: group.identity,
-        equal_counts=True,
-    )
+    pairing = Pairing([], before, now)
+    for read_hash in (lambda group: group.identity, FileGroup.get_module_path):
+        pairing = pair_more(pairing, read_hash, equal_counts=True)
 
     # Copies of different sources are different files, even with equal texts.
     if kind != ENTRY_KIND:
         return pairing
 
-    unmoved = find_unmoved_routines(before, now)
+    def read_sources(groups: Sequence[FileGroup]) -> set[bytes]:
+        """Read the sources that the lines of **Entries** refer to."""
+        return {group.entry.source for group in groups if group.entry}
+
+    same = read_sources(before) & read_sources(now)
+
+    def has_same_source(group: FileGroup) -> bool:
+        """Say whether a group's lines mean the same on both sides."""
+        return group.entry is not None and group.entry.source in same
+
+    def limit_to_other_sources(read_evidence: ReadEvidence) -> ReadEvidence:
+        """Leave out the **Entries** that their lines identify."""
+        return lambda group: (
+            None if has_same_source(group) else read_evidence(group)
+        )
+
     pairing = pair_more(
         pairing,
-        lambda group: (
-            group.entry
-            if group.entry and group.entry.routine in unmoved
-            else None
-        ),
+        lambda group: group.get_key() if has_same_source(group) else None,
         equal_counts=True,
     )
 
+    # The order tells repeated **Nests** apart, even where all of them moved.
+    # Evidence that equally many groups share comes first.
     for equal_counts in (True, False):
-        for read_evidence in EVIDENCE:
+        for read_evidence in (FileGroup.get_code, FileGroup.get_nests):
             pairing = pair_more(
-                pairing, read_evidence, equal_counts=equal_counts
+                pairing,
+                limit_to_other_sources(read_evidence),
+                equal_counts=equal_counts,
             )
 
-    # Elsewhere, lines alone come last: another **Entry** can move to them.
-    return pair_more(pairing, lambda group: group.entry, equal_counts=False)
+    # Lines come last here, since another **Entry** can move to them.
+    return pair_more(
+        pairing, limit_to_other_sources(FileGroup.get_key), equal_counts=False
+    )
 
 
-def read_entry_keys(preparation: Path) -> dict[str, EntryKey]:
+def read_entries(preparation: Path, side_root: str) -> dict[str, RecordedEntry]:
     """Read which **Entry** each folder in `resident/entries` holds."""
     from compiler.resident.yields import EntryKey
 
     # `packages.json` leaves out **Entries** that no package has.
     record = json.loads((preparation / ENTRIES_RECORD).read_text())
 
-    keys = {}
+    sources: dict[str, bytes] = {}
+    entries = {}
     for item in record["entries"]:
         # An earlier head also accepts `region` and `procedure`, the old names
         # of `entry_nests` and `routine`.
         nests = item.get("entry_nests") or item["region"]
-        keys[Path(item["directory"]).name] = EntryKey(
+        key = EntryKey(
             nests.get("routine") or nests["procedure"],
             tuple((first, last) for first, last in nests["source_loop_spans"]),
         )
 
-    return keys
+        path = nests["source"]
+        if path not in sources:
+            # `__FILE__` can put the path of the folder into the text.
+            text = Path(path).read_bytes() if Path(path).is_file() else b""
+            sources[path] = text.replace(os.fsencode(side_root), b"")
+
+        lines = sources[path].split(b"\n")
+        entries[Path(item["directory"]).name] = RecordedEntry(
+            key,
+            sources[path],
+            tuple(
+                b"\n".join(lines[first - 1 : last]) for first, last in key.spans
+            ),
+        )
+
+    return entries
 
 
 def read_copied_sources(
@@ -914,7 +895,7 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
     side_root = f"{preparation.parent}/"
 
     try:
-        entries = read_entry_keys(preparation)
+        entries = read_entries(preparation, side_root)
         prepared = json.loads((preparation / "prepared.json").read_text())
         sources = read_copied_sources(prepared["sources"], side_root)
         hashed_paths = read_hashed_paths(prepared["sources"])
@@ -956,7 +937,7 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
         kinds.setdefault(key.kind, []).append(group)
 
     for alike in kinds.values():
-        alike.sort(key=lambda group: group.entry or ())
+        alike.sort(key=lambda group: group.get_key() or ())
 
     return kinds
 
