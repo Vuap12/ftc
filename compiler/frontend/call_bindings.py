@@ -41,6 +41,7 @@ from compiler.frontend.syntax import (
     get_header_binding,
     get_intrinsic_type_spec,
     get_keyword,
+    get_reference_name,
     kind_of,
     list_children,
     list_prefix_specs,
@@ -689,6 +690,32 @@ class _OriginalTypes:
                     "source-call writable or descriptor actual requires original storage: "
                     + dummy
                 )
+
+
+def find_operand_type(
+    analysis: SourceEffects, scope: Scope, operand: Base | Binding
+) -> OriginalActualType | None:
+    """
+    Find the type and rank of an operand of a defined operation.
+
+    A known function result comes as its binding. A structure constructor
+    makes a scalar of the named type. Return None for an unknown expression.
+    """
+    types = _OriginalTypes(analysis, scope)
+    try:
+        if isinstance(operand, Binding):
+            return types.read_declared_type(operand)
+        if kind_of(operand) in {"Part_Ref", "Structure_Constructor"}:
+            name = get_reference_name(operand)
+            if analysis._find_binding(scope, name) is None:
+                schema = types.resolve(scope, name)
+                if schema is not None:
+                    return OriginalActualType(
+                        f"type({name})", None, 0, schema=schema
+                    )
+        return types.read_actual_type(scope, operand)
+    except CompilationError:
+        return None
 
 
 def has_separate_shape(scope: Scope, name: str) -> bool:

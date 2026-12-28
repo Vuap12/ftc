@@ -23,8 +23,12 @@ from fparser.two.Fortran2003 import (
 )
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.arguments import find_sole_actual, pair_actuals
-from compiler.frontend.call_bindings import has_separate_shape
+from compiler.frontend.arguments import pair_actuals
+from compiler.frontend.call_bindings import (
+    OriginalActualType,
+    find_operand_type,
+    has_separate_shape,
+)
 from compiler.frontend.changed_references import (
     ChangeKind,
     list_changed_references,
@@ -49,11 +53,9 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
     find_part,
-    get_argument_list,
     get_assignment_target,
     get_assignment_value,
     get_namelist_group,
-    get_reference_name,
     get_result_name,
     get_specifier,
     kind_of,
@@ -78,14 +80,11 @@ from compiler.scopes.associate_names import (
 )
 from compiler.scopes.numerical import find_known_access
 from compiler.scopes.resident_calls import (
-    DeclaredType,
     bind_actuals,
     calls_pure_scalar_function,
-    find_declared_type,
     find_routine,
     list_call_sites,
     may_change_actual,
-    read_declared_type,
 )
 from compiler.scopes.resident_facts import CallSite, ExportFacts
 from compiler.scopes.resident_finalization import may_finalize
@@ -110,6 +109,7 @@ from compiler.scopes.resident_syntax import (
     collect_inquired_arguments,
     collect_other_names,
     collect_pointer_objects,
+    find_allocation_test,
     list_subscripts_of,
     normalize_text_of,
     write_text_of,
@@ -200,14 +200,9 @@ def build_statement_form(nodes: Sequence[Base]) -> StatementForm:
                 {str(name).lower() for name in walk(condition, Name)}
             ),
         )
-        test = unwrap_parentheses(condition)
-        if (
-            kind_of(test) == "Intrinsic_Function_Reference"
-            and get_reference_name(test) == "allocated"
-        ):
-            argument = find_sole_actual(get_argument_list(test), "array")
-            if argument is not None:
-                form["allocation_test"] = normalize_text_of(argument)
+        argument = find_allocation_test(condition)
+        if argument is not None:
+            form["allocation_test"] = normalize_text_of(argument)
     return form
 
 
@@ -685,8 +680,8 @@ class _ArrayUses:
             and self._find_held_array(node) is not None
         )
 
-    def _find_operand_type(self, value: Base) -> DeclaredType | None:
-        """Find the type of a variable, a constructor or a function result."""
+    def _find_operand_type(self, value: Base) -> OriginalActualType | None:
+        """Resolve a function result before matching assignment operands."""
         value = unwrap_parentheses(value)
         for site in list_call_sites(self.facts, self.routine, value):
             if site.node is not value:
@@ -704,18 +699,10 @@ class _ArrayUses:
             binding = function.scope.bindings.get(result)
             if binding is None:
                 return None
-            return read_declared_type(function.scope, binding.dtype)
+            return find_operand_type(self.analysis, function.scope, binding)
 
-        declared = find_declared_type(self.analysis, self.routine, value)
-        if declared is None and kind_of(value) in {
-            "Part_Ref",
-            "Structure_Constructor",
-        }:
-            name = get_reference_name(value)
-            scope = find_source_scope(self.analysis, value, self.routine.scope)
-            if self.analysis.derived_types.resolve(scope, name):
-                return read_declared_type(scope, f"type({name})")
-        return declared
+        scope = find_source_scope(self.analysis, value, self.routine.scope)
+        return find_operand_type(self.analysis, scope, value)
 
     def _matches_assignment(
         self, routine: str, operands: Sequence[Base]
@@ -725,25 +712,27 @@ class _ArrayUses:
         if callee is None or len(callee.arguments) != 2:
             return None
 
-        types = self.analysis.derived_types
         for value, dummy in bind_actuals(callee, operands):
             actual = self._find_operand_type(value)
             if dummy is None or actual is None:
                 return None
 
-            expected = read_declared_type(callee.scope, dummy.dtype)
-            if expected.name is None or actual.name is None:
-                if expected.dtype.startswith("class"):
-                    return None
-                if actual.name or expected.name:
+            expected = find_operand_type(self.analysis, callee.scope, dummy)
+            if expected is None:
+                return None
+            if has_separate_shape(callee.scope, dummy.name):
+                return None if actual.rank else False
+            if actual.rank != expected.rank:
+                return False
+            if actual.schema is not None and expected.schema is not None:
+                if actual.schema.node is not expected.schema.node:
                     return False
+            elif actual.dtype != expected.dtype:
+                return False
+            elif actual.kind is None or expected.kind is None:
                 return None
-            given = types.resolve(actual.scope, actual.name)
-            wanted = types.resolve(expected.scope, expected.name)
-            if not given or not wanted:
-                return None
-            if given.node is not wanted.node:
-                return None if expected.dtype.startswith("class") else False
+            elif actual.kind != expected.kind:
+                return False
         return True
 
     def _note_call(self, site: CallSite) -> None:
@@ -1345,20 +1334,42 @@ def find_replacement_reads(
     if not uses.released or not uses.before_release:
         return set()
 
-    def scan(owner: Routine, nodes: Sequence[Base]) -> ArrayUses:
-        reads = _ArrayUses(facts, owner, checking_reads=True)
-        for node in nodes:
-            reads.scan(node)
-        return reads.build_uses()
+    def scan_body(owner: Routine) -> ArrayUses:
+        # Bounds and character lengths can read module data on entry.
+        spec = find_part(owner.scope.node, "Specification_Part")
+        nodes = (
+            [
+                item
+                for item in walk(spec)
+                if kind_of(item)
+                in {
+                    "Explicit_Shape_Spec",
+                    "Assumed_Shape_Spec",
+                    "Length_Selector",
+                    "Char_Length",
+                }
+            ]
+            if spec is not None
+            else []
+        )
+        if owner.execution is not None:
+            nodes.append(owner.execution)
+        return collect_array_uses(facts, owner, nodes, checking_reads=True)
 
-    def read_body(owner: Routine, body: Base) -> ArrayUses:
+    def read_body(owner: Routine) -> ArrayUses:
         return facts.answers(
-            "reads before replacement", (body,), lambda: scan(owner, (body,))
+            "reads before replacement",
+            (owner.scope.node,),
+            lambda: scan_body(owner),
         )
 
     needed: set[str] = set()
     seen: set[str] = set()
-    pending = [scan(routine, uses.before_release)]
+    pending = [
+        collect_array_uses(
+            facts, routine, uses.before_release, checking_reads=True
+        )
+    ]
     while pending:
         reads = pending.pop()
         if OPAQUE in reads.calls or any(
@@ -1369,16 +1380,23 @@ def find_replacement_reads(
         for name in reads.calls - seen:
             seen.add(name)
             callee = find_routine(facts.analysis, name)
-            if callee is not None and callee.execution is not None:
-                pending.append(read_body(callee, callee.execution))
+            if callee is not None:
+                pending.append(read_body(callee))
     return needed
 
 
 def collect_array_uses(
-    facts: ExportFacts, routine: Routine, nodes: Sequence[Base]
+    facts: ExportFacts,
+    routine: Routine,
+    nodes: Sequence[Base],
+    *,
+    checking_reads: bool = False,
 ) -> ArrayUses:
     """
     Collect what the statements ``nodes`` of a routine do with arrays.
+
+    With ``checking_reads``, a pointer component can hide a read of any
+    old value before a replacement.
 
     The result has the arrays they name, the routines they call, and the arrays
     that are used outside a call. A whole array that is an actual argument is
@@ -1408,7 +1426,7 @@ def collect_array_uses(
     reading its values. What ``to`` held before is deallocated and can run
     a FINAL binding.
     """
-    uses = _ArrayUses(facts, routine)
+    uses = _ArrayUses(facts, routine, checking_reads=checking_reads)
     for node in nodes:
         uses.scan(node)
     return uses.build_uses()

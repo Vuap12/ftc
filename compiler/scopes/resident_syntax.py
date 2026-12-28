@@ -22,7 +22,7 @@ from fparser.two.Fortran2003 import (
 )
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.arguments import pair_actuals
+from compiler.frontend.arguments import find_sole_actual, pair_actuals
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_do_counter,
@@ -37,6 +37,7 @@ from compiler.frontend.syntax import (
     list_actual_arguments,
     list_children,
     require_part,
+    unwrap_parentheses,
     walk_ancestors,
 )
 from compiler.resident.editing import LITERAL_OR_COMMENT
@@ -452,6 +453,19 @@ def collect_pointer_objects(node: Base) -> set[int]:
             else (item, part)
         )
     }
+
+
+def find_allocation_test(condition: Base) -> Base | None:
+    """Find the array tested by ALLOCATED alone, including a keyword."""
+    test = unwrap_parentheses(condition)
+    if (
+        kind_of(test) != "Intrinsic_Function_Reference"
+        or get_reference_name(test) != "allocated"
+    ):
+        return None
+    return find_sole_actual(
+        get_argument_list(test), _INQUIRY_ARGUMENT["allocated"]
+    )
 
 
 def collect_inquired_arguments(

@@ -14,8 +14,8 @@ def prepare_step(
     array="a",
     extra="",
     routines="",
-    guard="",
-    both=False,
+    before_loop="",
+    update_b=False,
     component="real(8), allocatable :: c(:)",
 ):
     """Prepare an Entry that changes the array before the host statement."""
@@ -36,10 +36,10 @@ def prepare_step(
         subroutine step(n)
           integer, intent(in) :: n
           integer :: i, ierr
-          {guard}
+          {before_loop}
           do i = 1, n
             {array}(i) = {array}(i) + 1
-            {"b(i) = b(i) + 1" if both else ""}
+            {"b(i) = b(i) + 1" if update_b else ""}
           end do
           {statement}
         end subroutine
@@ -173,7 +173,9 @@ def test_allocation_test_covers_only_one_object(tmp_path, objects):
           b(i) = b(i) + 1
         end do
         if (allocated(a)) deallocate({objects})""")
-    text = prepare_step(tmp_path, statement, guard="if (allocated(a)) then")
+    text = prepare_step(
+        tmp_path, statement, before_loop="if (allocated(a)) then"
+    )
     assert text.count("fort_device_run(") == 2
     host = extract_host_code(text[text.index("end do") + len("end do") :])
     test = host.index("if(allocated(a))deallocate")
@@ -186,7 +188,7 @@ def test_allocation_test_covers_only_one_object(tmp_path, objects):
 def test_deallocate_two_arrays(tmp_path, conditional):
     guard = "if (a(1) > 3) " if conditional else ""
     statement = guard + "deallocate(a, b)"
-    host = extract_host_code(prepare_step(tmp_path, statement, both=True))
+    host = extract_host_code(prepare_step(tmp_path, statement, update_b=True))
     for array in ("a", "b"):
         access = take if conditional else release
         assert host.index(access(array)) < host.index(
@@ -203,7 +205,7 @@ def test_move_preserves_source(tmp_path, array, arguments, conditional):
     guard = f"if ({array}(1) > 3) " if conditional else ""
     statement = f"{guard}call move_alloc({arguments.format(x=array)})"
     host = extract_host_code(
-        prepare_step(tmp_path, statement, array=array, both=True)
+        prepare_step(tmp_path, statement, array=array, update_b=True)
     )
     access = take if conditional else release
     assert host.index(access(array)) < host.index(statement.replace(" ", ""))
@@ -396,18 +398,26 @@ def test_called_replacement_ends_stay_before_loop(tmp_path, array, action):
 
 
 @pytest.mark.parametrize(
-    "statement", ["obj = other", "call add_to(obj, other)"]
+    ("rhs", "dtype", "value"),
+    [
+        ("other", "type(holder)", "r%c"),
+        ("3", "integer", "r"),
+    ],
 )
-def test_defined_assignment_leaves_access_to_callee(tmp_path, statement):
+@pytest.mark.parametrize("explicit_call", [False, True])
+def test_defined_assignment_leaves_access_to_callee(
+    tmp_path, rhs, dtype, value, explicit_call
+):
+    statement = f"call add_to(obj, {rhs})" if explicit_call else f"obj = {rhs}"
     interface = dedent("""\
         interface assignment(=)
           module procedure add_to
         end interface""")
-    add_to = dedent("""\
+    add_to = dedent(f"""\
         subroutine add_to(l, r)
           type(holder), intent(inout) :: l
-          type(holder), intent(in) :: r
-          l%c = l%c + r%c
+          {dtype}, intent(in) :: r
+          l%c = l%c + {value}
         end subroutine""")
     host = extract_host_code(
         prepare_step(
@@ -416,7 +426,7 @@ def test_defined_assignment_leaves_access_to_callee(tmp_path, statement):
     )
     caller, callee = host.split("subroutineadd_to(l,r)")
     assert "resident%" not in caller
-    assert callee.index(take("l%c")) < callee.index("l%c=l%c+r%c")
+    assert callee.index(take("l%c")) < callee.index(f"l%c=l%c+{value}")
 
 
 @pytest.mark.parametrize(
@@ -497,3 +507,43 @@ def test_status_subscript_reads_old_values(tmp_path, statement):
     )
     assert release("a") not in host
     assert host.index(take("a")) < host.index(statement.replace(" ", ""))
+
+
+@pytest.mark.parametrize("shape", ["r(:)", "r\n  dimension :: r(:)"])
+def test_assignment_from_array_overload_leaves_scalar_replacement(
+    tmp_path, shape
+):
+    interface = dedent("""\
+        interface assignment(=)
+          module procedure assign_list
+        end interface""")
+    assign = dedent(f"""\
+        subroutine assign_list(l, r)
+          type(holder), intent(inout) :: l
+          type(holder), intent(in) :: {shape}
+          l%c = r(1)%c
+        end subroutine""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            "obj = other",
+            array="obj%c",
+            extra=interface,
+            routines=assign,
+        )
+    )
+    assert host.index(release("obj%c")) < host.index("obj=other")
+
+
+def test_function_reads_module_component_in_bound(tmp_path):
+    made = dedent("""\
+        function made() result(to)
+          type(holder) :: to
+          real(8) :: work(int(obj%c(1)))
+          to%c = [real(size(work), 8)]
+        end function""")
+    host = extract_host_code(
+        prepare_step(tmp_path, "obj = made()", array="obj%c", routines=made)
+    )
+    assert release("obj%c") not in host
+    assert host.index(take("obj%c")) < host.index("obj=made()")
