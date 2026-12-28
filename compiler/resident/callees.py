@@ -34,6 +34,7 @@ from compiler.frontend.syntax import (
     INTRINSIC_FUNCTIONS,
     HeaderBinding,
     declares_routine_pointers,
+    find_entity_length,
     find_header,
     find_part,
     find_result_type_spec,
@@ -59,6 +60,7 @@ from compiler.frontend.syntax import (
     is_separate_module_procedure,
     kind_of,
     list_actual_arguments,
+    list_attributes,
     list_children,
     list_declared_names,
     list_entity_names,
@@ -1035,18 +1037,37 @@ def is_external_label(label: str | None, routines: SourceRoutines) -> bool:
     )
 
 
-def _find_label_value(owner: Base, name: str) -> Base | None:
-    """Find a character parameter in a declaration or PARAMETER statement."""
+class _CharacterValue(NamedTuple):
+    initializer: Base
+    length: str
+
+
+def _find_label_value(owner: Base, name: str) -> _CharacterValue | None:
+    """Read a character named constant and its declared length."""
     for declaration in list_type_declarations(owner):
-        if "parameter" in map(str.lower, declaration.attributes):
-            for entity in declaration.entities:
-                if read_entity_name(entity) == name:
-                    return find_entity_initializer(entity)
-    for statement in _list_specification_statements(owner):
-        if kind_of(statement) == "Parameter_Stmt" and (
-            value := read_constant_definitions(statement).get(name)
-        ):
-            return value
+        for entity in declaration.entities:
+            if read_entity_name(entity) != name:
+                continue
+            length = find_entity_length(entity)
+            if length is None:
+                spec = normalize(declaration.dtype)
+                found = re.fullmatch(
+                    r"character(?:\((?:len=)?(\*|\d+)\)|\*(\d+))?", spec
+                )
+                if found is None:
+                    return None
+                declared = found[1] or found[2] or "1"
+            else:
+                declared = str(length)
+            initial = find_entity_initializer(entity)
+            if initial is None:
+                for statement in _list_specification_statements(owner):
+                    if kind_of(statement) == "Parameter_Stmt":
+                        initial = read_constant_definitions(statement).get(name)
+                        if initial is not None:
+                            break
+            if initial is not None:
+                return _CharacterValue(initial, declared)
     return None
 
 
@@ -1069,8 +1090,21 @@ def read_source_label(
                     declared.list_scopes()[0], origin.name
                 )
                 if initial is not None:
-                    return evaluate(initial, declared, seen | {id(value)})
+                    text = evaluate(
+                        initial.initializer, declared, seen | {id(value)}
+                    )
+                    if text is None or initial.length == "*":
+                        return text
+                    if initial.length.isdigit():
+                        return text[: int(initial.length)]
             return None
+        if (
+            kind_of(value) == "Intrinsic_Function_Reference"
+            and str(get_designator(value)).lower() == "trim"
+        ):
+            (arg,) = list_actual_arguments(value)
+            text = evaluate(get_actual_value(arg), visible, seen)
+            return None if text is None else text.rstrip()
         if kind_of(value) == "Level_3_Expr" and get_operator(value) == "//":
             parts = []
             for part in list_operands(value):
@@ -1100,9 +1134,13 @@ def _collect_labels(
         binding = get_header_binding(header) if is_header(header) else None
         if binding is None:
             continue
-        label = read_source_label(
-            binding, get_routine_name(header), scopes.names
+        # Names in the header precede declarations in the body.
+        lookup = (
+            scopes.names.enter(routine.hosts[0])
+            if routine.hosts
+            else scopes.names
         )
+        label = read_source_label(binding, get_routine_name(header), lookup)
         if label is not None:
             labels[label] = (*labels.get(label, ()), routine.qualified)
     return labels
@@ -1988,12 +2026,27 @@ class _IntrinsicType(NamedTuple):
     kind: int | None
 
 
-def _read_intrinsic_type(base: str, kind: str | None) -> _IntrinsicType:
-    if base == "doubleprecision":
+def _read_intrinsic_type(dtype: str) -> _IntrinsicType | None:
+    """Keep the intrinsic type even where its kind is unknown."""
+    spec = normalize(dtype)
+    if spec.startswith("character"):
+        return _IntrinsicType("character", None)
+    if spec == "doubleprecision":
         return _IntrinsicType("real", DOUBLE_KIND)
-    if kind is None:
+    if spec == "doublecomplex":
+        return _IntrinsicType("complex", DOUBLE_KIND)
+    match = re.fullmatch(
+        r"(integer|logical|real|complex)(?:\((?:kind=)?(.+)\)|\*(\d+))?", spec
+    )
+    if match is None:
+        return None
+    base = match[1]
+    if match[3] is not None:
+        size = int(match[3])
+        return _IntrinsicType(base, size // 2 if base == "complex" else size)
+    if match[2] is None:
         return _IntrinsicType(base, DEFAULT_KIND)
-    return _IntrinsicType(base, int(kind) if kind.isdigit() else None)
+    return _IntrinsicType(base, int(match[2]) if match[2].isdigit() else None)
 
 
 def _read_actual_type(
@@ -2008,6 +2061,8 @@ def _read_actual_type(
         "Int_Literal_Constant": "integer",
         "Real_Literal_Constant": "real",
         "Logical_Literal_Constant": "logical",
+        "Char_Literal_Constant": "character",
+        "Complex_Literal_Constant": "complex(unknown)",
     }.get(kind_of(value))
     if base is None:
         return _read_reference_type(value, at, scopes)
@@ -2019,11 +2074,33 @@ def _read_actual_type(
     return _ReferenceType(base, 0)
 
 
+def _list_optional_names(body: Base) -> Iterator[str]:
+    """Include attributes on data and callback declarations alike."""
+    for statement in _list_specification_statements(body):
+        if kind_of(statement) == "Optional_Stmt":
+            yield from list_entity_names(statement)
+        elif kind_of(statement) in {
+            "Type_Declaration_Stmt",
+            "Procedure_Declaration_Stmt",
+        } and "optional" in map(str.lower, list_attributes(statement)):
+            yield from list_declared_names(statement)
+
+
+def _find_declared_type(lookup: VisibleNames, name: str) -> Base | None:
+    origin = lookup.modules.resolver.find_declared(
+        lookup.list_scopes(), name, type_name=True
+    )
+    if origin is None:
+        return None
+    derived = lookup.modules.read_declaring(origin).types.get(origin.name)
+    return None if derived is None else derived.definition
+
+
 def has_type_mismatch(
     arguments: Mapping[str, Base],
     at: Base,
     scopes: Scopes,
-    body: Base,
+    callee: VisibleNames,
 ) -> bool:
     """
     Rule out an overload even when some argument types are unknown.
@@ -2031,51 +2108,56 @@ def has_type_mismatch(
     An INTEGER flag excludes a REAL overload, even when both accept a
     callback whose characteristics are unknown. Kinds can be aliases.
     """
-    declared = scopes.names.modules.read_scope(body).variables
+    body = callee.list_scopes()[0]
+    declared = callee.modules.read_scope(body).variables
     missing = set(list_dummy_names(body)) - arguments.keys()
-    if missing:
-        optional = {
-            name
-            for statement in _list_specification_statements(body)
-            if kind_of(statement) == "Optional_Stmt"
-            for name in list_entity_names(statement)
-        }
-        for name in missing - optional:
-            dummy = declared.get(name)
-            if dummy is not None and not _OPTIONAL.search(dummy.attributes):
-                return True
+    if missing and missing.difference(_list_optional_names(body)):
+        return True
 
     elemental = "elemental" in list_prefix_specs(read_header(body))
     for name, actual in arguments.items():
         dummy = declared.get(name)
         if dummy is None:
             continue
-        expected = _TYPE_AND_KIND.fullmatch(normalize(dummy.dtype))
-        if expected is None:
-            continue
-
         value = get_actual_value(actual)
         given = _read_actual_type(value, at, scopes)
         if given is None:
-            if kind_of(value) == "Char_Literal_Constant" or (
-                kind_of(value) == "Complex_Literal_Constant"
-                and expected[1] != "complex"
-            ):
-                return True
             continue
         if not elemental and _read_rank(dummy) not in {None, given.rank}:
             return True
-        actual_type = _TYPE_AND_KIND.fullmatch(normalize(given.dtype))
-        if actual_type is None:
+
+        wanted = _read_intrinsic_type(dummy.dtype)
+        supplied = _read_intrinsic_type(given.dtype)
+        if wanted and supplied:
+            if supplied.base != wanted.base or (
+                supplied.kind is not None
+                and wanted.kind is not None
+                and supplied.kind != wanted.kind
+            ):
+                return True
             continue
-        wanted = _read_intrinsic_type(expected[1], expected[2])
-        supplied = _read_intrinsic_type(actual_type[1], actual_type[2])
-        if supplied.base != wanted.base or (
-            supplied.kind is not None
-            and wanted.kind is not None
-            and supplied.kind != wanted.kind
-        ):
+
+        expected_type = read_derived_type_name(dummy.dtype)
+        actual_type = read_derived_type_name(given.dtype)
+        if (expected_type and supplied) or (actual_type and wanted):
             return True
+        if (
+            expected_type
+            and actual_type
+            and kind_of(value) == "Name"
+            and normalize(dummy.dtype).startswith("type(")
+        ):
+            found = scopes.find_declaration(str(value).lower(), at)
+            if found is not None:
+                owner = scopes.names.look_at(at).enter_declaring(found)
+                expected = _find_declared_type(callee, expected_type)
+                received = _find_declared_type(owner, actual_type)
+                if (
+                    expected is not None
+                    and received is not None
+                    and received is not expected
+                ):
+                    return True
     return False
 
 

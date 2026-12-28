@@ -1278,6 +1278,11 @@ def read_entity_name(entity: Base) -> str:
     return str(entity.items[0]).lower()
 
 
+def find_entity_length(entity: Base) -> Base | None:
+    """Read the length on a CHARACTER entity, such as 3 in label*3."""
+    return entity.items[2]
+
+
 def find_entity_initializer(entity: Base) -> Base | None:
     """
     Find the value that an entity of a type declaration starts with.

@@ -1,7 +1,9 @@
 """TARGET on dummy arrays, across the sources of a resident project."""
 
+import shutil
 import subprocess
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
@@ -13,7 +15,9 @@ from compiler.tests.resident_application_support import (
 from compiler.tests.source_paths import RESIDENT
 
 
-def check_syntax(directory, texts, entries=(), *, dependencies=()):
+def check_syntax(
+    directory, texts, entries=(), *, dependencies=(), compiler=None
+):
     """Compile the prepared sources with their runtime and Entry interfaces."""
     units = []
     if any("fort_resident_application" in text for text in texts.values()):
@@ -27,7 +31,12 @@ def check_syntax(directory, texts, entries=(), *, dependencies=()):
         path.write_text(text)
         units.append(path)
     result = subprocess.run(
-        [require_fortran(), "-ffree-line-length-none", "-fsyntax-only", *units],
+        [
+            compiler or require_fortran(),
+            "-ffree-line-length-none",
+            "-fsyntax-only",
+            *units,
+        ],
         cwd=build,
         capture_output=True,
         text=True,
@@ -676,12 +685,17 @@ def test_implicit_pointer_component_reports_conflict(tmp_path, assignment):
         prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
 
 
+class FactoryCase(NamedTuple):
+    use: str
+    generic: bool
+
+
 @pytest.mark.parametrize(
     ("use", "generic"),
     [
-        ("p => factory()", False),
-        ("call apply(factory())", False),
-        ("p => factory()", True),
+        FactoryCase("p => factory()", generic=False),
+        FactoryCase("call apply(factory())", generic=False),
+        FactoryCase("p => factory()", generic=True),
     ],
 )
 def test_function_result_matches_callback_interface(tmp_path, use, generic):
@@ -704,7 +718,10 @@ def test_function_result_matches_callback_interface(tmp_path, use, generic):
         work=WORK,
         use=use,
         specific="build" if generic else "factory",
-        interface="interface factory; module procedure build; end interface"
+        interface=dedent("""\
+            interface factory
+            module procedure build
+            end interface""")
         if generic
         else "",
     )
@@ -871,17 +888,31 @@ def test_registration_in_alternate_entry_targets_its_own_dummy(tmp_path):
     check_syntax(tmp_path, texts)
 
 
+class OverloadCase(NamedTuple):
+    flag: str
+    dummies: str
+    declaration: str
+
+
 @pytest.mark.parametrize("external", [False, True])
 @pytest.mark.parametrize(
     ("flag", "dummies", "declaration"),
     [
-        ("1", "flag", "real :: flag"),
-        ("v(1)", "flag", "real :: flag"),
-        ("1_4", "flag", "integer(8) :: flag"),
-        ("n", "flag", "integer(8) :: flag"),
-        ("-1", "flag", "integer :: flag(3)"),
-        ("v(1)", "flag", "integer :: flag(3)"),
-        ("1", "flag,extra", "integer :: flag,extra"),
+        OverloadCase("item", "flag", "type(beta) :: flag"),
+        OverloadCase("1", "flag", "real :: flag"),
+        OverloadCase("1", "flag", "integer*8 :: flag"),
+        OverloadCase("1", "flag", "real*8 :: flag"),
+        OverloadCase("1", "flag", "character(*) :: flag"),
+        OverloadCase(
+            "1", "flag,extra", "integer :: flag\nprocedure(quiet_i) :: extra"
+        ),
+        OverloadCase("1", "flag,extra", "integer :: flag\nexternal :: extra"),
+        OverloadCase("v(1)", "flag", "real :: flag"),
+        OverloadCase("1_4", "flag", "integer(8) :: flag"),
+        OverloadCase("n", "flag", "integer(8) :: flag"),
+        OverloadCase("-1", "flag", "integer :: flag(3)"),
+        OverloadCase("v(1)", "flag", "integer :: flag(3)"),
+        OverloadCase("1", "flag,extra", "integer :: flag,extra"),
     ],
 )
 def test_generic_callback_excludes_known_argument_mismatch(
@@ -894,12 +925,16 @@ def test_generic_callback_excludes_known_argument_mismatch(
         {declaration}
         end subroutine""").format(
         dummies=dummies,
-        imports="import quiet_i" if external else "",
+        imports="import quiet_i,beta" if external else "",
         declaration=declaration,
     )
     module = dedent("""\
         module client
         use api, only: work_i
+        type :: alpha
+        end type
+        type :: beta
+        end type
         abstract interface
         subroutine quiet_i(b)
         integer, intent(in) :: b(3)
@@ -913,10 +948,11 @@ def test_generic_callback_excludes_known_argument_mismatch(
         {work}
         subroutine apply_int(cb,flag)
         procedure(work_i) :: cb
-        integer :: flag
+        {selected} :: flag
         end subroutine
         {implementation}
         subroutine choose(n)
+        type(alpha) :: item
         integer :: n, v(1)
         procedure(quiet_i),pointer :: p
         external :: z
@@ -927,6 +963,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         """).format(
         work=WORK,
         flag=flag,
+        selected="type(alpha)" if flag == "item" else "integer",
         specific=other if external else "module procedure apply_other",
         implementation="" if external else other,
     )
@@ -956,14 +993,23 @@ def test_generic_c_overload_excludes_incompatible_source_routine(tmp_path):
     check_syntax(tmp_path, texts)
 
 
+class LabelCase(NamedTuple):
+    label: str
+    alias: str
+    matches: bool
+
+
 @pytest.mark.parametrize(
     ("label", "alias", "matches"),
     [
-        ("'lib'", "'lib'", True),
-        ("local_name", "'lib'", True),
-        ("'l'//'ib'", "'lib'", True),
-        ("local_name", "'other'", False),
-        ("local_name", "'oth'//'er'", False),
+        LabelCase("'lib'", "'lib'", matches=True),
+        LabelCase("local_name", "'lib'", matches=True),
+        LabelCase("short_name", "'lib'", matches=True),
+        LabelCase("'lib'", "trim('other ')", matches=False),
+        LabelCase("trim('lib ')", "'other'", matches=False),
+        LabelCase("'l'//'ib'", "'lib'", matches=True),
+        LabelCase("local_name", "'other'", matches=False),
+        LabelCase("local_name", "'oth'//'er'", matches=False),
     ],
 )
 def test_c_implementation_must_match_pointer_interface(
@@ -972,6 +1018,7 @@ def test_c_implementation_must_match_pointer_interface(
     module = dedent(f"""\
         module m
         character(*), parameter :: local_name='lib'
+        character(3), parameter :: short_name='library'
         interface
         subroutine alias(a) bind(c, name={alias})
         integer, intent(in) :: a(3)
@@ -979,6 +1026,7 @@ def test_c_implementation_must_match_pointer_interface(
         end interface
         contains
         subroutine work(x) bind(c, name={label})
+        character(*), parameter :: local_name='shadow'
         integer, intent(in) :: x(3)
         !$fort observe(x)
         end subroutine
@@ -1105,28 +1153,10 @@ def test_local_pointer_does_not_describe_same_named_external(
 
 
 def test_known_idle_binding_does_not_require_targets(tmp_path):
-    module = dedent("""\
-        module m
-        type :: actions
-        contains
-        procedure,nopass :: run => quiet
-        generic :: perform => run
-        end type
-        contains
-        subroutine quiet(x)
-        integer,intent(in),target :: x(3)
-        end subroutine
-        subroutine choose(first,second,third)
-        integer,intent(in) :: first(3),second(3),third(3)
-        type(actions) :: obj
-        call obj%run(first)
-        call obj%perform(second)
-        call quiet(third)
-        end subroutine
-        end module
-        """)
-    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
-    assert texts["m.f90"].lower().count("target") == 1
+    _, texts = prepare_sources(
+        tmp_path, [RESIDENT / "target_idle.f90"], ("m::choose",)
+    )
+    assert texts["target_idle.f90"].lower().count("target") == 1
     check_syntax(tmp_path, texts)
 
 
@@ -1150,3 +1180,38 @@ def test_implicit_call_cannot_follow_bound_interface_in_another_scope(tmp_path):
             },
             ("client::work",),
         )
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_callback_in_constructor_initializer(tmp_path, local):
+    initializer = "type(callbacks),save :: obj = callbacks(work)"
+    module = dedent(f"""\
+        module worker
+        contains
+        {WORK}
+        end module
+        module client
+        use worker
+        implicit none
+        abstract interface
+        subroutine work_i(a)
+        integer,intent(in)::a(3)
+        end subroutine
+        end interface
+        type :: callbacks
+        procedure(work_i), pointer, nopass :: run
+        end type
+        {"" if local else initializer}
+        contains
+        subroutine choose()
+        {initializer if local else ""}
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(
+        tmp_path, {"client.f90": module}, ("worker::work",)
+    )
+    assert "TARGET :: a(3)" in texts["client.f90"]
+    # GNU Fortran 15 rejects the original constructor initializer.
+    if compiler := shutil.which("gfortran-16"):
+        check_syntax(tmp_path, texts, compiler=compiler)

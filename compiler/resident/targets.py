@@ -28,6 +28,7 @@ from compiler.frontend.syntax import (
     get_routine_name,
     is_separate_module_procedure,
     kind_of,
+    list_actual_arguments,
     list_attributes,
     list_children,
     list_declared_names,
@@ -47,7 +48,6 @@ from compiler.resident.callees import (
     find_declared_interface,
     find_passed_dummy,
     has_type_mismatch,
-    is_external_label,
     list_calls,
     list_hidden_calls,
     match_arguments,
@@ -186,7 +186,7 @@ class _Targets:
         self.components: dict[_Name, dict[str, _Name]] = defaultdict(dict)
         self.constructors: dict[_Name, list[str]] = {}
         self.bindings: dict[_Name, dict[str, _Interface]] = defaultdict(dict)
-        self.scopes: list[VisibleNames] = []
+        self.scopes: dict[int, VisibleNames] = {}
 
     def read_signature(self, body: Base) -> _Signature:
         if signature := self.entries.get(id(body)):
@@ -248,8 +248,8 @@ class _Targets:
             )
 
     def index_scope(self, lookup: VisibleNames) -> None:
-        self.scopes.append(lookup)
         scope = lookup.list_scopes()[0]
+        self.scopes[id(scope)] = lookup
         for body, header in list_interface_bodies(scope):
             name = get_routine_name(header)
             self.interfaces[_Name(id(scope), name)] = body
@@ -342,7 +342,7 @@ class _Targets:
                 if label is not None
                 else ()
             )
-            if is_external_label(label, self.model.routines):
+            if not implementations:
                 self.forbid(
                     body,
                     declaration,
@@ -367,7 +367,7 @@ class _Targets:
     def read_declarations(self) -> None:
         """Resolve initializers once their targets are known."""
         initializers: list[_Initializer] = []
-        for lookup in self.scopes:
+        for lookup in self.scopes.values():
             scope = lookup.list_scopes()[0]
             for statement in list_children(
                 find_part(scope, "Specification_Part")
@@ -471,7 +471,7 @@ class _Targets:
 
     def match_overrides(self) -> None:
         """Match a binding to the nearest ancestor that declares it."""
-        for lookup in self.scopes:
+        for lookup in self.scopes.values():
             scope = lookup.list_scopes()[0]
             for name, derived in self.model.modules.read_scope(
                 scope
@@ -637,8 +637,44 @@ class _Targets:
             return result
         return interface
 
-    def read_constructor(self, scopes: Scopes, node: Base, call: Call) -> None:
-        lookup = scopes.names.look_at(node)
+    def read_initial_constructors(self) -> None:
+        """Match pointer components in module, local and default values."""
+        if not self.bindings:
+            return
+        for lookup in self.scopes.values():
+            scope = lookup.list_scopes()[0]
+            for statement in list_children(
+                find_part(scope, "Specification_Part")
+            ):
+                if kind_of(statement) not in {
+                    "Type_Declaration_Stmt",
+                    "Derived_Type_Def",
+                }:
+                    continue
+                for item in walk(statement):
+                    if kind_of(item) not in {
+                        "Initialization",
+                        "Component_Initialization",
+                    }:
+                        continue
+                    for node in walk(item):
+                        if kind_of(node) in {
+                            "Part_Ref",
+                            "Structure_Constructor",
+                        }:
+                            self.read_constructor(
+                                lookup, node, list_actual_arguments(node)
+                            )
+
+    def read_constructor(
+        self,
+        lookup: VisibleNames,
+        node: Base,
+        actuals: Sequence[Base],
+        scopes: Scopes | None = None,
+    ) -> None:
+        if not actuals:
+            return
         key = self.resolve(
             lookup, str(get_designator(node)).lower(), type_name=True
         )
@@ -647,8 +683,10 @@ class _Targets:
         # An extension can take a whole parent, including a function
         # result of that type, or the parent's individual components.
         # Keep each possible argument list when the first type is unknown.
-        first = get_actual_value(call.actuals[0])
-        parent = read_receiver_type_name(first, node, scopes)
+        first = get_actual_value(actuals[0])
+        parent = (
+            read_receiver_type_name(first, node, scopes) if scopes else None
+        )
         if not parent and kind_of(first) in {
             "Part_Ref",
             "Structure_Constructor",
@@ -666,7 +704,7 @@ class _Targets:
             if ancestor and supplied and ancestor != supplied:
                 continue
             names = [ancestor.name, *fields] if ancestor else fields
-            pairs = list(pair_actuals(names, call.actuals))
+            pairs = list(pair_actuals(names, actuals))
             if all(pair.dummy is not None for pair in pairs):
                 for value, name in pairs:
                     if name and (method := self.find_binding(key, name)):
@@ -768,7 +806,9 @@ class _Targets:
         arguments = match_arguments(call, signature.dummies, callee)
         if arguments is None or (
             overloaded
-            and has_type_mismatch(arguments, node, scopes, signature.scope)
+            and has_type_mismatch(
+                arguments, node, scopes, self.scopes[id(signature.scope)]
+            )
         ):
             return False
         self.forward(scopes, node, signature.scope, arguments)
@@ -820,7 +860,7 @@ class _Targets:
                     match.arguments,
                     node,
                     scopes,
-                    candidate.routine.node,
+                    candidate.names,
                 )
             ]
             # One specific routine of a generic interface can accept the
@@ -861,7 +901,9 @@ class _Targets:
             "Part_Ref",
             "Structure_Constructor",
         }:
-            self.read_constructor(scopes, node, call)
+            self.read_constructor(
+                scopes.names.look_at(node), node, call.actuals, scopes
+            )
 
         if _registers_array(call, node, scopes):
             values = next(
@@ -1032,6 +1074,7 @@ def find_required_targets(
         targets.index_routine(scopes.routine)
     targets.read_declarations()
     targets.match_overrides()
+    targets.read_initial_constructors()
     for scopes in model.scopes.values():
         targets.read_body(scopes)
 
