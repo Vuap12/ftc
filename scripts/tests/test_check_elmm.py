@@ -1296,13 +1296,18 @@ def test_missing_copy_of_repeated_nests_is_listed(
     assert out.count(kept) == len(changed)
 
 
-def test_entry_of_other_routine_is_not_paired(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("line", "nests"),
+    [(2, FIRST), (1, FIRST), (1, SECOND)],
+    ids=["moved", "same-source", "other-nests"],
+)
+def test_entry_of_other_routine_is_not_paired(tmp_path, capsys, line, nests):
     base = write_entries(
         tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
     )
     head = write_entries(
         tmp_path / "head",
-        Written("bbbbbbbbbbb1", 2, FIRST, ONE, routine="m::other"),
+        Written("bbbbbbbbbbb1", line, nests, ONE, routine="m::other"),
     )
 
     compare_files(base, head)
@@ -1376,6 +1381,43 @@ def test_entries_that_take_lines_of_others_pair_by_their_nests(
     assert out.count("aaaaaaaaaaa1") == 3
 
 
+def test_edit_of_one_source_leaves_lines_of_other_ones(tmp_path, capsys):
+    def write_sources(folder, *entries):
+        """Write `entries`, where `m::other` has a source of its own."""
+        side = write_entries(folder, *entries)
+        (folder / "configured/other.f90").write_text(FIRST * 30)
+        path = side.preparation / "resident/entries/device-entries.json"
+        record = json.loads(path.read_text())
+        for entry in record["entries"]:
+            nests = entry["entry_nests"]
+            if nests["routine"] == "m::other":
+                nests["source"] = f"{folder}/configured/other.f90"
+        path.write_text(json.dumps(record))
+        return side
+
+    # In the edited source, one **Entry** takes the line of another.
+    # In the other one, the head has a new copy of an **Entry** that changed.
+    base = write_sources(
+        tmp_path / "base",
+        Written("aaaaaaaaaaa1", 10, FIRST, ONE),
+        Written("aaaaaaaaaaa2", 11, SECOND, ONE),
+        Written("aaaaaaaaaaa3", 20, FIRST, ONE, routine="m::other"),
+    )
+    head = write_sources(
+        tmp_path / "head",
+        Written("bbbbbbbbbbb1", 11, FIRST, ONE),
+        Written("bbbbbbbbbbb2", 12, SECOND, ONE),
+        Written("bbbbbbbbbbb3", 20, FIRST, TWO, routine="m::other"),
+        Written("bbbbbbbbbbb4", 15, FIRST, ONE, routine="m::other"),
+    )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "9 compared, 1 changed, 0 only in base, 3 only in head" in out
+    assert out.count("aaaaaaaaaaa3") == out.count("bbbbbbbbbbb3") == 1
+    assert out.count("bbbbbbbbbbb4") == 3
+
+
 def test_entry_with_other_nests_in_source_pairs_by_lines(tmp_path, capsys):
     base = write_entries(
         tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
@@ -1392,18 +1434,27 @@ def test_entry_with_other_nests_in_source_pairs_by_lines(tmp_path, capsys):
     assert out.count("bbbbbbbbbbb2") == 3
 
 
-def test_nests_that_become_entry_keep_their_module(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("without", "having"), [("base", "head"), ("head", "base")]
+)
+def test_nests_with_entry_on_one_side_keep_their_module(
+    tmp_path, capsys, without, having
+):
     module = "resident/extracted/fort_inline_0f3a91c2b7d4.f90"
-    base = write_generated(tmp_path / "base", {module: FIRST})
-    head = write_generated(
-        tmp_path / "head",
-        {module: SECOND, f"{STEP}/shared_entry.cu": ONE},
-        STEP_ENTRY,
-    )
+    cuda = f"{STEP}/shared_entry.cu"
+    sides = {
+        without: write_generated(tmp_path / without, {module: FIRST}),
+        having: write_generated(
+            tmp_path / having, {module: SECOND, cuda: ONE}, STEP_ENTRY
+        ),
+    }
 
-    compare_files(base, head)
-    assert "1 compared, 1 changed, 0 only in base, 1 only in head" in (
-        capsys.readouterr().out
+    compare_files(sides["base"], sides["head"])
+    out = capsys.readouterr().out
+    assert "1 compared, 1 changed, " in out
+    assert out.endswith(
+        f"Generated files only in {having} (1):\n"
+        f"  {cuda} (m::step, lines 10-20)\n"
     )
 
 
