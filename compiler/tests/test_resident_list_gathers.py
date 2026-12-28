@@ -1013,38 +1013,7 @@ def test_refuses_helper_whose_table_is_shadowed_in_caller():
 
 
 def test_gathers_rank_two_table_read_inside_helper():
-    source = dedent("""\
-        module walls
-        implicit none
-        type stencil_point
-          integer :: xi
-          real(8) :: coef
-        end type
-        type point
-          integer :: n
-          type(stencil_point), allocatable :: ip(:)
-        end type
-        type(point), allocatable :: points(:, :)
-        real(8), allocatable :: u(:), w(:, :)
-        contains
-        pure real(8) function interp(p, q) result(s)
-          integer, intent(in) :: p, q
-          integer :: j
-          s = 0
-          do j = 1, points(p, q)%n
-            s = s + points(p, q)%ip(j)%coef * u(points(p, q)%ip(j)%xi)
-          end do
-        end function
-        subroutine interpolate()
-          integer :: i, k
-          do k = 1, size(points, 2)
-            do i = 1, size(points, 1)
-              w(i, k) = interp(i, k)
-            end do
-          end do
-        end subroutine
-        end module
-        """)
+    source = (RESIDENT / "list_gathers/rank_two/helper.f90").read_text()
     changed, records = _gather_one(source, ["walls::interpolate"])
     assert [record.get("lists") for record in records] == [["points%ip"]]
     assert "lbound(fort_gath1_start1, 1)" in changed
@@ -1158,49 +1127,10 @@ def test_device_writer_of_type_outside_module_matches_by_type_name(
 def test_host_writes_to_gathered_table_without_bound_field_emit_access(
     tmp_path,
 ):
-    module_text = dedent("""\
-        module walls
-        implicit none
-        type stencil_point
-          integer :: xi
-          real(8) :: coef
-        end type
-        type point
-          integer :: n
-          type(stencil_point), allocatable :: ip(:)
-        end type
-        type(point), allocatable :: points(:)
-        real(8), allocatable :: u(:), w(:)
-        integer :: limit, n_points
-        contains
-        subroutine interpolate()
-          integer :: i, j
-          real(8) :: s
-          do i = 1, n_points
-            s = 0
-            do j = 1, limit
-              s = s + points(i)%ip(j)%coef * u(points(i)%ip(j)%xi)
-            end do
-            w(i) = s
-          end do
-        end subroutine
-        subroutine mutate_points()
-          points(1)%ip(1)%coef = 3.0d0
-        end subroutine
-        subroutine drive()
-          !$fort enter
-          allocate(points(1)%ip(2))
-          points(1)%ip(1) = stencil_point(1, 1.0d0)
-          deallocate(points(1)%ip)
-          allocate(points(1)%ip, source=[stencil_point(1, 7.0d0)])
-          call mutate_points()
-          !$fort leave
-        end subroutine
-        end module
-        """)
+    source = RESIDENT / "list_gathers/host_writes/walls.f90"
     prepared, prepared_texts = prepare_sources(
         tmp_path,
-        {"walls.f90": module_text},
+        (source,),
         ("walls::interpolate", "walls::drive"),
     )
     assert [r["compiled"] for r in prepared["gathered_lists"]] == [True]
@@ -1214,33 +1144,8 @@ def test_host_writes_to_gathered_table_without_bound_field_emit_access(
     )
 
 
-DUMMY_TABLE = dedent("""\
-    module walls
-    implicit none
-    type stencil_point
-      integer :: xi
-      real(8) :: coef
-    end type
-    type point
-      integer :: n
-      type(stencil_point), allocatable :: ip(:)
-    end type
-    real(8), allocatable :: u(:), w(:)
-    contains
-    subroutine interpolate(points)
-      type(point), allocatable, intent(in) :: points(:)
-      integer :: i, j
-      real(8) :: s
-      do i = 1, size(points)
-        s = 0
-        do j = 1, points(i)%n
-          s = s + points(i)%ip(j)%coef * u(points(i)%ip(j)%xi)
-        end do
-        w(i) = s
-      end do
-    end subroutine
-    end module
-    """)
+DUMMY_TABLE_SOURCE = RESIDENT / "list_gathers/dummy_table.f90"
+DUMMY_TABLE = DUMMY_TABLE_SOURCE.read_text()
 
 
 def test_guard_list_gathers_handles_dummy_and_skips_local_table():
@@ -1345,30 +1250,7 @@ def test_forwarding_helper_must_see_same_field_kind():
 
 
 def test_refuses_helper_whose_field_kind_differs_from_defining_module():
-    source = dedent("""\
-        module walls
-        use types, only: point, wp
-        implicit none
-        type(point), allocatable :: points(:)
-        real(8), allocatable :: u(:), w(:)
-        contains
-        pure real(8) function interp(p) result(s)
-          integer, parameter :: wp = 4
-          integer, intent(in) :: p
-          integer :: j
-          s = 0
-          do j = 1, points(p)%n
-            s = s + points(p)%ip(j)%coef * u(points(p)%ip(j)%xi)
-          end do
-        end function
-        subroutine interpolate()
-          integer :: i
-          do i = 1, size(points)
-            w(i) = interp(i)
-          end do
-        end subroutine
-        end module
-        """)
+    source = (RESIDENT / "list_gathers/shadowed_kind.f90").read_text()
     changed, records = _gather_one(source, ["walls::interpolate"], [TYPES])
     assert changed == source
     assert "another constant in walls::interp than in types" in records[0].get(
@@ -1377,41 +1259,7 @@ def test_refuses_helper_whose_field_kind_differs_from_defining_module():
 
 
 def test_gathers_helper_whose_table_is_use_renamed():
-    source = dedent("""\
-        module table_mod
-        implicit none
-        type stencil_point
-          integer :: xi
-          real(8) :: coef
-        end type
-        type point
-          integer :: n
-          type(stencil_point), allocatable :: ip(:)
-        end type
-        type(point), allocatable :: points(:)
-        real(8), allocatable :: u(:), w(:)
-        end module
-        module walls
-        use table_mod, only: points, u, w
-        implicit none
-        contains
-        pure real(8) function interp(p) result(s)
-          use table_mod, only: pts => points
-          integer, intent(in) :: p
-          integer :: j
-          s = 0
-          do j = 1, pts(p)%n
-            s = s + pts(p)%ip(j)%coef * u(pts(p)%ip(j)%xi)
-          end do
-        end function
-        subroutine interpolate()
-          integer :: i
-          do i = 1, size(points)
-            w(i) = interp(i)
-          end do
-        end subroutine
-        end module
-        """)
+    source = (RESIDENT / "list_gathers/renamed_table.f90").read_text()
     changed, records = _gather_one(source, ["walls::interpolate"])
     assert [record.get("lists") for record in records] == [["points%ip"]]
     assert (

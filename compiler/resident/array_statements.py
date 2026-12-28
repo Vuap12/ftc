@@ -559,6 +559,26 @@ def write_nest(
     return LoopNest(lines, variables, arrays)
 
 
+def guard_loops(
+    loops: list[str], condition: Base | None, indent: str
+) -> list[str]:
+    """
+    Put loops that replace the assignment of a one-line IF under its condition.
+
+    ``if (w > 0) a(:, 1) = 0`` becomes ``if (w > 0) then``, the loops and
+    ``end if``. The loops are indented a level deeper than ``indent`` already.
+    Without a condition they stay as they are.
+    """
+    if condition is None:
+        return loops
+
+    return [
+        *wrap_statement(f"if ({condition}) then", indent),
+        *loops,
+        indent + "end if\n",
+    ]
+
+
 def _write_apart_condition(
     target: Base, source: Base, names: Names
 ) -> str | None:
@@ -1004,16 +1024,9 @@ def lower_array_statements(
             if made is None:
                 continue
 
-            # A one-line IF keeps its condition around the nest.
-            nest = made.lines
-            if condition is not None:
-                nest = [
-                    *wrap_statement(f"if ({condition}) then", indent),
-                    *nest,
-                    indent + "end if\n",
-                ]
-
-            edits.append(Edit(first, last, nest))
+            edits.append(
+                Edit(first, last, guard_loops(made.lines, condition, indent))
+            )
             added.extend(made.variables)
             records.append(
                 {
@@ -1841,16 +1854,9 @@ def lower_section_operations(
             if written is None:
                 continue
 
-            # A one-line IF keeps its condition around the loops.
-            body = written.lines
-            if condition is not None:
-                body = [
-                    *wrap_statement(f"if ({condition}) then", indent),
-                    *body,
-                    indent + "end if\n",
-                ]
-
-            edits.append(Edit(first, last, body))
+            edits.append(
+                Edit(first, last, guard_loops(written.lines, condition, indent))
+            )
             integers += written.variables
             declarations += written.declarations
             records.append(

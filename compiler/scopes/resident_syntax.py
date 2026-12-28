@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator
 from hashlib import sha256
+from typing import NamedTuple
 
 from fparser.two.Fortran2003 import (
     Allocate_Stmt,
@@ -21,6 +22,7 @@ from fparser.two.Fortran2003 import (
 )
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_do_counter,
     find_part,
@@ -31,6 +33,7 @@ from compiler.frontend.syntax import (
     list_children,
     require_part,
 )
+from compiler.resident.editing import LITERAL_OR_COMMENT
 
 DO_CONSTRUCT = "Block_Nonlabel_Do_Construct"
 DO_STATEMENT = "Nonlabel_Do_Stmt"
@@ -104,6 +107,11 @@ CONDITIONAL = frozenset(
     }
 )
 
+# The statements and constructs that assign many values wherever they stand.
+MANY_ASSIGNING = frozenset(
+    {"Forall_Stmt", "Forall_Construct", "Where_Stmt", "Where_Construct"}
+)
+
 # What an expression of integer constants and scalars is made of.
 PLAIN = frozenset(
     {
@@ -135,13 +143,34 @@ GENERATED = "fort_"
 # The most characters a Fortran name may have.
 NAME_LENGTH = 63
 
+# Blanks and line ends, which one space can stand for.
+_BLANKS = re.compile(r"\s+")
+
 # The characters of a hash that stands for a longer name or names a record.
 ID_LENGTH = 16
 
 
-def write_text_of(node: Base) -> str:
-    """Write a node as Fortran text on one line, with single spaces."""
-    return " ".join(str(node).split())
+def write_text_of(node: Base | str) -> str:
+    """
+    Write a node as Fortran text on one line, with single spaces outside
+    character constants.
+
+    ``f( x,  'a  b')`` becomes ``f( x, 'a  b')``.
+    """
+    text = str(node)
+    pieces: list[str] = []
+    cursor = 0
+    for found in LITERAL_OR_COMMENT.finditer(text):
+        # A comment or a directive is no constant: its blanks collapse too.
+        if found.lastgroup is not None:
+            continue
+
+        pieces += [
+            _BLANKS.sub(" ", text[cursor : found.start()]),
+            found.group(),
+        ]
+        cursor = found.end()
+    return "".join([*pieces, _BLANKS.sub(" ", text[cursor:])]).strip()
 
 
 def normalize_text_of(node: Base) -> str:
@@ -223,6 +252,32 @@ def collect_other_names(node: Base) -> set[int]:
         elif kind in {"Actual_Arg_Spec", "Component_Spec"}:
             found.add(id(item.items[0]))
     return found
+
+
+class NamedArray(NamedTuple):
+    """A name in a statement and the array that it is."""
+
+    name: Name
+    binding: Binding
+
+
+def list_named_arrays(
+    analysis: SourceEffects, routine: Routine, node: Base
+) -> Iterator[NamedArray]:
+    """
+    List the names in ``node`` that are arrays the routine can name.
+
+    The names of ``collect_other_names`` are left out: ``t`` is no array in
+    ``b%t`` and in ``twice(t=1)``.
+    """
+    others = collect_other_names(node)
+    for name in walk(node, Name):
+        if id(name) in others:
+            continue
+
+        binding = analysis._find_binding(routine.scope, name)
+        if binding is not None and binding.rank:
+            yield NamedArray(name, binding)
 
 
 def find_do_variable(statement: Base) -> str | None:
