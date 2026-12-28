@@ -47,8 +47,8 @@ construct's variable and stays. A construct stays as it is where another
 scope inside it hides one of its associate names: a SELECT TYPE or BLOCK
 construct, or an index of a DO CONCURRENT, FORALL or implied DO in an
 array constructor. It stays too where an inner scope hides a name that a
-selector reads, and uses that selector's associate name. Around SELECT RANK,
-keywords and continued names can also prevent text substitution.
+selector reads, and uses that selector's associate name. Continued names
+and keywords around SELECT RANK can also prevent text substitution.
 
 A construct is written out by whole lines. It stays as it is where another
 statement shares a line with its ASSOCIATE or END ASSOCIATE statement, or
@@ -406,10 +406,12 @@ def _find_reason_to_keep(
             around_rank = True
 
     aliases = {str(item.name).lower() for item in associations}
-    if around_rank and not _can_replace_rank_aliases(construct, aliases, lines):
-        return (
-            "substitution could change SELECT RANK syntax or a continued name"
-        )
+    first, last = _read_body_span(construct)
+    code = mask_source("".join(lines[first - 1 : last])).lower()
+    if (around_rank or "&" in code) and not _can_replace_aliases(
+        construct, aliases, code
+    ):
+        return "substitution could change a keyword or a continued name"
 
     # What a statement changes through an associate name, it changes in the
     # variable the selector starts from.
@@ -497,9 +499,7 @@ def _find_reason_to_keep(
     return None
 
 
-def _can_replace_rank_aliases(
-    construct: Base, aliases: set[str], lines: Sequence[str]
-) -> bool:
+def _can_replace_aliases(construct: Base, aliases: set[str], code: str) -> bool:
     """
     Compare the words to replace with the variable names in the body.
 
@@ -507,8 +507,6 @@ def _can_replace_rank_aliases(
     association is do => v. With a name split across lines, replacing
     only a fragment can silently bind a different array.
     """
-    first, last = _read_body_span(construct)
-    code = mask_source("".join(lines[first - 1 : last])).lower()
     if re.search(r"\w&\s*\n\s*&\w", code):
         return False
 

@@ -786,7 +786,8 @@ class _RoutineScan:
                 "Select_Rank_Case_Stmt",
             }:
                 # The selector needs only its descriptor and the guards
-                # are constants. No Host access can precede a RANK branch.
+                # are evaluated at compile time.
+                # No Host access can precede a RANK branch.
                 continue
             elif len(nodes) == 1 and kind_of(nodes[0]) in CONSTRUCT_HEADERS:
                 # A statement that opens a part of the construct being looked
