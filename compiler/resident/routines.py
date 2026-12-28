@@ -65,9 +65,9 @@ from compiler.scopes.resident_syntax import find_do_variable as find_do_variable
 from compiler.scopes.resident_syntax import write_text_of
 
 # A line that may end a main program without a name: END or END PROGRAM, also
-# where the statement goes on in the next line.
+# where the statement, or the word END itself, goes on in the next line.
 _NAMELESS_END = re.compile(
-    r"^[ \t&\d]*end[ \t]*(?:p[a-z]*[ \t]*)?(?:[&!;]|$)",
+    r"^[ \t&\d]*(?:en?&|end[ \t]*(?:p[a-z]*[ \t]*)?(?:[&!;]|$))",
     re.IGNORECASE | re.MULTILINE,
 )
 

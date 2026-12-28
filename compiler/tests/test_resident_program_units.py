@@ -195,16 +195,42 @@ def test_program_statement_stands_before_first_line_of_program(
     assert text == f"{indent}program fort_main_1\n{opening}end\n"
 
 
-@pytest.mark.parametrize("prefix", ["", "!$ "], ids=["plain", "conditional"])
-def test_program_that_begins_with_include_line_stays_unnamed(tmp_path, prefix):
-    # The included file may hold whole units, which end before the program.
-    text = f"{prefix}include 'units.inc'\nprint *, 1\nend\n"
+def test_program_statement_stands_after_split_end_of_unit_before(tmp_path):
+    module = dedent("""\
+        module m
+        end module &
+        ! The name follows.
+        m
+        """)
+    program = "! Print a number.\nprint *, 1\nend\n"
+    (text,), _ = _configure_texts(tmp_path, module + program)
+    assert text == f"{module}program fort_main_1\n{program}"
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        "include 'units.inc'\n",
+        "!$ include 'units.inc'\n",
+        "!$ subroutine report\n!$ end subroutine\n",
+    ],
+    ids=["INCLUDE", "conditional INCLUDE", "conditional unit"],
+)
+def test_program_after_possible_units_stays_unnamed(tmp_path, opening):
+    # Whole units may stand in these lines, and end before the program.
+    text = opening + "print *, 1\nend\n"
     assert _configure_texts(tmp_path, text)[0] == [text]
 
 
 @pytest.mark.parametrize(
     "ending",
-    ["end", "10 END PROGRAM ! done", "end pro&\n&gram", "print *, 1; &\n& end"],
+    [
+        "end",
+        "10 END PROGRAM ! done",
+        "end pro&\n&gram",
+        "en&\n&d",
+        "print *, 1; &\n& end",
+    ],
 )
 def test_unnamed_main_program_is_found_by_any_end(ending):
     assert find_unnamed_program("print *, 2\n" + ending + "\n") is not None

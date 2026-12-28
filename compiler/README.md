@@ -58,6 +58,8 @@ routines = ["Tiny::*"]
 | `diffuse` or `outer::inner` | Match across modules, including matching names in the main program |
 
 FTC names a main program without a `PROGRAM` statement `fort_main_1`, or the next free number.
+If the program begins with an `INCLUDE` line, add the statement yourself to select it.
+The included file could hold whole units, so FTC cannot tell where the program begins.
 
 In the TOML description, use these keys to control coverage.
 

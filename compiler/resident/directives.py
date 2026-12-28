@@ -481,7 +481,7 @@ def find_stay_holders(texts: Iterable[str]) -> Stays:
                 first = text.splitlines()[read_line_span(program)[0] - 1]
                 raise ValueError(
                     "Where a source opens a stay, the main program needs a "
-                    "PROGRAM statement: one begins with " + first.strip()
+                    "PROGRAM statement. Its first statement is " + first.strip()
                 )
 
     entering: set[str] = set()

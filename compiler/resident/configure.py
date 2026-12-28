@@ -27,11 +27,9 @@ from compiler.frontend.openmp import (
 )
 from compiler.frontend.syntax import (
     get_item_span,
-    kind_of,
     parse_alone,
     parse_fortran,
     require_part,
-    walk_nodes,
 )
 from compiler.ir import FileLine
 from compiler.resident.editing import (
@@ -50,6 +48,7 @@ from compiler.resident.routines import (
     Selected,
     find_unnamed_program,
     read_header,
+    read_line_span,
 )
 from compiler.scopes.line_maps import (
     LineMap,
@@ -143,8 +142,13 @@ _ROUTINE_END = re.compile(r"(?i)^[ \t]*end[ \t]*(?:subroutine|function)\b")
 # The directive that gives each thread its own copy of a variable.
 _THREADPRIVATE = re.compile(r"(?i)threadprivate\b")
 
-# An INCLUDE line, also one that only a build with OpenMP reads.
-_INCLUDE_LINE = re.compile(r"(?i)^[ \t]*(?:!\$[ \t]+)?include[ \t]*['\"]")
+# An INCLUDE line, or a line that only a build with OpenMP reads and that may
+# include a file or belong to a program unit.
+_POSSIBLE_UNIT = re.compile(
+    r"(?i)^[ \t]*(?:include[ \t]*['\"]"
+    r"|!\$[ \t].*\b(?:include|program|module|submodule|subroutine|function"
+    r"|block[ \t]*data)\b)"
+)
 
 # The preprocessor's options: those of an optimized OpenMP build, so that a
 # source sees the macros it is built with.
@@ -185,8 +189,8 @@ def configure_sources(
     directory, then in the ``include`` directories. The preprocessor is the
     compiler ``fortran``, and it runs on ``jobs`` sources at a time. Statements
     that share a line are put on lines of their own. A main program without a
-    PROGRAM statement gets one, so that it is found like any other, unless it
-    begins with an INCLUDE line (see ``_name_main_program``).
+    PROGRAM statement gets one, so that it is found like any other, unless
+    whole units may stand in its first lines (see ``_name_main_program``).
 
     OpenMP directives are blanked only inside the routines named in
     ``routines`` (``module::name``, ``module::host::name`` for an internal
@@ -340,28 +344,26 @@ def _name_main_program(
     Write the PROGRAM statement that a main program lacks.
 
     Its name is in none of ``texts``, those of all sources, nor ``taken``,
-    which gains it. It stands before the program's comments, since a directive
-    or an OpenMP conditional line among them has to follow it.
+    which gains it. The statement stands before the comments directly above the
+    program, since a directive or an OpenMP conditional line among them has to
+    follow it.
 
-    A program that begins with an INCLUDE line stays as it is: the included
-    file may hold whole units, which end before the program.
+    A program stays as it is where whole units may stand in those lines or in
+    a file that it begins by including: they would end before the program.
     """
     program = find_unnamed_program(text)
     if program is None:
         return text
 
-    parts = [node for node in walk_nodes(program) if node.item is not None]
-    statement = next(node for node in parts if kind_of(node) != "Comment")
-    last = get_item_span(statement)[0]
-
-    # A comment can also end the line of the unit before.
     lines = text.splitlines(keepends=True)
-    opening = [
-        line
-        for line in range(get_item_span(parts[0])[0], last + 1)
-        if line == last or lines[line - 1].lstrip().startswith("!")
-    ]
-    if any(_INCLUDE_LINE.match(lines[line - 1]) for line in opening):
+    statement = place = read_line_span(program)[0]
+    for line in range(statement - 1, 0, -1):
+        code = lines[line - 1].strip()
+        if code.startswith("!"):
+            place = line
+        elif code:
+            break
+    if any(map(_POSSIBLE_UNIT.match, lines[place - 1 : statement])):
         return text
 
     name = find_free_name(
@@ -370,8 +372,8 @@ def _name_main_program(
     taken.add(name)
 
     # Fixed form needs the blanks that its statements begin with.
-    indent = read_indent(lines[last - 1])
-    edit = Edit.insert_before(opening[0], [f"{indent}program {name}\n"])
+    indent = read_indent(lines[statement - 1])
+    edit = Edit.insert_before(place, [f"{indent}program {name}\n"])
     return "".join(apply_edits(lines, [edit]))
 
 
