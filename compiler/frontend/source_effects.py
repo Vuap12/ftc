@@ -53,6 +53,7 @@ from compiler.frontend.syntax import (
     find_entity_shape,
     find_header,
     find_kind_selector,
+    find_parent_past,
     find_part,
     find_result_type_spec,
     get_intrinsic_type_spec,
@@ -411,6 +412,8 @@ class SourceEffects:
 
         # Generic specs of defined assignment, including imports and bindings.
         self.assignment_specs: list[Base] = []
+        # Identities of derived type definitions with an assignment binding.
+        self.assignment_owners: set[int] = set()
 
         # Which scope gives a name its meaning, in the modules of the sources.
         self.resolver = Resolver(
@@ -541,6 +544,14 @@ class SourceEffects:
                     and str(node).lower() == "assignment(=)"
                 ):
                     self.assignment_specs.append(node)
+                    owner = find_parent_past(
+                        node, {"Generic_Binding", "Type_Bound_Procedure_Part"}
+                    )
+                    if (
+                        owner is not None
+                        and kind_of(owner) == "Derived_Type_Def"
+                    ):
+                        self.assignment_owners.add(id(owner))
 
                 if kind_of(node) != "Module":
                     continue

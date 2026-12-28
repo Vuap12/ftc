@@ -31,7 +31,6 @@ from compiler.frontend.source_scopes import (
 from compiler.frontend.syntax import (
     KEYWORD_ARGUMENTS,
     NodeOrSequence,
-    find_parent_past,
     find_part,
     get_extended_type,
     get_intrinsic_type_spec,
@@ -295,17 +294,7 @@ def may_call_component_assignment(
     analysis: SourceEffects, schema: ComponentSchema
 ) -> bool:
     """Check for assignment bindings of components within a whole object."""
-    owners = {
-        id(owner)
-        for spec in analysis.assignment_specs
-        if (
-            owner := find_parent_past(
-                spec, {"Generic_Binding", "Type_Bound_Procedure_Part"}
-            )
-        )
-        is not None
-        and kind_of(owner) == "Derived_Type_Def"
-    }
+    owners = analysis.assignment_owners
     if not owners:
         return False
 
