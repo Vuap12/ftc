@@ -770,51 +770,68 @@ def test_pointer_component_does_not_hide_binding_from_selection(tmp_path):
     assert call["access"] == "leave"
 
 
-def test_export_lists_both_bindings_of_each_name(tmp_path):
+def test_export_lists_bindings_of_receiver_types(tmp_path):
     result = export_resident_entries(
         [RESIDENT / "application/frames.f90"],
         ["frames::save_all", "frames::frame_save"],
         tmp_path / "export",
     )
-    assert result["callees"]["frames::save_all"] == [
-        "frames::frame_save",
-        "frames::record_save",
-    ]
-    assert result["callees"]["frames::frame_save"] == [
-        "frames::plane_fill",
-        "frames::record_fill",
-    ]
+    assert result["callees"]["frames::save_all"] == ["frames::frame_save"]
+    assert result["callees"]["frames::frame_save"] == ["frames::plane_fill"]
 
 
-def test_binding_keyword_limits_selection_and_export(tmp_path):
+@pytest.mark.parametrize("narrows", [True, False])
+def test_receiver_and_keyword_limit_selection_and_export(tmp_path, narrows):
     source = RESIDENT / "application/set_rest.f90"
+    if not narrows:
+        text = source.read_text()
+        source = tmp_path / "set_rest.f90"
+        source.write_text(
+            re.sub(
+                r"call d(%SetRest\(.*\))",
+                r"associate (one => d); call one\1; end associate",
+                text,
+            )
+        )
+    unrelated = {"frames::surface_setrest", "frames::vtk_setrest"}
     keyword = "frames::by_keyword"
     positional = "frames::by_position"
     result = export_resident_entries(
         [source], [keyword, positional], tmp_path / "export"
     )
     assert set(result["callees"][positional]) == {
-        "frames::staggered_setrest",
-        "frames::surface_setrest",
-        "frames::vtk_setrest",
-    }
+        "frames::staggered_setrest"
+    } | (set() if narrows else unrelated)
     assert result["callees"][keyword] == ["frames::staggered_setrest"]
 
-    for caller, entries in ((keyword, 1), (positional, 3)):
+    for caller, entries in ((keyword, 1), (positional, 1 if narrows else 3)):
         reached, _ = prepare_sources(
             tmp_path / caller, (source,), (), reach=(caller,)
         )
         assert reached["selection"]["entries"] == entries
 
 
-def test_bound_function_accepts_only_visible_keywords(tmp_path):
+@pytest.mark.parametrize("narrows", [True, False])
+def test_bound_function_follows_receiver_and_visible_keywords(
+    tmp_path, narrows
+):
     source = RESIDENT / "application/binding_interface.f90"
+    if not narrows:
+        text = source.read_text()
+        source = tmp_path / "binding_interface.f90"
+        source.write_text(
+            re.sub(
+                r"result = c(%update\(.*\))",
+                r"associate (one => c); result = one\1; end associate",
+                text,
+            )
+        )
     result = export_resident_entries(
         [source], ["counters::advance", "counters::clear"], tmp_path / "export"
     )
     assert set(result["callees"]["counters::advance"]) == {
         "$external::increment",
-        "counters::record",
+        *([] if narrows else ["counters::record"]),
     }
 
     # dest names a dummy argument in the body of increment and the
