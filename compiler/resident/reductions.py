@@ -569,14 +569,16 @@ class _Scan(NamedTuple):
         )
 
 
-def _scan(nest: Base, names_only: bool = False) -> _Scan:
+def _scan(
+    nest: Base, names_only: bool = False, directives: bool = True
+) -> _Scan:
     """
     Scan ``nest`` for its loop variables, its assignments and anything else.
 
     Anything else is a reason: a directive inside the nest, a statement of
     another kind or a loop that does not count.
     With ``names_only``, an assignment to an element or a field is a reason
-    too.
+    too. Without ``directives``, a directive is none.
     """
     opening = read_line_span(nest)[0]
     scan = _Scan(set(), [], None)
@@ -587,7 +589,8 @@ def _scan(nest: Base, names_only: bool = False) -> _Scan:
             # A comment before the DO statement belongs to the construct, but
             # not to the loop.
             if (
-                _DIRECTIVE.match(str(node))
+                directives
+                and _DIRECTIVE.match(str(node))
                 and node.item is not None
                 and node.item.span[0] > opening
             ):
@@ -616,23 +619,24 @@ def _analyse(
     private: Collection[str],
     lines: Sequence[str],
     last_line: int,
-    left_out: Collection[str] = (),
+    left_out: Collection[str] | None = None,
 ) -> _Nest | str | None:
     """
     Describe ``nest`` when it only accumulates scalars the rewrite can handle;
     otherwise say why not.
 
-    With ``left_out``, describe what it is without the assignments to those
-    scalars.
+    With ``left_out``, describe the nest that a split writes for the
+    accumulations: without the assignments to those scalars and without
+    comments, directives included.
     None for a nest that accumulates no scalar.
     A sum of reals needs a stated order, or a routine whose sums the description
     leaves in any order (``unordered``).
     """
-    scan = _scan(nest, names_only=True)
+    scan = _scan(nest, names_only=True, directives=left_out is None)
     assigned: dict[str, list[Base]] = {}
     for node in scan.assignments:
         name = str(node.items[0]).lower()
-        if name not in left_out:
+        if name not in (left_out or ()):
             assigned.setdefault(name, []).append(node)
 
     counts = Counter(list_names_in(nest))
@@ -4674,7 +4678,7 @@ class _RoutineReductions:
         ]
 
     def analyse(
-        self, candidate: _Candidate, left_out: Collection[str] = ()
+        self, candidate: _Candidate, left_out: Collection[str] | None = None
     ) -> _Analysed:
         # What is said of the loops that choose an array is said of the nest
         # over each array.
@@ -5238,8 +5242,8 @@ def _split_accumulations(
                     candidate.operators,
                     calls,
                 )
-                # Scalars alone make no nest for the device, so the split is for
-                # the accumulations: the rewrite must take theirs.
+                # A nest of scalars alone gains nothing on the device, so the
+                # split is for the accumulations: the rewrite must take theirs.
                 if division is None or not (
                     division.writes_elements
                     or isinstance(
