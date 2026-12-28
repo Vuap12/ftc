@@ -66,6 +66,7 @@ from compiler.frontend.syntax import (
     walk_parent_pairs,
 )
 from compiler.resident.editing import (
+    CHARACTER_LITERAL,
     INDENT,
     Edit,
     Numbered,
@@ -812,38 +813,62 @@ def _substitute_elements(
                 + collapse_blanks(operand)
             )
 
-        key = collapse_blanks(operand)
-        replaced[key] = _write_element(
+        replaced[collapse_blanks(operand)] = _write_element(
             source,
             [
                 _write_position(variable, section, other)
                 for (variable, section), other in zip(mine, own, strict=True)
             ],
         )
-        if key not in text:
-            raise Unchanged("the statement could not be taken apart")
-    return _substitute(text, replaced)
+
+    found = _find_in_code(text, replaced)
+    if {match.group() for match in found} != set(replaced):
+        raise Unchanged("the statement could not be taken apart")
+
+    return _replace_matches(
+        text, [(match, replaced[match.group()]) for match in found]
+    )
 
 
-def _substitute(text: str, replaced: dict[str, str]) -> str:
+def _find_in_code(text: str, keys: Collection[str]) -> list[re.Match[str]]:
     """
-    Replace each key of ``replaced`` in ``text`` by its value, the longest
-    first.
+    Find the references ``keys`` in ``text``, the longest first at each place.
 
-    A key that is a name is replaced only where it stands as a whole name
-    with no parenthesis after it.
+    No match begins inside a character constant or a longer name.
+    A key that is a name matches only with no parenthesis after it: ``b`` is
+    found once in ``b + bb + b(1) + f('b')``.
     """
-    if not replaced:
-        return text
+    if not keys:
+        return []
 
     # Longer references first: a section holds its array's name.
     pattern = "|".join(
-        r"(?<![\w%])"
+        r"(?<![\w%])(?<!% )"
         + re.escape(key)
         + (r"(?!\w)(?!\s*\()" if re.fullmatch(r"\w+", key) else "")
-        for key in sorted(replaced, key=len, reverse=True)
+        for key in sorted(keys, key=len, reverse=True)
     )
-    return re.sub(pattern, lambda match: replaced[match.group(0)], text)
+
+    # A match of a whole constant leaves nothing in it to be found.
+    return [
+        match
+        for match in re.finditer(
+            rf"{CHARACTER_LITERAL.pattern}|(?P<key>{pattern})", text
+        )
+        if match["key"] is not None
+    ]
+
+
+def _replace_matches(
+    text: str, replacements: Iterable[tuple[re.Match[str], str]]
+) -> str:
+    """Replace matches in ``text``, given in its order, by their new texts."""
+    pieces: list[str] = []
+    cursor = 0
+    for match, new in replacements:
+        pieces += [text[cursor : match.start()], new]
+        cursor = match.end()
+    return "".join([*pieces, text[cursor:]])
 
 
 def _read_spread(call: Base, names: Names) -> tuple[Base, int]:
@@ -1629,11 +1654,13 @@ def _write_section_statement(
             continue
 
         numbers.take()
-        key = collapse_blanks(call)
-        if key not in text:
+        found = _find_in_code(text, [collapse_blanks(call)])
+        if not found:
             raise Unchanged("the statement could not be taken apart")
 
-        text = text.replace(key, f"{Prefix.SECTION_LOOP}{numbers.taken}", 1)
+        text = _replace_matches(
+            text, [(found[0], f"{Prefix.SECTION_LOOP}{numbers.taken}")]
+        )
         written = _Written(
             [*written.lines, *reduced.lines],
             [*written.variables, *reduced.variables],

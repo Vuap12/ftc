@@ -8,9 +8,11 @@ import pytest
 
 from compiler.resident.array_statements import lower_array_statements
 from compiler.tests.resident_application_support import (
+    build_programs,
     prepare_sources,
     run_before_and_after,
     run_fortran_program,
+    run_twins,
 )
 from compiler.tests.source_paths import RESIDENT
 
@@ -180,6 +182,114 @@ def test_nest_keeps_blanks_of_character_constant(tmp_path):
     assert (
         run_before_and_after(tmp_path, NAMED, NAMED_MAIN, text)
         == [["1.0", "1.0", "2.0", "2.0"]] * 2
+    )
+
+
+def write_quoted_source(statement):
+    """Write a module whose routine compares `name` with a constant."""
+    return dedent(f"""\
+        module work
+          implicit none
+        contains
+          subroutine step(a, b, name, n)
+            integer, intent(in) :: n
+            real, intent(inout) :: a(n,n), b(n,n)
+            character(*), intent(in) :: name
+            {statement}
+          end subroutine
+        end module
+        """)
+
+
+def write_quoted_main(constant):
+    """Write a program that passes the constant, then another one."""
+    return dedent(f"""\
+        program main
+          use work
+          implicit none
+          real :: a(2,2), b(2,2)
+          b = reshape([3., 4., 5., 6.], [2, 2])
+          a = 0
+          call step(a, b, {constant}, 2)
+          print '(4i2)', int(a)
+          a = 0
+          call step(a, b, 'other', 2)
+          print '(4i2)', int(a)
+        end program
+        """)
+
+
+@pytest.mark.parametrize(
+    "constant",
+    ["'b'", '"b"', "'use b now'", "'it''s b!'", "'bb'", "'B'", "'n'"],
+)
+def test_nest_indexes_array_and_keeps_its_name_in_constant(tmp_path, constant):
+    source = write_quoted_source(f"a = merge(b, 2.0, name == {constant})")
+    text, _records = lower_array_statements(source, ["work::step"])
+    assert (
+        "a(fort_arr1_1, fort_arr1_2) = MERGE(b(fort_arr1_1 - (lbound(a,1)) + (lbound(b,1)), "
+        "fort_arr1_2 - (lbound(a,2)) + (lbound(b,2))), "
+        f"2.0, name == {constant})\n"
+    ) in text
+    expected = ["3", "4", "5", "6", "2", "2", "2", "2"]
+    assert run_before_and_after(
+        tmp_path, source, write_quoted_main(constant), text
+    ) == [expected, expected]
+
+
+def test_prepared_source_keeps_array_name_in_constant(tmp_path):
+    source = write_quoted_source("a = merge(b, 2.0, name == 'b')")
+    _prepared, texts = prepare_sources(
+        tmp_path, {"work.f90": source}, ("work::step",)
+    )
+    assert "do fort_arr1_1 = " in texts["work.f90"]
+    assert "2.0, name == 'b')\n" in texts["work.f90"]
+
+
+@pytest.mark.cuda
+def test_prepared_program_compares_name_with_constant(
+    tmp_path, resident_builder
+):
+    built = build_programs(
+        tmp_path,
+        resident_builder,
+        {"work.f90": write_quoted_source("a = merge(b, 2.0, name == 'b')")},
+        {"main": write_quoted_main("'b'")},
+        ("work::step",),
+    )
+    device, native = run_twins(built.binaries, "main")
+    assert device.output == native.output
+    assert native.output.split() == ["3", "4", "5", "6", "2", "2", "2", "2"]
+
+
+@pytest.mark.parametrize(
+    ("statement", "constant", "expected"),
+    [
+        (
+            "a(:, 1) = merge(b(:, 1), 2.0, name == 'b(:, 1)')",
+            "'b(:, 1)'",
+            "3 4 0 0 2 2 0 0",
+        ),
+        (
+            "where (b > 3 .and. name == 'b') a = b",
+            "'b'",
+            "0 4 5 6 0 0 0 0",
+        ),
+    ],
+    ids=["section", "where"],
+)
+def test_nest_keeps_reference_in_constant(
+    tmp_path, statement, constant, expected
+):
+    source = write_quoted_source(statement)
+    text, records = lower_array_statements(source, ["work::step"])
+    assert records[0].get("lowered")
+    assert f"name == {constant})" in text
+    assert (
+        run_before_and_after(
+            tmp_path, source, write_quoted_main(constant), text
+        )
+        == [expected.split()] * 2
     )
 
 

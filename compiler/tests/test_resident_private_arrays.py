@@ -282,6 +282,32 @@ def test_where_and_forall_stay_around_expanded_array(
     assert before == after
 
 
+def test_expanded_assignment_keeps_array_name_in_constant(tmp_path):
+    source = write_line_source(
+        """\
+  line = merge(u(:, j), 2.0, name == 'line = u(:, j)')
+  u(:, j) = 10 * line""",
+        more="character(14) :: name\n",
+        first="name = 'line = u(:, j)'\n",
+    )
+    text, records = expand_private_arrays(source, ["lines::smooth"])
+    assert records[0].get("expanded")
+    assert "    line(fort_prv1_1, j) = MERGE(u(" in text
+    assert "2.0, name == 'line = u(:, j)')\n" in text
+    main = dedent("""\
+        program main
+          use lines
+          implicit none
+          real :: u(0:1, 2)
+          u = reshape([3., 4., 5., 6.], [2, 2])
+          call smooth(u, 1, 2)
+          print '(4i4)', int(u)
+        end program
+        """)
+    before, after = run_before_and_after(tmp_path, source, main, text)
+    assert after == before == ["30", "40", "50", "60"]
+
+
 def test_logical_array_is_kept_as_ones_and_zeros():
     body = """  on = u(:, j) > 0
   if (j == 1) on(0:1) = .false.
