@@ -1857,7 +1857,8 @@ def lower_section_operations(
                     nested,
                 )
 
-                # ``lower_array_statements`` does not look into constructs.
+                # ``lower_array_statements`` does not look into WHERE and
+                # FORALL constructs.
                 # A section assignment in one beside a nest is written as in a
                 # nest, only to record why it stays.
                 if (
