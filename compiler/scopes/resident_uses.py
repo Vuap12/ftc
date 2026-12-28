@@ -23,7 +23,7 @@ from fparser.two.Fortran2003 import (
 )
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.arguments import pair_actuals
+from compiler.frontend.arguments import find_sole_actual, pair_actuals
 from compiler.frontend.call_bindings import has_separate_shape
 from compiler.frontend.changed_references import (
     ChangeKind,
@@ -49,12 +49,17 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
     find_part,
+    get_argument_list,
+    get_assignment_target,
     get_namelist_group,
+    get_reference_name,
     get_specifier,
     kind_of,
     list_actual_arguments,
     list_names_given_values,
+    list_operands,
     list_reference_parts,
+    unwrap_parentheses,
     unwrap_substring,
 )
 from compiler.ir import CompilationError
@@ -72,9 +77,11 @@ from compiler.scopes.numerical import find_known_access
 from compiler.scopes.resident_calls import (
     bind_actuals,
     calls_pure_scalar_function,
+    find_declared_type,
     find_routine,
     list_call_sites,
     may_change_actual,
+    read_declared_type,
 )
 from compiler.scopes.resident_facts import CallSite, ExportFacts
 from compiler.scopes.resident_finalization import may_finalize
@@ -99,6 +106,7 @@ from compiler.scopes.resident_syntax import (
     collect_other_names,
     collect_pointer_objects,
     list_subscripts_of,
+    normalize_text_of,
     write_text_of,
 )
 
@@ -187,6 +195,14 @@ def build_statement_form(nodes: Sequence[Base]) -> StatementForm:
                 {str(name).lower() for name in walk(condition, Name)}
             ),
         )
+        test = unwrap_parentheses(condition)
+        if (
+            kind_of(test) == "Intrinsic_Function_Reference"
+            and get_reference_name(test) == "allocated"
+        ):
+            argument = find_sole_actual(get_argument_list(test), "array")
+            if argument is not None:
+                form["allocation_test"] = normalize_text_of(argument)
     return form
 
 
@@ -293,7 +309,8 @@ class ArrayUses(NamedTuple):
     # handed to a routine.
     elsewhere: set[str]
 
-    # The arrays the statements may change, and those they release.
+    # What the statements may change or release, even conditionally.
+    # Callers need both facts regardless of the local Host access.
     written: set[str]
     released: set[str]
 
@@ -360,6 +377,9 @@ class _ArrayUses:
 
         # The names that are no use of the array they name, by identity.
         self.moved: set[int] = set()
+
+        # Targets of defined assignments handled as calls.
+        self.defined: set[int] = set()
 
     def find_binding(self, name: Base) -> Binding | None:
         """
@@ -449,9 +469,13 @@ class _ArrayUses:
         ``note_handed_object``).
         """
         scope = self.routine.scope
-        binding = (
-            self.find_binding(name) if id(name) not in self.others else None
-        )
+        if kind_of(name) == "Data_Ref":
+            access = self.find_access(name)
+            binding = access.binding if access is not None else None
+        elif kind_of(name) == "Name" and id(name) not in self.others:
+            binding = self.find_binding(name)
+        else:
+            return []
         if (
             binding is None
             or binding.rank
@@ -478,7 +502,7 @@ class _ArrayUses:
             if binding is not None and _is_array_or_pointer(binding)
         } | {
             binding.root
-            for name in walk(node, Name)
+            for name in walk(node, (Name, Data_Ref))
             for binding in self.list_held_arrays(name)
         }
 
@@ -516,6 +540,9 @@ class _ArrayUses:
         for value, dummy in bind_actuals(callee, arguments, target):
             if may_change_actual(self.facts, callee, dummy):
                 self._note_written_argument(value)
+            if kind_of(value) == "Data_Ref" and self.list_held_arrays(value):
+                self.passed.add(id(value))
+                continue
             if kind_of(value) == "Name":
                 # An associate name hands over all of an array only where it
                 # stands for all of it.
@@ -640,10 +667,45 @@ class _ArrayUses:
             and self._find_held_array(node) is not None
         )
 
+    def _may_assign(self, routine: str, operands: Sequence[Base]) -> bool:
+        """Exclude assignment routines for a different declared type."""
+        callee = find_routine(self.analysis, routine)
+        if callee is None:
+            return True
+
+        types = self.analysis.derived_types
+        for value, dummy in bind_actuals(callee, operands):
+            if dummy is None or dummy.dtype.startswith("class"):
+                continue
+
+            actual = find_declared_type(self.analysis, self.routine, value)
+            if actual is None or actual.name is None:
+                continue
+
+            expected = read_declared_type(callee.scope, dummy.dtype)
+            if expected.name is None:
+                return False
+            given = types.resolve(actual.scope, actual.name)
+            wanted = types.resolve(expected.scope, expected.name)
+            if given and wanted and given.node is not wanted.node:
+                return False
+        return True
+
     def _note_call(self, site: CallSite) -> None:
         """Note the effects of every possible target, including unknown ones."""
         call = site.call
         found = call.callees
+        if kind_of(site.node) == "Assignment_Stmt":
+            target = get_assignment_target(site.node)
+            if self.list_held_arrays(target):
+                operands = list_operands(site.node)
+                if not (found.reason or found.outside) and not any(
+                    self._may_assign(item.routine, operands)
+                    for item in found.routines
+                ):
+                    return
+                self.defined.add(id(target))
+                call = call._replace(actuals=operands)
         if (
             found.routines == (Callee(INTRINSIC + "move_alloc"),)
             and not found.reason
@@ -784,7 +846,9 @@ class _ArrayUses:
             if kind is ChangeKind.STORE:
                 # The unit of a WRITE is a number, which is read, or an
                 # internal file: no entry keeps characters.
-                if not _is_unit(reference):
+                if id(reference) not in self.defined and not _is_unit(
+                    reference
+                ):
                     self._note_store(unwrap_substring(reference))
             elif kind is ChangeKind.DEALLOCATE:
                 self._note_deallocation(reference)
@@ -806,6 +870,7 @@ class _ArrayUses:
         self.written.update(
             self.find_component_array(reference)
             | self.collect_named_arrays(name)
+            | {binding.root for binding in self.list_held_arrays(reference)}
         )
         self._note_pointers_in(name)
 
@@ -1026,21 +1091,22 @@ class _ArrayUses:
                     self.elsewhere.add(binding.root)
                 elif id(name) in self.sectioned:
                     self.sections.add(binding.root)
-            for held in (
-                self.list_held_arrays(name) if id(name) not in skipped else ()
-            ):
+
+        for name in walk(node, (Name, Data_Ref)):
+            if id(name) in skipped:
+                continue
+            for held in self.list_held_arrays(name):
                 self.arrays.setdefault(held.root, held)
                 if id(name) not in self.passed:
                     self.elsewhere.add(held.root)
 
         for statement in walk(node, Assignment_Stmt):
-            if kind_of(statement.items[0]) == "Name":
-                # An object that is assigned whole gets its arrays anew, with
-                # whatever shapes the other has.
-                self.released.update(
-                    binding.root
-                    for binding in self.list_held_arrays(statement.items[0])
-                )
+            target = get_assignment_target(statement)
+            if id(target) in self.defined:
+                continue
+            self.released.update(
+                binding.root for binding in self.list_held_arrays(target)
+            )
 
     def scan(self, node: Base) -> None:
         """
@@ -1192,6 +1258,18 @@ def is_askable_pointer(binding: Binding, assigned: Collection[str]) -> bool:
     )
 
 
+def reads_pointer_component(
+    facts: ExportFacts, routine: Routine, node: Base
+) -> bool:
+    """Tell whether a value may come through a pointer component."""
+    uses = _ArrayUses(facts, routine)
+    inquired = collect_inquired_arguments(node)
+    return any(
+        id(ref) not in inquired and uses.is_through_pointer_component(ref)
+        for ref in walk(node, Data_Ref)
+    )
+
+
 def collect_array_uses(
     facts: ExportFacts, routine: Routine, nodes: Sequence[Base]
 ) -> ArrayUses:
@@ -1214,13 +1292,13 @@ def collect_array_uses(
     - a component that they deallocate, such as ``flow%u``;
     - ``tab`` where they allocate ``tab(k)%p``.
 
-    The arrays that they release are:
+    The arrays that they may release are:
 
     - an array that they deallocate and that is no component;
     - ``tab`` where they deallocate ``tab(k)%p``;
     - what ``to`` of ``MOVE_ALLOC(from, to)`` held, also a component such as
       ``flow%u``;
-    - those of an object that they assign whole.
+    - those of an object that they assign whole by intrinsic assignment.
 
     ``MOVE_ALLOC(from, to)`` transfers the allocation of ``from`` without
     reading its values. What ``to`` held before is deallocated and can run
@@ -1579,9 +1657,15 @@ class _OptionalArrayKeys(TypedDict, total=False):
     pointer: bool
 
 
-def list_touched_arrays(uses: ArrayUses) -> list[ArrayItem]:
+def list_touched_arrays(
+    uses: ArrayUses, needed: Collection[str]
+) -> list[ArrayItem]:
     """
     List the records of the arrays that host code touches, sorted by resource.
+
+    A replacement that may read old values (``needed``) needs a write.
+    The position of the access can also prevent a release (see
+    ``write_host_access_block``).
 
     For a dummy argument ``real(8) :: a(n)`` that the statements assign:
 
@@ -1644,9 +1728,9 @@ def list_touched_arrays(uses: ArrayUses) -> list[ArrayItem]:
                 else _OptionalArrayKeys()
             ),
             "access": "release"
-            if root in uses.released
+            if root in uses.released and root not in needed
             else "write"
-            if root in uses.written
+            if root in uses.written or root in uses.released
             else "read",
         }
         for root, binding in sorted(uses.arrays.items())

@@ -22,6 +22,7 @@ from fparser.two.Fortran2003 import (
 )
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.arguments import pair_actuals
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_do_counter,
@@ -31,7 +32,9 @@ from compiler.frontend.syntax import (
     get_assignment_target,
     get_construct_name,
     get_left_construct_name,
+    get_reference_name,
     kind_of,
+    list_actual_arguments,
     list_children,
     require_part,
     walk_ancestors,
@@ -461,10 +464,19 @@ def collect_inquired_arguments(
 
     They are asked about, not read: ``a`` in ``size(a, 1)``.
     """
-    return {
-        id(reference.items[1].items[0])
-        for reference in walk(node, Intrinsic_Function_Reference)
-        if str(reference.items[0]).lower() in inquiries
-        and reference.items[1] is not None
-        and reference.items[1].items
-    }
+    found: set[int] = set()
+    for reference in walk(node, Intrinsic_Function_Reference):
+        name = get_reference_name(reference)
+        if name not in inquiries:
+            continue
+
+        arguments = list_actual_arguments(reference)
+        if name in {"size", "lbound", "ubound", "allocated"}:
+            found.update(
+                id(value)
+                for value, dummy in pair_actuals(("array",), arguments)
+                if dummy == "array"
+            )
+        elif arguments:
+            found.add(id(arguments[0]))
+    return found

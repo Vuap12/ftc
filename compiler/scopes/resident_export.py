@@ -19,15 +19,17 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from fparser.two.Fortran2003 import Data_Ref, Name
+from fparser.two.Fortran2003 import Assignment_Stmt, Data_Ref, Name
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.component_bindings import ComponentAccess
 from compiler.frontend.source_effects import Binding, PartRecord
 from compiler.frontend.syntax import (
+    get_assignment_value,
     get_label,
     kind_of,
     list_children,
@@ -36,7 +38,7 @@ from compiler.frontend.syntax import (
 from compiler.ir import CompilationError
 from compiler.resident.editing import shares_lines
 from compiler.scopes.numerical import find_known_access
-from compiler.scopes.reach import compute_closure
+from compiler.scopes.reach import compute_closure, walk_closure
 from compiler.scopes.region_context import collect_entry_nests_context
 from compiler.scopes.regions import (
     IncomingScalarReads,
@@ -47,7 +49,10 @@ from compiler.scopes.regions import (
 from compiler.scopes.resident_calls import find_testable_callback, list_callees
 from compiler.scopes.resident_facts import ExportFacts, NodeAnswers
 from compiler.scopes.resident_finalization import list_host_nodes
-from compiler.scopes.resident_followed import HostRecord
+from compiler.scopes.resident_followed import (
+    HostRecord,
+    build_host_routine_records,
+)
 from compiler.scopes.resident_index_writes import list_indirect_writes
 from compiler.scopes.resident_loops import (
     holds_entries,
@@ -104,6 +109,7 @@ from compiler.scopes.resident_uses import (
     list_fields_reached,
     list_same_fields,
     list_touched_arrays,
+    reads_pointer_component,
     rename_binding_as_written,
 )
 from compiler.scopes.resident_values import (
@@ -308,6 +314,12 @@ class ExportSetting:
     extractions: dict[str, EntryNestsExtraction] = field(
         default_factory=lambda: {}
     )
+
+    @cached_property
+    def lookup_routine(self) -> Callable[[str], HostRecord | None]:
+        """Include followed routines when checking reads before replacement."""
+        lookup, _ = build_host_routine_records(self.facts, ())
+        return lookup
 
 
 @dataclass
@@ -528,6 +540,48 @@ class _RoutineScan:
             item["object"] = item["name"].rsplit("%", 1)[0]
         return item
 
+    def _find_old_values(
+        self, nodes: Sequence[Base], uses: ArrayUses
+    ) -> set[str]:
+        """
+        Find arrays the host may read before replacing them.
+
+        A function on the right can read a module array without an argument.
+        Count those reads even when the function has Host access of its own.
+        A pointer can reach the old values under another name.
+        """
+        if not uses.released:
+            return set()
+
+        def list_calls(name: str) -> Sequence[str]:
+            record = self.setting.lookup_routine(name)
+            return record["calls"] if record else ()
+
+        needed: set[str] = set()
+        for node in nodes:
+            for statement in walk(node, Assignment_Stmt):
+                value = get_assignment_value(statement)
+                rhs = self._collect_array_uses((value,))
+                if reads_pointer_component(
+                    self.facts, self.routine, value
+                ) or any(
+                    "pointer" in binding.attributes
+                    for binding in rhs.arrays.values()
+                ):
+                    return uses.released
+                needed.update(rhs.arrays)
+                for name in walk_closure(rhs.calls, list_calls):
+                    record = self.setting.lookup_routine(name)
+                    if record is None:
+                        continue
+                    if record["opaque"] or any(
+                        "pointer" in item["binding"].attributes
+                        for item in record["outside"].values()
+                    ):
+                        return uses.released
+                    needed.update(record["outside"])
+        return needed
+
     def collect_uses(self, nodes: Sequence[Base]) -> HostUses:
         """
         Collect what host code uses.
@@ -564,7 +618,9 @@ class _RoutineScan:
             self.analysis, self.routine, nodes, through.references
         )
         found: HostUses = {
-            "arrays": list_touched_arrays(uses),
+            "arrays": list_touched_arrays(
+                uses, self._find_old_values(nodes, uses)
+            ),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
         }
         if reached:
