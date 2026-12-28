@@ -784,6 +784,7 @@ def write_two_bindings(
     else:
         receiver = f"class({type_name}), allocatable"
         call = dedent("""\
+            if (.not. allocated(b)) allocate(b)
             select type (one => b)
             class default
             call one%scale(y)
