@@ -262,7 +262,11 @@ def test_step_and_divisor_share_constant_rules(declarations, two):
 UNIT_SWEEP = SWEEP.replace(f"{START}, min(bi+tn-1,n), 2", "bi, min(bi+tn-1,n)")
 
 
-@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
+@pytest.fixture(params=[SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
+def sweep(request):
+    return request.param
+
+
 def test_exit_stops_only_current_strip(tmp_path, sweep):
     source = sweep.replace("if (t(", "if (i == 1) exit\n              if (t(")
     text = serialize(source)
@@ -299,7 +303,6 @@ def test_associated_array_hides_intrinsic_in_strip_bounds(sweep, name):
     assert join_strips(text, ROUTINES) == (text, [])
 
 
-@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
 @pytest.mark.parametrize("counter", ["i", "j", "bi"])
 def test_keep_named_loop_with_its_end_do(sweep, counter):
     source = sweep.replace(f"do {counter} =", f"points: do {counter} =")
@@ -317,7 +320,6 @@ def replace_closing(source, counter, replacement):
     return source.replace(f"\n{indent}end do", f"\n{indent}{replacement}", 1)
 
 
-@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
 @pytest.mark.parametrize("counter", ["j", "bi"])
 def test_keep_branch_to_end_of_points_or_strip_loop(sweep, counter):
     source = sweep.replace(
@@ -327,7 +329,6 @@ def test_keep_branch_to_end_of_points_or_strip_loop(sweep, counter):
     assert join_strips(text, ROUTINES) == (text, [])
 
 
-@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
 @pytest.mark.parametrize(
     "target", ["100 li = i - bi", "li = i - bi; 100 continue"]
 )
@@ -339,6 +340,48 @@ def test_keep_branch_target_on_unread_assignment_line(sweep, target):
             "if (t(",
             f"if (i == 1) go to 100\n              {target}\n              if (t(",
         )
+    )
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
+
+
+def test_keep_subscript_order_when_max_is_associated_array(tmp_path, sweep):
+    source = (
+        sweep.replace(
+            "  !$omp parallel",
+            dedent("""\
+                integer :: data(100,100)
+                data = 1
+                data(6,1) = 6
+                associate(max => data)
+                !$omp parallel"""),
+        )
+        .replace("end subroutine", "end associate\nend subroutine")
+        .replace("bi = 1, n, tn", "bi = 1, max(n,1), tn")
+        .replace("bi+tn-1,n", "bi+tn-1,max(n,1)")
+    )
+    text = serialize(source)
+    rewritten, records = join_strips(text, ROUTINES)
+    tiled, joined = run_before_and_after(tmp_path, source, DRIVER, rewritten)
+    assert joined == tiled
+    assert (rewritten, records) == (text, [])
+
+
+@pytest.mark.parametrize("call", ["f()", "f(n)"])
+def test_keep_function_calls_that_cancel_in_strip_bound(sweep, call):
+    source = sweep.replace(
+        "integer :: n", "integer, external :: f\n  integer :: n"
+    ).replace("bi+tn-1", f"bi+tn-1+{call}-{call}")
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
+
+
+def test_keep_function_call_in_unread_assignment(sweep):
+    source = (
+        sweep.replace("integer :: n", "integer, external :: f\n  integer :: n")
+        .replace("bi, bj, bk", "bi, bj, bk, li")
+        .replace("private(i,", "private(li,i,")
+        .replace("if (t(", "li = bi + f()\n              if (t(")
     )
     text = serialize(source)
     assert join_strips(text, ROUTINES) == (text, [])

@@ -118,7 +118,7 @@ from compiler.scopes.segments import (
     write_private_marker,
 )
 
-from .associations import Scopes
+from .associations import Scopes, calls_function
 from .callees import means_intrinsic
 from .forms import (
     Form,
@@ -1069,7 +1069,6 @@ def _join_parity_start(
     if (
         kind_of(reference) != "Intrinsic_Function_Reference"
         or get_reference_name(reference) != "mod"
-        or not means_intrinsic("mod", loop.statement, scopes)
     ):
         raise Unchanged("the offset must be intrinsic MOD")
 
@@ -1133,6 +1132,21 @@ def _join_parity_start(
     return f"{literal}+mod({joined},{normalize(divisor)})"
 
 
+def _may_call_function(statement: Base, scopes: Scopes) -> bool:
+    """
+    Check for calls that joining could drop or repeat.
+    Form also sorts arguments of MIN and MAX, so require any apparent
+    intrinsic to have its intrinsic meaning.
+    """
+    for node in walk(statement):
+        if kind_of(node) == "Intrinsic_Function_Reference":
+            if not means_intrinsic(get_reference_name(node), statement, scopes):
+                return True
+        elif calls_function(node, statement, scopes):
+            return True
+    return False
+
+
 def _find_strips(
     top: Base, lines: Sequence[str], scopes: Scopes
 ) -> _StripNest | None:
@@ -1162,6 +1176,9 @@ def _find_strips(
         if counter.step is None or len(inner) != 1 or kind_of(inner[0]) != LOOP:
             break
 
+        if _may_call_function(loop.statement, scopes):
+            return None
+
         strips.append(
             _Strip(
                 loop,
@@ -1173,6 +1190,7 @@ def _find_strips(
         )
         node = inner[0]
 
+    # An array reference can have the same spelling as the clipping MIN.
     if not strips or not means_intrinsic(
         "min", strips[0].loop.statement, scopes
     ):
@@ -1186,6 +1204,8 @@ def _find_strips(
 
         loop = Loop(node)
         counter = _require_counter(loop)
+        if _may_call_function(loop.statement, scopes):
+            return None
         step = evaluate_step(loop, scopes)
         start = unwrap_parentheses(counter.lower)
         offset = None
@@ -1247,7 +1267,7 @@ def _find_strips(
 
 
 def _list_unread_assignments(
-    top: Base, execution: Base, private: set[str], names: Names
+    top: Base, execution: Base, private: set[str], scopes: Scopes
 ) -> list[Base]:
     """
     List the statements of a nest that give a scalar a value nothing reads.
@@ -1271,12 +1291,8 @@ def _list_unread_assignments(
         if kind_of(item) == "Assignment_Stmt"
         and kind_of(item.items[0]) == "Name"
         and str(item.items[0]).lower() in private - read
-        and names.is_own_scalar(str(item.items[0]).lower())
-        and all(
-            names.is_array(str(part.items[0]))
-            for part in walk(item.items[2])
-            if kind_of(part) == "Part_Ref"
-        )
+        and scopes.names.is_own_scalar(str(item.items[0]).lower())
+        and not _may_call_function(item, scopes)
     ]
 
 
@@ -1305,12 +1321,14 @@ def _join(
     changes: list[Edit] = []
     records: list[StripRecord] = []
 
+    scopes = Scopes(scope, names)
+
     # Joined nests that stand next to each other under one condition share its
     # IF construct.
     opened: _GuardedNest | None = None
     for top in walk(execution, Fortran2003.Block_Nonlabel_Do_Construct):
         try:
-            found = _find_strips(top, lines, Scopes(scope, names))
+            found = _find_strips(top, lines, scopes)
             if found is None:
                 continue
 
@@ -1331,7 +1349,7 @@ def _join(
 
             opening = read_line_span(Loop(top).statement)[1]
             unread = _list_unread_assignments(
-                top, execution, read_private_names(lines[opening - 1]), names
+                top, execution, read_private_names(lines[opening - 1]), scopes
             )
 
             # A branch to a points END DO could skip later strips even
