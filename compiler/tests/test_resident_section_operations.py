@@ -451,6 +451,7 @@ MASKED_ASSIGNMENTS = [
         ("where_beside_nest", 150, "WHERE"),
         ("section_beside_nest", 172, "WHERE"),
         ("maximum_beside_nest", 188, "WHERE"),
+        ("where_in_if", 198, "WHERE"),
     )
 ]
 

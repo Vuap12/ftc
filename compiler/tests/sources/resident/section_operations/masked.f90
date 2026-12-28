@@ -190,6 +190,16 @@ contains
     end do
   end subroutine maximum_beside_nest
 
+  subroutine where_in_if(a, b, n)
+    integer, intent(in) :: n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    if (b(1, 1) > 0) then
+      where (b > 0)
+        a = b * sum(b)
+      end where
+    end if
+  end subroutine where_in_if
+
   subroutine negate(value)
     integer, intent(inout) :: value
     value = -value

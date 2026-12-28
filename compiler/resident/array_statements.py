@@ -1794,7 +1794,8 @@ def lower_section_operations(
     before the nest says so; the order of a sum of reals is the source's to
     leave free. An array assignment there is ``lower_array_statements``'s,
     and a loop that calls a routine is host code. WHERE and FORALL constructs
-    allow no loop, so their assignments stay.
+    allow no loop, so their assignments stay. The one-line forms stay without
+    a record.
 
     Only the selected routines of the source ``text`` are rewritten:
     ``routines`` are ``module::name`` values or globs, as in a selection.
@@ -1813,13 +1814,13 @@ def lower_section_operations(
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
 
-        # The statements that stand in no nest, by their ids.
-        # Those of WHERE and FORALL constructs are apart in ``masked``.
+        # The statements outside every nest, by their ids.
+        # Those in WHERE and FORALL constructs are kept apart.
         outside: set[int] = set()
-        masked: set[int] = set()
+        in_constructs: set[int] = set()
         for item in _list_outside_nests(execution.content):
             if kind_of(item) in MANY_ASSIGNING:
-                masked.update(id(inner) for inner in walk(item))
+                in_constructs.update(id(inner) for inner in walk(item))
             else:
                 outside.add(id(item))
 
@@ -1835,7 +1836,7 @@ def lower_section_operations(
 
             # A statement of its own: not the action of a one-line IF (taken
             # with it), WHERE or FORALL.
-            nested = id(node) not in outside and id(node) not in masked
+            nested = id(node) not in outside and id(node) not in in_constructs
             if (
                 kind_of(statement) != "Assignment_Stmt"
                 or getattr(node, "item", None) is None
@@ -1856,11 +1857,12 @@ def lower_section_operations(
                     nested,
                 )
 
-                # A construct beside a nest keeps its section assignments too,
-                # which ``lower_array_statements`` does not look at.
+                # ``lower_array_statements`` does not look into constructs.
+                # A section assignment in one beside a nest is written as in a
+                # nest, only to record why it stays.
                 if (
                     written is None
-                    and id(node) in masked
+                    and id(node) in in_constructs
                     and _is_in_nest(node, execution)
                 ):
                     nested = True
