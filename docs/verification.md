@@ -245,6 +245,13 @@ python scripts/check_elmm.py --base main \
 | `2` | Changed Entries without regression |
 | `3` | Comparison failed |
 
+Both this check and `python -m compiler.resident --compare` list moved Entries separately.
+A move alone leaves the exit status at `0`.
+The comparisons pair equal numbers of identical Entry nests in source order within each Routine key.
+If source text is missing for a Routine, they use its line ranges.
+An unresolved removal keeps the Routine’s full sequential loop count in the comparison.
+Otherwise, loops in added Entries appear as costs beside those Entries.
+
 ### Shared runs and cache
 
 Set `lock` to your shared lock file. Pin revisions before waiting so moving branches cannot change the comparison.
