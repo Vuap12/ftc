@@ -27,11 +27,7 @@ from typing import NamedTuple
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import (
-    SHAPING,
-    list_entries,
-    list_specification_statements,
-)
+from compiler.frontend.resolver import SHAPING
 from compiler.frontend.syntax import (
     Separate_Module_Subprogram,
     find_header,
@@ -43,6 +39,7 @@ from compiler.frontend.syntax import (
     get_parent,
     get_result_name,
     kind_of,
+    list_children,
     list_constant_names,
     list_cray_pointees,
     list_entity_names,
@@ -54,7 +51,12 @@ from compiler.frontend.syntax import (
     read_implicit_types,
     walk_ancestors,
 )
-from compiler.resident.editing import Edit, apply_edits, read_indent
+from compiler.resident.editing import (
+    Edit,
+    apply_edits,
+    read_indent,
+    wrap_statement,
+)
 from compiler.resident.named_constants import NO_CONSTANTS, IntegerConstants
 from compiler.resident.routines import (
     LOOP,
@@ -643,6 +645,35 @@ class _Variable(NamedTuple):
     attributes: set[str]
 
 
+def _list_statements(scope: Base) -> Iterator[Base]:
+    """
+    List the statements of a scope itself, without those inside constructs.
+
+    The parser takes a statement function for the first executable statement.
+    Declarations after it stand in a second ``Specification_Part``, which
+    passes that read only the first do not see.
+    """
+    for part in list_children(scope):
+        if kind_of(part) not in {"Specification_Part", "Execution_Part"}:
+            continue
+
+        for statement in list_children(part):
+            # PARAMETER and ENTRY statements can stand among IMPLICIT ones.
+            if kind_of(statement) == "Implicit_Part":
+                yield from list_children(statement)
+            else:
+                yield statement
+
+
+def _list_declarations(scope: Base) -> list[TypeDeclaration]:
+    """List the type declarations of a scope itself."""
+    return [
+        TypeDeclaration.read(statement)
+        for statement in _list_statements(scope)
+        if kind_of(statement) == "Type_Declaration_Stmt"
+    ]
+
+
 def _read_attributed_names(statement: Base) -> Mapping[str, Base | None]:
     """
     Read the lower-case names that a separate statement gives an attribute or
@@ -676,7 +707,7 @@ def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
         {"w": {"allocatable", "dimension"}, "a": {"intent"}}
     """
     found: dict[str, set[str]] = {}
-    for statement in list_specification_statements(scope):
+    for statement in _list_statements(scope):
         given = _ATTRIBUTE_STATEMENTS.get(kind_of(statement))
         for name, spec in _read_attributed_names(statement).items():
             attributes = found.setdefault(name, set())
@@ -702,7 +733,7 @@ def _find_implicit_types(scope: Base) -> dict[str, str]:
 
     types = dict(_DEFAULT_IMPLICIT_TYPES)
     for host in reversed(hosts):
-        for statement in list_specification_statements(host):
+        for statement in _list_statements(host):
             if kind_of(statement) != "Implicit_Stmt":
                 continue
 
@@ -737,7 +768,7 @@ def _read_variables(scope: Base) -> dict[str, _Variable]:
     """
     separate = _read_separate_attributes(scope)
     found: dict[str, _Variable] = {}
-    for declaration in list_type_declarations(scope):
+    for declaration in _list_declarations(scope):
         # ``INTENT(IN)`` gives ``intent``.
         inline = {
             item.split("(")[0].strip().lower()
@@ -787,8 +818,9 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
     is_external = False
     if kind_of(scope) in _WITH_DUMMIES:
         dummies.update(list_dummy_names(scope))
-        for entry in list_entries(scope):
-            dummies.update(get_entry_names(entry).dummy_arguments)
+        for statement in _list_statements(scope):
+            if kind_of(statement) == "Entry_Stmt":
+                dummies.update(get_entry_names(statement).dummy_arguments)
         is_external = kind_of(get_parent(scope)) == "Program"
 
     def needs_target(name: str, variable: _Variable) -> bool:
@@ -837,14 +869,17 @@ def _write_targets(
     # A bound or an initial value may read a variable declared before it in
     # the statement, so the order stays.
     return [
-        declaration.write_line(
-            "",
-            entities,
-            [*declaration.attributes, *(["TARGET"] if chosen else [])],
-        )
+        line
         for chosen, entities in groupby(
             declaration.entities,
             lambda entity: read_entity_name(entity) in names,
+        )
+        for line in wrap_statement(
+            declaration.write_statement(
+                entities,
+                [*declaration.attributes, *(["TARGET"] if chosen else [])],
+            ),
+            "",
         )
     ]
 
@@ -853,10 +888,11 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
     """
     Declare TARGET for variables without a type declaration.
 
-    ``TARGET :: a`` goes before the first statement that names ``a``.
+    ``TARGET :: a`` goes before the first statement that gives ``a`` one of
+    the attributes that this pass reads.
     """
     pending = set(names)
-    for statement in list_specification_statements(scope):
+    for statement in _list_statements(scope):
         listed = [
             name
             for name in _read_attributed_names(statement)
@@ -865,7 +901,9 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
         if listed:
             pending.difference_update(listed)
             line, _ = get_item_span(statement)
-            yield Edit.insert_before(line, [f"TARGET :: {', '.join(listed)}\n"])
+            yield Edit.insert_before(
+                line, wrap_statement(f"TARGET :: {', '.join(listed)}", "")
+            )
 
 
 def make_arrays_addressable(text: str, *, own: bool = True) -> str:
@@ -877,17 +915,17 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     arrays with INTENT or ALLOCATABLE and, where the source's ``own`` arrays
     are bound, those declared at module, submodule or main-program level and
     the allocatable arrays of routines. Components of derived types, named
-    constants (PARAMETER), pointers, Cray pointees and variables in an
-    EQUIVALENCE are left alone. So are the dummy arguments of an external
-    routine that are not ALLOCATABLE, since its callers may have no explicit
-    interface.
+    constants (PARAMETER), pointers, Cray pointees, variables in an EQUIVALENCE
+    and function results in interface bodies are left alone. So are the dummy
+    arguments of an external routine that are not ALLOCATABLE, since its
+    callers may have no explicit interface.
 
     Each variable is judged alone, by its type and the attributes that all
     statements of its scope give it: ``intent(in) :: a`` says what an inline
     INTENT(IN) does. A function's **Header** or an IMPLICIT statement, of a
     host too, may give the type. An interface and the routines that conform to
     it must agree, and they share the INTENT, so TARGET for a dummy argument
-    depends on nothing else but whether this is an external definition.
+    depends on nothing else but whether the routine is an external definition.
 
     An ordinary interface body may describe an external routine or only serve
     as a template for ``procedure(work_i)``, so every body follows the rule for
@@ -904,10 +942,13 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     tree = parse_fortran(text)
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
-    for specification in walk(tree, Fortran2003.Specification_Part):
-        scope = get_parent(specification)
+    # A scope can have two specification parts (see ``_list_statements``).
+    # Nodes compare by content, so ``id`` tells the scopes apart.
+    parts = walk(tree, Fortran2003.Specification_Part)
+    scopes = {id(scope): scope for scope in map(get_parent, parts)}
+    for scope in scopes.values():
         bindable = _collect_bindable_names(scope, own=own)
-        for declaration in list_type_declarations(scope):
+        for declaration in _list_declarations(scope):
             chosen = bindable & {
                 read_entity_name(entity) for entity in declaration.entities
             }

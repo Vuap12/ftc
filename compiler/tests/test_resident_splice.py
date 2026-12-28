@@ -426,7 +426,7 @@ def test_dummy_array_gets_target_from_its_declaration_in_whichever_source(
     assert solver.count("REAL(KIND = 8), INTENT(INOUT), TARGET :: a(:)") == 3
     assert "REAL(KIND = 8), ALLOCATABLE, TARGET :: residual(:)" in solver
 
-    # The body of a C routine follows the same rule.
+    # The interface body of a C routine follows the same rule.
     assert "REAL(KIND = 8), INTENT(INOUT), TARGET :: a(n)\n" in solver
 
     assert walls.count("REAL(KIND = 8), INTENT(INOUT), TARGET :: a(:)") == 3
@@ -547,7 +547,7 @@ def test_allocatable_dummy_gets_target_beside_local_of_unbound_source(
 
 def write_callback_module(interface, dummies, *, binding="", passed="work"):
     """
-    Write a module that hands the routine ``passed`` to a dummy routine.
+    Write a module that passes the routine ``passed`` for a dummy routine.
 
     ``interface`` holds the interface ``work_i`` of the dummy routine.
     ``dummies`` declares the arguments ``a`` and ``n`` of the module's own
@@ -762,6 +762,88 @@ def test_result_in_interface_body_is_left_alone(tmp_path, function):
     assert changed == text.replace(
         "integer, intent(in) :: a(:)", "INTEGER, INTENT(IN), TARGET :: a(:)"
     )
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+# Declarations of ``a`` and ``n`` around the statement function ``twice``.
+AROUND_STATEMENT_FUNCTION = {
+    "array before": (
+        "integer, intent(in) :: a(:)\nreal twice, z\ntwice(z) = 2 * z\n"
+        "integer, intent(in) :: n"
+    ),
+    "array after": (
+        "integer, intent(in) :: n\nreal twice, z\ntwice(z) = 2 * z\n"
+        "integer, intent(in) :: a(:)"
+    ),
+    "attributes after": (
+        "integer :: a, n\nreal twice, z\ntwice(z) = 2 * z\n"
+        "intent(in) a, n\ndimension a(:)"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "dummies",
+    AROUND_STATEMENT_FUNCTION.values(),
+    ids=AROUND_STATEMENT_FUNCTION,
+)
+def test_declarations_around_statement_function_are_read(tmp_path, dummies):
+    text = write_callback_module(
+        write_interface("work_i", INTENT_FORMS["inline"]), dummies
+    )
+    changed = make_arrays_addressable(text)
+    assert changed.count("TARGET") == 2
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+def test_implicitly_typed_arrays_around_statement_function_get_target(
+    tmp_path,
+):
+    text = dedent("""\
+        module m
+        contains
+        subroutine show(y, v, p)
+        dimension y(3)
+        intent(in) y
+        twice(z) = 2 * z
+        dimension v(3), p(:)
+        intent(in) v
+        pointer p
+        end subroutine
+        end module
+        """)
+    changed = make_arrays_addressable(text)
+    assert changed == text.replace(
+        "dimension y(3)", "TARGET :: y\ndimension y(3)"
+    ).replace("dimension v(3)", "TARGET :: v\ndimension v(3)")
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+@pytest.mark.parametrize(
+    "form",
+    ["integer, intent(in) :: {}(3)", "dimension {}(3)\nintent(in) {}"],
+    ids=["type declaration", "implicit type"],
+)
+def test_written_declaration_fits_line_length_limit(tmp_path, form):
+    names = [f"argument_with_long_name_{number}" for number in range(8)]
+    listed = ", &\n".join(names)
+    declared = form.replace("{}(3)", "(3), &\n".join(names) + "(3)").replace(
+        "{}", listed
+    )
+    text = dedent("""\
+        module m
+        contains
+        subroutine show({listed})
+        {declared}
+        end subroutine
+        end module
+        """).format(listed=listed, declared=declared)
+    changed = make_arrays_addressable(text)
+    assert changed.count("TARGET") == 1
+    assert max(map(len, changed.splitlines())) <= 132
+    assert make_arrays_addressable(changed) == changed
     check_syntax(tmp_path, {"m.f90": changed})
 
 
