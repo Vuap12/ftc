@@ -9,6 +9,7 @@ import pytest
 from compiler.tests.resident_application_support import prepare_sources
 
 ALLOCATABLE = "real(8), allocatable :: c(:)"
+CONSTANT_SIZE = "real(8) :: c(10)"
 
 
 def write_declarations(component=ALLOCATABLE, bindings="", *, separate=False):
@@ -391,7 +392,7 @@ def test_constant_size_component(tmp_path, statement, access):
             tmp_path,
             statement,
             array="obj%c",
-            component="real(8) :: c(10)",
+            component=CONSTANT_SIZE,
             routines=SCALE,
         )
     )
@@ -422,7 +423,7 @@ def test_read_into_nested_object_takes_constant_size_array(tmp_path):
             tmp_path,
             "read(10, *) out%in",
             array="out%in%c",
-            component="real(8) :: c(10)",
+            component=CONSTANT_SIZE,
         )
     )
     check_access_before(host, "read(10, *) out%in", "out%in%c", take)
@@ -984,9 +985,7 @@ def test_result_length_reads_old_values(tmp_path, length, prefix):
 
 
 @pytest.mark.parametrize("target", ["obj", "out%in"])
-@pytest.mark.parametrize(
-    "component", ["real(8), allocatable :: c(:)", "real(8) :: c(10)"]
-)
+@pytest.mark.parametrize("component", [ALLOCATABLE, CONSTANT_SIZE])
 def test_assignment_reads_through_receiver(tmp_path, target, component):
     statement = f"{target} = {target}%scaled()"
     bindings = dedent("""\
@@ -1369,6 +1368,10 @@ def prepare_array_assignment(
 ):
     """Prepare a scalar object with assignment from a vector of objects."""
     extra = dedent(f"""\
+        type group
+          type(holder) :: values(2)
+        end type
+        type(group) :: s
         type(holder) :: values(2)
         integer :: idx(2) = [1, 2], matrix(2, 1) = 1
         {write_assignment_interface("add_to")}""")
@@ -1407,7 +1410,7 @@ def test_transfer_vector_selects_defined_assignment(
 ):
     statement = write_assignment("obj", rhs, explicit_call)
     host = prepare_array_assignment(
-        tmp_path, statement, component="real(8) :: c(10)"
+        tmp_path, statement, component=CONSTANT_SIZE
     )
     check_access_in_add_to(host, take("l%c"), "r(1)%c")
 
@@ -1421,6 +1424,7 @@ def test_transfer_vector_selects_defined_assignment(
         "values(3 - idx)",
         "values(abs(idx))",
         "values(pack(idx, idx > 0))",
+        "s%values(pack(idx, idx > 0))",
         "values(shape(idx))",
         "values(pack(idx, idx > 0) + 0)",
         "values([integer :: 1, 2])",
@@ -1431,6 +1435,8 @@ def test_transfer_vector_selects_defined_assignment(
         "values(findloc(matrix, 1, 1))",
         "values(sum(reshape(idx, [1, 2]), dim=1))",
         "values(sum(reshape(idx, [1, size(idx)]), dim=1))",
+        "values(sum(reshape(idx, [1, sum([1, 1])]), dim=1))",
+        "values(sum(reshape(idx, [1, maxval([2])]), dim=1))",
         "values(sum(reshape(idx, [1 + 0, n]), dim=1))",
         "values(sum(reshape(idx, ([1, 2])), dim=1))",
         "values(sum(reshape(idx, [(1), 2]), dim=1))",

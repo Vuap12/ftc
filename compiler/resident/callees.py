@@ -1850,9 +1850,15 @@ def excludes_scalar_object(
 
     def is_scalar(axis: Base) -> bool:
         """A scalar contributes one extent. An array could be empty."""
+        axis = unwrap_parentheses(axis)
         typed = _read_operand_type(axis, axis, scopes)
-        rank = typed.rank if typed is not None else read_declared_rank(axis)
-        return rank == 0
+        if typed is not None:
+            return typed.rank == 0
+        if kind_of(axis) == "Intrinsic_Function_Reference" and means_intrinsic(
+            get_reference_name(axis), axis, scopes
+        ):
+            return scopes.is_scalar(axis, axis)
+        return read_declared_rank(axis) == 0
 
     def infer_minimum_rank(argument: Base) -> int:
         """Prove only the axes that must exist, even for an unknown kind."""
@@ -1937,17 +1943,20 @@ def excludes_scalar_object(
         return True
     if _read_operand_type(value, value, scopes) is not None:
         return True
-    if kind_of(value) == "Part_Ref":
-        array = _find_declaration(get_reference_name(value), value, scopes)
-        return bool(
-            array
-            and _read_rank(array.declaration)
-            and any(
+    path = read_path(value)
+    if path is not None:
+        for place, part in enumerate(list_path_parts(value), start=1):
+            if kind_of(part) != "Part_Ref" or not scopes.is_array(
+                path[:place], value
+            ):
+                continue
+            if any(
                 kind_of(index) == "Subscript_Triplet"
                 or infer_minimum_rank(index)
-                for index in list_subscripts(value)
-            )
-        )
+                for index in list_subscripts(part)
+            ):
+                return True
+        return False
     if kind_of(value) != "Intrinsic_Function_Reference":
         return False
 
