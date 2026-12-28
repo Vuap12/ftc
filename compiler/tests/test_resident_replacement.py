@@ -131,19 +131,19 @@ INCLUDING_NESTED = [*REPLACEMENTS, NESTED]
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
 @pytest.mark.parametrize(
-    ("label", "guard"),
+    "guard",
     [
-        ("", "{x}(1) > 3"),
-        ("", "size([(1d0,j=1,int({x}(1)))]) > 3"),
-        ("", "size({x}) > 3"),
-        ("", "allocated({x}) .and. n > 3"),
-        ("20 ", "n > 3"),
+        "if ({x}(1) > 3)",
+        "if (size([(1d0,j=1,int({x}(1)))]) > 3)",
+        "if (size({x}) > 3)",
+        "if (allocated({x}) .and. n > 3)",
+        "20 if (n > 3)",
     ],
 )
 def test_conditional_replacement_takes_before_test(
-    tmp_path, array, action, label, guard
+    tmp_path, array, action, guard
 ):
-    statement = f"{label}if ({guard.format(x=array)}) {action}"
+    statement = f"{guard.format(x=array)} {action}"
     host = extract_host_code(prepare_step(tmp_path, statement, array=array))
     check_access_before(host, statement, array, take)
 
@@ -316,7 +316,7 @@ MAKE_FROM_MODULE_OBJECT = write_made("obj%c * 2")
 
 
 class AssignmentInput(NamedTuple):
-    """Right operand and setup needed to read the old values."""
+    """Right operand and setup for whole-object assignment."""
 
     rhs: str
     routines: str = ""
@@ -361,19 +361,21 @@ def test_assignment_reads_old_values(
 
 
 @pytest.mark.parametrize(
-    ("rhs", "routines"),
+    "case",
     [
-        ("holder(b)", ""),
-        ("holder(b * size(obj%c))", ""),
-        ("holder([(1d0,j=1,size(obj%c))])", ""),
-        ("holder(b * size(dim=1, array=obj%c))", ""),
-        ("holder(b * sum(shape(source=obj%c)))", ""),
-        ("made()", write_made("[1.0d0]")),
+        AssignmentInput("holder(b)"),
+        AssignmentInput("holder(b * size(obj%c))"),
+        AssignmentInput("holder([(1d0,j=1,size(obj%c))])"),
+        AssignmentInput("holder(b * size(dim=1, array=obj%c))"),
+        AssignmentInput("holder(b * sum(shape(source=obj%c)))"),
+        AssignmentInput("made()", routines=write_made("[1.0d0]")),
     ],
 )
-def test_assignment_without_value_read_releases(tmp_path, rhs, routines):
+def test_assignment_without_value_read_releases(tmp_path, case):
     host = extract_host_code(
-        prepare_step(tmp_path, f"obj = {rhs}", array="obj%c", routines=routines)
+        prepare_step(
+            tmp_path, f"obj = {case.rhs}", array="obj%c", routines=case.routines
+        )
     )
     check_access_before(host, "obj=", "obj%c", release)
 
@@ -541,6 +543,13 @@ class Assignment(NamedTuple):
     access: str
 
 
+class AssignmentTarget(NamedTuple):
+    """The object and the arrow of its type-bound generic, if any."""
+
+    target: str
+    binding_arrow: str | None = None
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -575,9 +584,9 @@ class Assignment(NamedTuple):
 @pytest.mark.parametrize(
     ("target", "binding_arrow"),
     [
-        ("obj", None),
-        ("obj", " => "),
-        ("out%in", "=>"),
+        AssignmentTarget("obj"),
+        AssignmentTarget("obj", binding_arrow=" => "),
+        AssignmentTarget("out%in", binding_arrow="=>"),
     ],
 )
 def test_defined_assignment_leaves_access_to_callee(
@@ -906,11 +915,11 @@ def test_failed_deallocation_can_leave_another_array_allocated(
 
 
 @pytest.mark.parametrize(
-    ("action", "held"),
+    ("held", "action"),
     [
-        ("x = made()", "x%c"),
-        ("x = {obj}", "x%c"),
-        ("{obj} = x", "{obj}%c"),
+        Replacement("x%c", "x = made()"),
+        Replacement("x%c", "x = {obj}"),
+        Replacement("{obj}%c", "{obj} = x"),
     ],
 )
 @pytest.mark.parametrize("separate", [False, True])
@@ -947,6 +956,25 @@ def test_dummy_target_can_alias_module_object(
     )
     _, body = host.split("subroutinerepl(x)")
     check_access_before(body, statement, array, take)
+
+
+@pytest.mark.parametrize("rhs", ["ext_other", "extended(other)"])
+@pytest.mark.parametrize("bound", [True, False])
+def test_parent_component_assignment_reads_old_values(tmp_path, rhs, bound):
+    statement = f"ext = {rhs}"
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            statement,
+            array="ext%c",
+            extra=dedent(f"""\
+                {EXTENSION}
+                type(extended) :: ext_other"""),
+            bindings=write_assignment_bindings() if bound else "",
+            routines=write_add_to("class(holder)", "type(holder)"),
+        )
+    )
+    check_access_before(host, statement, "ext%c", take if bound else release)
 
 
 @pytest.mark.parametrize("passed", ["l", "r"])
@@ -1325,15 +1353,22 @@ def test_inherited_assignment_uses_overriding_binding(tmp_path, explicit_call):
     check_access_before(child, "l%c = l%c + r%c", "l%c", take)
 
 
+class ElementalCall(NamedTuple):
+    """Binding attribute and expression calling the elemental function."""
+
+    binding: str
+    rhs: str
+
+
 @pytest.mark.parametrize(
     ("binding", "rhs"),
     [
-        ("", "values%make()"),
-        (", pass(self)", "values%make()"),
-        (", nopass", "single%make(values)"),
-        ("", "make(values)"),
-        ("", "+values"),
-        ("", ".build. values"),
+        ElementalCall("", "values%make()"),
+        ElementalCall(", pass(self)", "values%make()"),
+        ElementalCall(", nopass", "single%make(values)"),
+        ElementalCall("", "make(values)"),
+        ElementalCall("", "+values"),
+        ElementalCall("", ".build. values"),
     ],
 )
 def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
@@ -1491,6 +1526,9 @@ def test_transfer_vector_selects_defined_assignment(
         "combine(sum(idx), idx)",
         "combine(idx, sum(idx))",
         "combine(pack(idx, idx > 0), sum(idx))",
+        "combine(idx(pack(idx, idx > 0)), sum(idx))",
+        "combine(sum(idx), idx(pack(idx, idx > 0)))",
+        "combine(matrix(pack(idx, idx > 0), 1), sum(idx))",
         "combine(sum(idx), pack(idx, idx > 0))",
         "merge(other, other, idx > 0)",
         "merge(values, values, n > 1)",
@@ -1516,6 +1554,7 @@ def test_array_expression_selects_defined_assignment(
         "maxval(eoshift(idx, 1, 1))",
         "maxval(transpose(matrix))",
         "maxval(matmul(matrix, [1]))",
+        "idx(maxval(pack(idx, idx > 0)))",
         "sum(reshape(idx, shape(idx)), dim=1) - 1",
         "maxval(spread(idx, 1, 1))",
         "maxval(unpack(idx, matrix > 0, 1))",
@@ -1562,14 +1601,21 @@ def test_declared_intrinsic_bound_selects_scalar(tmp_path, index):
     check_access_before(caller, statement, "obj%c", take)
 
 
+class PointerRead(NamedTuple):
+    """Declaration of the pointer and the expression that reads it."""
+
+    declaration: str
+    rhs: str
+
+
 @pytest.mark.parametrize(
     ("declaration", "rhs"),
     [
-        ("type(holder) :: ptr", "alias"),
-        ("type(holder) :: ptr", "scaled(alias)"),
-        ("type(holder) :: ptr", "holder(alias%c)"),
-        ("real(8) :: ptr(:)", "holder(alias)"),
-        ("real(8) :: ptr", "holder(alias)"),
+        PointerRead("type(holder) :: ptr", "alias"),
+        PointerRead("type(holder) :: ptr", "scaled(alias)"),
+        PointerRead("type(holder) :: ptr", "holder(alias%c)"),
+        PointerRead("real(8) :: ptr(:)", "holder(alias)"),
+        PointerRead("real(8) :: ptr", "holder(alias)"),
     ],
 )
 @pytest.mark.parametrize("conditional", [False, True])

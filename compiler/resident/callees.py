@@ -1810,11 +1810,30 @@ class OperandRank(NamedTuple):
 _UNKNOWN_RANK = OperandRank(0, exact=False)
 
 
+def _infer_subscript_rank(
+    subscripts: Sequence[Base], infer_rank: Callable[[Base], OperandRank]
+) -> OperandRank:
+    """A triplet or vector keeps an axis. A scalar removes it."""
+    count = 0
+    exact = True
+    for part in subscripts:
+        if kind_of(part) == "Subscript_Triplet":
+            count += 1
+            continue
+
+        rank = infer_rank(part)
+        if rank.minimum > 1:
+            return _UNKNOWN_RANK
+        count += rank.minimum
+        exact = exact and rank.exact
+    return OperandRank(count, exact)
+
+
 class OperandRanks(NamedTuple):
     """Infer ranks of assignment operands with the current source bindings."""
 
     scopes: Scopes
-    read_declared_rank: Callable[[Base], int | None]
+    infer_source_rank: Callable[[Base], int | None]
 
     def infer_elemental_rank(self, arguments: Iterable[Base]) -> OperandRank:
         """All nonscalar operands of an elemental operation conform."""
@@ -1893,6 +1912,22 @@ class OperandRanks(NamedTuple):
                     return self.infer_rank(source)
         return OperandRank(1, exact=False)
 
+    def _infer_selection_rank(self, value: Base) -> OperandRank:
+        """A nonscalar selection determines the rank of the whole path."""
+        path = read_path(value)
+        if path is not None:
+            for place, part in enumerate(list_path_parts(value), start=1):
+                if kind_of(part) != "Part_Ref" or not self.scopes.is_array(
+                    path[:place], value
+                ):
+                    continue
+                rank = _infer_subscript_rank(
+                    list_subscripts(part), self.infer_rank
+                )
+                if rank.minimum:
+                    return rank
+        return _UNKNOWN_RANK
+
     def infer_rank(self, argument: Base) -> OperandRank:
         """Infer the rank, or a lower bound when some axes are unknown."""
         argument = unwrap_parentheses(argument)
@@ -1912,8 +1947,10 @@ class OperandRanks(NamedTuple):
         if kind != "Intrinsic_Function_Reference" or not means_intrinsic(
             get_reference_name(argument), argument, self.scopes
         ):
-            rank = self.read_declared_rank(argument)
-            return OperandRank(rank) if rank is not None else _UNKNOWN_RANK
+            rank = self.infer_source_rank(argument)
+            if rank is not None:
+                return OperandRank(rank)
+            return self._infer_selection_rank(argument)
 
         name = get_reference_name(argument)
         actuals = list_actual_arguments(argument)
@@ -1976,20 +2013,8 @@ class OperandRanks(NamedTuple):
             return True
         if _read_operand_type(value, value, self.scopes) is not None:
             return True
-        path = read_path(value)
-        if path is not None:
-            for place, part in enumerate(list_path_parts(value), start=1):
-                if kind_of(part) != "Part_Ref" or not self.scopes.is_array(
-                    path[:place], value
-                ):
-                    continue
-                if any(
-                    kind_of(index) == "Subscript_Triplet"
-                    or self.infer_rank(index).minimum
-                    for index in list_subscripts(part)
-                ):
-                    return True
-            return False
+        if read_path(value) is not None:
+            return bool(self.infer_rank(value).minimum)
         if kind_of(value) != "Intrinsic_Function_Reference":
             return False
 
@@ -2139,17 +2164,12 @@ def _read_selected_rank(
     if len(parts) != rank:
         return None
 
-    selected = 0
-    for part in parts:
-        if kind_of(part) == "Subscript_Triplet":
-            selected += 1
-            continue
-
+    def infer_rank(part: Base) -> OperandRank:
         found = _read_operand_type(part, at, scopes)
-        if found is None or found.rank > 1:
-            return None
-        selected += found.rank
-    return selected
+        return OperandRank(found.rank) if found is not None else _UNKNOWN_RANK
+
+    selected = _infer_subscript_rank(parts, infer_rank)
+    return selected.minimum if selected.exact else None
 
 
 def _categorize(type_spec: str) -> _Category | None:

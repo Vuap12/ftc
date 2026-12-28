@@ -300,6 +300,13 @@ def may_call_component_assignment(
 
     resolve = analysis.derived_types.resolve
     pending = list(list_type_hierarchy(schema, resolve))
+
+    # Intrinsic assignment also assigns the implicit parent component.
+    if any(
+        parent is not schema and id(parent.node) in owners for parent in pending
+    ):
+        return True
+
     seen: set[int] = set()
     while pending:
         current = pending.pop()

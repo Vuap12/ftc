@@ -790,10 +790,10 @@ class _ArrayUses:
     def _get_operand_ranks(self) -> OperandRanks:
         return OperandRanks(
             self.facts.get_routine_scopes(self.routine),
-            self._read_declared_rank,
+            self._infer_source_rank,
         )
 
-    def _read_declared_rank(self, argument: Base) -> int | None:
+    def _infer_source_rank(self, argument: Base) -> int | None:
         """Count known axes, including results of source functions."""
         actual = self._find_operand_type(argument)
         return actual.rank if actual is not None else None
