@@ -30,9 +30,11 @@ from compiler.frontend.syntax import (
     list_children,
     list_constant_names,
     list_entity_names,
+    list_equivalence_objects,
     list_prefix_specs,
     list_written_in,
     parse_fortran,
+    read_base_name,
     require_header,
     walk_ancestors,
 )
@@ -578,11 +580,16 @@ _OWNERS = {"Module", "Main_Program", *_ROUTINES, *_BODIES}
 _ATTRIBUTE_STATEMENTS = {
     "Allocatable_Stmt": "allocatable",
     "Dimension_Stmt": "dimension",
+    "Equivalence_Stmt": "equivalence",
     "Intent_Stmt": "intent",
     "Parameter_Stmt": "parameter",
     "Pointer_Stmt": "pointer",
     "Target_Stmt": "target",
 }
+
+# What a variable that gets TARGET must not have already.
+# GNU Fortran allows no TARGET in an EQUIVALENCE.
+_EXCLUDING_TARGET = {"equivalence", "parameter", "pointer", "target"}
 
 
 def _describes_external(body: Base) -> bool:
@@ -635,6 +642,10 @@ def _read_separate_attributes(specification: Base) -> dict[str, set[str]]:
                 given = dict.fromkeys(list_constant_names(statement))
             elif kind == "Intent_Stmt":
                 given = dict.fromkeys(list_entity_names(statement))
+            elif kind == "Equivalence_Stmt":
+                given = dict.fromkeys(
+                    map(read_base_name, list_equivalence_objects(statement))
+                )
             elif kind in SHAPING:
                 given = get_array_specs(statement)
             else:
@@ -695,7 +706,7 @@ def _collect_bindable_names(specification: Base, own: bool) -> set[str]:
                 "dimension" in attributes
                 or find_entity_bounds(entity) is not None
             )
-            if not is_array or attributes & {"target", "parameter", "pointer"}:
+            if not is_array or attributes & _EXCLUDING_TARGET:
                 continue
 
             allocatable = "allocatable" in attributes
@@ -752,9 +763,10 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     allocatable arrays of routines. A dummy argument's attribute follows from
     its declaration alone, whichever source it stands in: an interface and the
     routines that conform to it must agree, and they share the INTENT.
-    Components of derived types, named constants (PARAMETER) and pointers are
-    left alone, and so are the dummy arguments of an external routine, which its
-    callers know without an interface or from a body that describes it.
+    Components of derived types, named constants (PARAMETER), pointers and
+    variables in an EQUIVALENCE are left alone, and so are the dummy arguments
+    of an external routine, which its callers know without an interface or from
+    a body that describes it.
 
     Each variable is judged alone, by its type declaration and the other
     statements of its scope: ``pointer :: p`` leaves ``p`` alone, and

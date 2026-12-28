@@ -467,6 +467,7 @@ def write_declaring_module(declarations="", dummies=""):
             "integer :: w(:)\npointer :: w",
             "integer :: w(3)\ntarget :: w",
             "integer :: w(3)\nparameter (w = [1, 2, 3])",
+            "integer :: w(3), v\nequivalence (v, w(1))",
         )
     ],
     ids=[
@@ -475,6 +476,7 @@ def write_declaring_module(declarations="", dummies=""):
         "module pointer",
         "module target",
         "named constant",
+        "EQUIVALENCE",
     ],
 )
 def test_separate_statement_can_rule_target_out(tmp_path, text):
