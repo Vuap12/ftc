@@ -73,6 +73,7 @@ from compiler.resident.change_summaries import (
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
     DerivedType,
+    Names,
     ScopedName,
     VisibleNames,
     list_path_parts,
@@ -102,12 +103,16 @@ class TargetSource(NamedTuple):
 
 def _registers_array(call: Call, node: Base, scopes: Scopes) -> bool:
     """Distinguish runtime functions from user bindings with the same name."""
-    # Element fields use C_LOC even when the binding takes an address.
+    # A list gather identifies a dummy table by its own address.
+    # A pointer component can have a target independent of its parent.
     if any(
         callee.routine == INTRINSIC + "c_loc"
         for callee in call.callees.routines
     ):
-        return True
+        value = get_actual_value(call.actuals[0])
+        return kind_of(value) == "Name" and not scopes.is_associate_name(
+            str(value).lower(), node
+        )
 
     if (
         kind_of(node) == "Call_Stmt"
@@ -1010,6 +1015,24 @@ class _Targets:
 
         if generic is not None:
             call = generic
+        elif method in {"bind_field", "observe_field", "host_objects"}:
+            # The domain receives the address of the first element.
+            # Taking a pointer component's address elsewhere tells us
+            # nothing about registration of the containing array.
+            for actual in call.actuals:
+                address = get_actual_value(actual)
+                if (
+                    kind_of(address)
+                    in {
+                        "Part_Ref",
+                        "Function_Reference",
+                        "Intrinsic_Function_Reference",
+                    }
+                    and str(get_designator(address)).lower() == "c_loc"
+                ):
+                    value = find_sole_actual(get_argument_list(address), "x")
+                    if value is not None:
+                        self.require(scopes, value, node)
         elif _registers_array(call, node, scopes):
             values = next(
                 (
@@ -1021,6 +1044,14 @@ class _Targets:
             )
             self.require(scopes, values, node)
             return
+
+        # A missing interface can rename even a keyword that happens to
+        # match a dummy in the implementation.
+        if any(
+            callee.unknown_interface for callee in call.callees.routines
+        ) and any(get_keyword(actual) for actual in call.actuals):
+            for actual in call.actuals:
+                self.require(scopes, actual, node)
 
         matches, overloaded = self.match_implementations(scopes, node, call)
         for target, arguments in matches:
@@ -1211,6 +1242,15 @@ def _read_targets(
     targets.read_initial_constructors()
     for scopes in model.scopes.values():
         targets.read_body(scopes)
+
+    # Interface bodies can evaluate specification expressions as well.
+    for lookup in targets.scopes.values():
+        body, *hosts = lookup.list_scopes()
+        if kind_of(body) in {"Subroutine_Body", "Function_Body"}:
+            interface = Routine(lookup.qualified, body, tuple(hosts))
+            targets.read_body(
+                Scopes(interface, Names(interface, model.modules))
+            )
 
     targets.connect_interfaces()
     return targets

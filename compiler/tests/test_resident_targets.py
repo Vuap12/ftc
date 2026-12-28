@@ -387,6 +387,45 @@ def test_external_definition_matches_explicit_interface_by_position(
     check_syntax(tmp_path, texts)
 
 
+@pytest.mark.parametrize("argument", ["y", "a=y"])
+def test_unprepared_interface_can_rename_external_argument(tmp_path, argument):
+    dependency = tmp_path / "api.f90"
+    dependency.write_text(
+        dedent("""\
+        module api
+        abstract interface
+        subroutine work_i(a)
+        integer,intent(in),target :: a(3)
+        end subroutine
+        end interface
+        end module
+        """)
+    )
+    module = dedent(f"""\
+        module m
+        use api, only: work_i
+        procedure(work_i) :: work
+        contains
+        subroutine run(y)
+        integer,intent(in)::y(3)
+        call work({argument})
+        end subroutine
+        end module
+        """)
+    work = dedent("""\
+        subroutine work(x)
+        integer,intent(in),target :: x(3)
+        !$fort observe(x)
+        end subroutine
+        """)
+    _, texts = prepare_sources(
+        tmp_path, {"m.f90": module, "work.f90": work}, ("m::run",)
+    )
+    assert "TARGET :: y(3)" in texts["m.f90"]
+    assert "resident%bind(x," in texts["work.f90"]
+    check_syntax(tmp_path, texts, dependencies=[dependency])
+
+
 def test_external_c_interface_cannot_take_required_target(tmp_path):
     with pytest.raises(
         ValueError, match=r"(?i)work\(x\).*TARGET.*outside\(a\).*BIND\(C\)"
@@ -656,6 +695,47 @@ def test_matching_routines_match_their_callback_interfaces(tmp_path):
         """).format(work=WORK)
     client = check_client(tmp_path, module)
     assert "TARGET :: b(3)" in client
+
+
+def test_address_of_pointer_component_does_not_bind_parent_array(tmp_path):
+    api = tmp_path / "api.f90"
+    api.write_text(
+        dedent("""\
+        module api
+        use iso_c_binding
+        type :: record
+        integer(c_int),pointer :: value
+        end type
+        contains
+        subroutine apply(cb)
+        interface
+        subroutine cb(a)
+        import record
+        type(record),intent(in) :: a(:)
+        end subroutine
+        end interface
+        end subroutine
+        end module
+        """)
+    )
+    module = dedent("""\
+        module m
+        use api
+        use iso_c_binding
+        contains
+        subroutine idle(x)
+        type(record),intent(in) :: x(:)
+        type(c_ptr) :: addr
+        addr=c_loc(x(1)%value)
+        end subroutine
+        subroutine choose()
+        call apply(idle)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::idle",))
+    assert "TARGET :: x" not in texts["m.f90"]
+    check_syntax(tmp_path, texts, dependencies=[api])
 
 
 def test_defined_operations_forward_arrays_by_position(tmp_path):
@@ -1520,8 +1600,12 @@ def test_equivalent_type_definitions_keep_matching_overload(
     check_syntax(tmp_path, texts)
 
 
-@pytest.mark.parametrize("label", ["''", "'different'", "trim(' ')"])
-def test_empty_c_label_excludes_unrelated_module_routine(tmp_path, label):
+@pytest.mark.parametrize(
+    "label", ["''", "'different'", "trim(' ')", "'work_c'"]
+)
+def test_c_label_selects_implementation_by_binding_name(tmp_path, label):
+    matches = label == "'work_c'"
+    binding = label if matches else "''"
     module = dedent(f"""\
         module m
         interface
@@ -1530,7 +1614,7 @@ def test_empty_c_label_excludes_unrelated_module_routine(tmp_path, label):
         end subroutine
         end interface
         contains
-        subroutine work(x) bind(c,name='')
+        subroutine work(x) bind(c,name={binding})
         integer,intent(in)::x(3)
         !$fort observe(x)
         end subroutine
@@ -1540,11 +1624,18 @@ def test_empty_c_label_excludes_unrelated_module_routine(tmp_path, label):
         end subroutine
         end module
         """)
-    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    sources = {"m.f90": module}
+    if matches:
+        sources["ext.f90"] = dedent("""\
+            subroutine alias(x)
+            integer,intent(in)::x(3)
+            end subroutine
+            """)
+    _, texts = prepare_sources(tmp_path, sources, ("m::work",))
     text = texts["m.f90"]
     assert "TARGET :: x(3)" in text
-    assert "TARGET :: a(3)" not in text
-    assert "TARGET :: y(3)" not in text
+    assert ("TARGET :: a(3)" in text) == matches
+    assert ("TARGET :: y(3)" in text) == matches
     check_syntax(tmp_path, texts)
 
 
@@ -1584,7 +1675,17 @@ def test_unprepared_import_can_supply_explicit_interface(tmp_path, imports):
 
 @pytest.mark.parametrize(
     "shape",
-    ["integer :: arr(size_expr(quiet))", "dimension arr(size_expr(quiet))"],
+    [
+        "integer :: arr(size_expr(quiet))",
+        "dimension arr(size_expr(quiet))",
+        dedent("""\
+            interface
+            subroutine sub(arr)
+            import size_expr,quiet
+            integer :: arr(size_expr(quiet))
+            end subroutine
+            end interface"""),
+    ],
 )
 def test_specification_expression_matches_callback(tmp_path, shape):
     module = dedent("""\

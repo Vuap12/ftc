@@ -2866,9 +2866,14 @@ def _resolve_declared(
     ):
         return Callees(unresolved=f"calls {name}, which no source defines")
 
-    resolved = _resolve_external(name, routines) or _resolve_interface(
-        name, body, routines, lookup.enter(node)
-    )
+    # A binding label takes priority over an unrelated external that
+    # happens to share the local Fortran name.
+    header = find_header(body) if body is not None else None
+    if (header is None or get_header_binding(header) is None) and (
+        resolved := _resolve_external(name, routines)
+    ):
+        return _with_interface(name, body, resolved, routines)
+    resolved = _resolve_interface(name, body, routines, lookup.enter(node))
     return _with_interface(name, body, resolved, routines)
 
 
