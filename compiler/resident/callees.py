@@ -34,6 +34,7 @@ from compiler.frontend.syntax import (
     declares_routine_pointers,
     find_header,
     find_part,
+    find_result_type_spec,
     get_actual_value,
     get_argument_list,
     get_assignment_target,
@@ -45,7 +46,6 @@ from compiler.frontend.syntax import (
     get_extended_type,
     get_generic_name,
     get_header_binding,
-    get_header_prefix,
     get_initial_target,
     get_keyword,
     get_literal_kind,
@@ -1322,16 +1322,8 @@ def _may_have_implicit_objects(chain: Iterable[Base]) -> bool:
 def _find_derived_result(node: Base) -> Base | None:
     """Find the **Type spec** of a derived function result in the Header."""
     header = find_part(node, "Function_Stmt")
-    if header is None:
-        return None
-    return next(
-        (
-            spec
-            for spec in list_children(get_header_prefix(header))
-            if kind_of(spec) == "Declaration_Type_Spec"
-        ),
-        None,
-    )
+    spec = None if header is None else find_result_type_spec(header)
+    return spec if kind_of(spec) == "Declaration_Type_Spec" else None
 
 
 def _list_finalized(

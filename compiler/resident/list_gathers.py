@@ -126,10 +126,10 @@ from compiler.frontend.syntax import (
     find_parent_of_kind,
     find_parent_past,
     find_part,
+    find_result_type_spec,
     get_assignment_target,
     get_construct_name,
     get_header_binding,
-    get_header_prefix,
     get_intrinsic_type_spec,
     get_label,
     get_module_name,
@@ -1424,10 +1424,7 @@ def _returns_derived(function: Base) -> bool:
     declaration of its result says.
     """
     header = read_header(function)
-    if any(
-        kind_of(item) == "Declaration_Type_Spec"
-        for item in list_children(get_header_prefix(header))
-    ):
+    if kind_of(find_result_type_spec(header)) == "Declaration_Type_Spec":
         return True
 
     declaration = read_declarations(function).get(get_result_name(header))
