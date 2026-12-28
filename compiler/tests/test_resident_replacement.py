@@ -550,7 +550,7 @@ class Assignment(NamedTuple):
 )
 @pytest.mark.parametrize("explicit_call", [False, True])
 @pytest.mark.parametrize(
-    ("target", "arrow"),
+    ("target", "binding_arrow"),
     [
         ("obj", None),
         ("obj", " => "),
@@ -558,12 +558,17 @@ class Assignment(NamedTuple):
     ],
 )
 def test_defined_assignment_leaves_access_to_callee(
-    tmp_path, case, explicit_call, target, arrow
+    tmp_path, case, explicit_call, target, binding_arrow
 ):
     statement = write_assignment(target, case.rhs, explicit_call)
-    interface = "" if arrow else write_assignment_interface("add_to")
-    bindings = write_assignment_bindings(arrow) if arrow else ""
-    left = "class(holder)" if arrow else "type(holder)"
+    if binding_arrow is None:
+        interface = write_assignment_interface("add_to")
+        bindings = ""
+        left = "type(holder)"
+    else:
+        interface = ""
+        bindings = write_assignment_bindings(binding_arrow)
+        left = "class(holder)"
     add_to = dedent(f"""\
         {write_add_to(left, case.dtype, case.value)}
         elemental function make(k) result(res)
@@ -1247,25 +1252,8 @@ def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
     check_access_in_add_to(host, take("l%c"), "r(1)")
 
 
-@pytest.mark.parametrize(
-    "rhs",
-    [
-        "values(:)",
-        "values(idx)",
-        "values([1, 2])",
-        "values(3 - idx)",
-        "values(abs(idx))",
-        "values(pack(idx, idx > 0))",
-        "values(indices())",
-        "merge(other, other, idx > 0)",
-        "merge(values, values, n > 1)",
-        "merge(mask=n > 1, fsource=values, tsource=values)",
-    ],
-)
-@pytest.mark.parametrize("explicit_call", [False, True])
-def test_array_expression_selects_defined_assignment(
-    tmp_path, rhs, explicit_call
-):
+def prepare_array_assignment(tmp_path, statement):
+    """Prepare a scalar object with assignment from a vector of objects."""
     extra = dedent(f"""\
         type(holder) :: values(2)
         integer :: idx(2) = [1, 2]
@@ -1276,10 +1264,66 @@ def test_array_expression_selects_defined_assignment(
           integer :: res(2)
           res = [1, 2]
         end function""")
-    statement = write_assignment("obj", rhs, explicit_call)
-    host = extract_host_code(
+    return extract_host_code(
         prepare_step(
             tmp_path, statement, array="obj%c", extra=extra, routines=routine
         )
     )
+
+
+@pytest.mark.parametrize(
+    "rhs",
+    [
+        "values(:)",
+        "values(idx)",
+        "values([1, 2])",
+        "values(3 - idx)",
+        "values(abs(idx))",
+        "values(pack(idx, idx > 0))",
+        "values(shape(idx))",
+        "values(lbound(idx))",
+        "values(ubound(idx, kind=4))",
+        "values(reshape(idx, [2]))",
+        "values(cshift(idx, 1))",
+        "values(transfer(idx, idx))",
+        "values(transfer(idx, 1, size=2))",
+        "merge(other, other, idx == [1, 2])",
+        "values(indices())",
+        "merge(other, other, idx > 0)",
+        "merge(values, values, n > 1)",
+        "merge(mask=n > 1, fsource=values, tsource=values)",
+    ],
+)
+@pytest.mark.parametrize("explicit_call", [False, True])
+def test_array_expression_selects_defined_assignment(
+    tmp_path, rhs, explicit_call
+):
+    statement = write_assignment("obj", rhs, explicit_call)
+    host = prepare_array_assignment(tmp_path, statement)
     check_access_in_add_to(host, "callresident%publish()", "r(1)%c")
+
+
+@pytest.mark.parametrize(
+    "index", ["size(idx)", "lbound(idx, dim=1)", "ubound(idx,1)"]
+)
+def test_scalar_subscript_keeps_intrinsic_assignment(tmp_path, index):
+    statement = f"obj = values({index})"
+    host = prepare_array_assignment(tmp_path, statement)
+    caller = host.split("subroutineadd_to(l,r)")[0]
+    check_access_before(caller, statement, "obj%c", take)
+
+
+@pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
+def test_condition_reads_through_associate_name(tmp_path, array, action):
+    statement = dedent(f"""\
+        if (alias(1) > 3) {action}
+        end associate""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            statement,
+            array=array,
+            before_loop=f"associate(alias => {array})",
+        )
+    )
+    check_access_before(host, "(1)>3)", array, take)

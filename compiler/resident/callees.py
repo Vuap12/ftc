@@ -59,6 +59,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_children,
+    list_constructor_values,
     list_declared_names,
     list_entity_names,
     list_operands,
@@ -219,6 +220,21 @@ _LITERAL_CATEGORIES = {
     "Logical_Literal_Constant": _Category.LOGICAL,
     "Char_Literal_Constant": _Category.CHARACTER,
 }
+
+# These transformational functions and inquiries always return arrays.
+_ARRAY_RESULTS = frozenset(
+    {
+        "cshift",
+        "eoshift",
+        "pack",
+        "reshape",
+        "shape",
+        "spread",
+        "transpose",
+        "unpack",
+    }
+)
+
 
 # The intrinsic functions whose result is a scalar of one category, by
 # their names: ``size(a, 2)`` is a scalar INTEGER.
@@ -1782,17 +1798,28 @@ def excludes_scalar_object(
         typed = _read_operand_type(argument, argument, scopes)
         if typed is not None:
             return typed.rank > 0
-        if kind_of(argument) == "Intrinsic_Function_Reference":
-            name = str(get_designator(argument)).lower()
-            if means_intrinsic(name, argument, scopes):
-                return name == "pack" or (
-                    name in ELEMENTAL
-                    and any(
-                        has_array_rank(get_actual_value(item))
-                        for item in list_actual_arguments(argument)
-                    )
+        if kind_of(argument) != "Intrinsic_Function_Reference":
+            return is_array(argument)
+
+        name = get_reference_name(argument)
+        if not means_intrinsic(name, argument, scopes):
+            return is_array(argument)
+        if name in _ARRAY_RESULTS:
+            return True
+        if name in {"lbound", "ubound"}:
+            return not scopes.is_scalar(argument, argument)
+
+        actuals = list_actual_arguments(argument)
+        if name == "transfer":
+            return any(
+                dummy == "size" or dummy == "mold" and has_array_rank(value)
+                for value, dummy in pair_actuals(
+                    ("source", "mold", "size"), actuals
                 )
-        return is_array(argument)
+            )
+        return name in ELEMENTAL and any(
+            has_array_rank(get_actual_value(item)) for item in actuals
+        )
 
     value = unwrap_parentheses(operand)
     if kind_of(value) == "Array_Constructor":
@@ -1851,6 +1878,20 @@ def _read_operand_type(
         return _read_operation_type(operand, at, scopes)
     if kind == "Intrinsic_Function_Reference":
         return _read_intrinsic_result(operand, at, scopes)
+    if kind == "Array_Constructor":
+        # A list of literals of one category gives a vector of that category.
+        # Other constructors can contain a type spec or an implied DO.
+        values = list_constructor_values(operand)
+        if values and all(
+            kind_of(item) in _LITERAL_CATEGORIES for item in values
+        ):
+            first = _read_operand_type(values[0], at, scopes)
+            if first and all(
+                _read_operand_type(item, at, scopes) == first
+                for item in values[1:]
+            ):
+                return first._replace(rank=1)
+        return None
     if kind in _LITERAL_CATEGORIES:
         if kind == "Char_Literal_Constant" and get_literal_kind(operand):
             return None

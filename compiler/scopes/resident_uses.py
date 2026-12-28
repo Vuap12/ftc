@@ -204,9 +204,15 @@ def build_statement_form(
     if form["kind"] == "If_Stmt":
         condition, action = nodes[0].items[0], nodes[0].items[1]
 
-        # USE can give the same array two names in one statement.
-        # Include the action spelling when the condition uses an alias.
-        names = {str(name).lower() for name in walk(condition, Name)}
+        # USE and ASSOCIATE can give one array several names.
+        # Include the selector and action spellings of a condition's alias.
+        names: set[str] = set()
+        for name in walk(condition, Name):
+            names.add(str(name).lower())
+            stand_in = find_stand_in(facts.analysis, routine, name)
+            if stand_in is not None:
+                names.add(str(find_leading_name(stand_in.reference)).lower())
+
         scope = find_source_scope(facts.analysis, condition, routine.scope)
         roots = {
             binding.root
