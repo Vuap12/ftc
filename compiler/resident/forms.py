@@ -254,12 +254,18 @@ def read_form(node: Base, strict: bool = False) -> Form:
 
 def counts_by_one(loop: Loop, scopes: Scopes) -> bool:
     """Tell whether a counted loop has an omitted or constant step of one."""
+    return evaluate_step(loop, scopes) == 1
+
+
+def evaluate_step(loop: Loop, scopes: Scopes) -> int | None:
+    """Return a known loop step, including the default step of one."""
     if loop.counter is None:
-        return False
+        return None
 
     return (
-        loop.step is None
-        or evaluate_integer_constant(loop.step, loop, scopes) == 1
+        1
+        if loop.step is None
+        else evaluate_integer_constant(loop.step, loop, scopes)
     )
 
 
@@ -288,7 +294,7 @@ def evaluate_integer_constant(
         ):
             return None
 
-        kinds = KindScope()
+        kinds = KindScope(integer_literal=True)
         for name in set(list_names_in(expression)):
             origin = (
                 resolver.find_visible_declaration(chain, name)
@@ -303,8 +309,10 @@ def evaluate_integer_constant(
             if key in active:
                 return None
 
-            declaring = KindScope(find_part(node, "Specification_Part"))
-            value = declaring.values.get(origin.name)
+            declaring = KindScope(
+                find_part(node, "Specification_Part"), integer_literal=True
+            )
+            value = declaring.find_integer_initializer(origin.name)
             if isinstance(value, Base):
                 outer = (
                     (node,)

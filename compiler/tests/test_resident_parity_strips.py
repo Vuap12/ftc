@@ -12,12 +12,16 @@ from compiler.tests.resident_application_support import (
     prepare_sources,
     read_execution_plans,
     run_before_and_after,
+    run_fortran_program,
 )
 from compiler.tests.source_paths import RESIDENT
 from compiler.tests.test_resident_cache_forms import serialize
 
 ROUTINES = ("m::sweep",)
 SWEEP = (RESIDENT / "cache_forms/sweep.f90").read_text()
+WITH_TWO = SWEEP.replace(
+    "integer :: n", "integer, parameter :: two = 2\n  integer :: n"
+)
 DRIVER = RESIDENT / "cache_forms/check_sweep.f90"
 START = "bi+mod(bi+j+k-1,2)"
 VALUE = "2d0 * u(i,j,k)"
@@ -41,7 +45,7 @@ def test_prepare_one_entry_for_each_sweep(tmp_path, value, combined):
     ]
     assert "do k = 1, n  !$fort private(i, j, k, p) collapse(3)" in text
     assert "do j = 1, n" in text
-    assert "do i = 1+mod(j+k,2), n, 2" in text
+    assert "do i = 1+mod(1+j+k-1,2), n, 2" in text
 
     project, texts = prepare_sources(tmp_path, {"m.f90": source}, ROUTINES)
     (plan,) = read_execution_plans(project)
@@ -59,30 +63,24 @@ def test_prepare_one_entry_for_each_sweep(tmp_path, value, combined):
 
 @pytest.mark.parametrize("step", ["1+1", "two"])
 def test_join_equivalent_integer_expressions(step):
-    source = SWEEP.replace(
-        "integer :: n", "integer, parameter :: two = 2\n  integer :: n"
-    )
-    source = source.replace(START, "mod((k+j)+bi-1,two) + bi").replace(
+    source = WITH_TWO.replace(START, "mod((k+j)+bi-1,two) + bi").replace(
         "n), 2", f"n), {step}"
     )
     text, records = join_strips(serialize(source), ROUTINES)
     assert len(records) == 1
-    assert "do i = 1+mod(j+k,2), n, 2" in text
+    assert "do i = 1+mod((k+j)+1-1,two), n, 2" in text
 
 
 @pytest.mark.parametrize("width", ["3", "two"])
 def test_constant_width_needs_no_guard(width):
-    source = SWEEP.replace(
-        "integer :: n", "integer, parameter :: two = 2\n  integer :: n"
-    )
     source = (
-        source.replace("bi = 1", "bi = 2")
+        WITH_TWO.replace("bi = 1", "bi = 2")
         .replace("n, tn\n", f"n, {width}\n")
         .replace("+tn-", f"+{width}-")
     )
     text, records = join_strips(serialize(source), ROUTINES)
     assert len(records) == 1
-    assert "do i = 2+mod(j+k+1,2), n, 2" in text
+    assert "do i = 2+mod(2+j+k-1,2), n, 2" in text
     assert ">= 1" not in text
 
 
@@ -100,6 +98,7 @@ def test_constant_width_needs_no_guard(width):
         (START, "bi+mod(j+k,2)"),
         ("integer :: n", "integer, external :: mod\n  integer :: n"),
         ("integer :: n", "integer :: mod(100,2)\n  integer :: n"),
+        ("integer :: n", "integer :: min(100,100)\n  integer :: n"),
         ("j+k-1", "bj+j"),
         ("j+k-1", "n"),
         ("j+k-1", "k-j"),
@@ -187,7 +186,74 @@ def test_named_constants_bound_dividend_at_zero():
         "integer :: n",
         "integer, parameter :: one = 1, three = 3\n  integer :: n",
     )
-    source = source.replace("bi = 1", "bi = one").replace("j+k-1", "j+k-three")
+    source = source.replace("= 1, n, tn", "= one, n, tn").replace(
+        "j+k-1", "j+k-three"
+    )
     text, records = join_strips(serialize(source), ROUTINES)
     assert len(records) == 1
-    assert "do i = 1+mod(j+k-2,2), n, 2" in text
+    assert "do i = 1+mod(1+j+k-three,2), n, 2" in text
+
+
+@pytest.mark.parametrize("arguments", ["a=bi+j+k-1,p=2", "p=2,a=bi+j+k-1"])
+def test_match_mod_arguments_by_keyword(arguments):
+    source = SWEEP.replace("bi+j+k-1,2", arguments)
+    _, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            SWEEP.replace("bi+j+k-1,2", "bi+j+k+2147483647_8,2_8"),
+            id="wide-literal",
+        ),
+        pytest.param(
+            SWEEP.replace("bi+j+k-1,2", "bi+(2147483647-10*j),2")
+            .replace("bj = 1, n", "bj = 1, 6")
+            .replace("bj+tn-1,n", "bj+tn-1,6"),
+            id="grouped-sum",
+        ),
+        pytest.param(
+            SWEEP.replace("i, j, k, bi", "i, bi")
+            .replace("integer :: t(", "integer(8) :: j, k\n  integer :: t(")
+            .replace("-1,2)", "-1,2_8)"),
+            id="wide-points",
+        ),
+        pytest.param(
+            SWEEP.replace("k, bi, bj", "k, bj")
+            .replace("integer :: t(", "integer(8) :: bi\n  integer :: t(")
+            .replace("-1,2)", "-1,2_8)")
+            .replace("bi = 1, n", "bi = 1, int(n,8)")
+            .replace("bi+tn-1,n", "bi+tn-1,int(n,8)"),
+            id="wide-strip",
+        ),
+    ],
+)
+def test_preserve_arithmetic_in_mod(tmp_path, source):
+    text, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+    outputs = [
+        run_fortran_program(
+            tmp_path / name, [program], ["-std=f2018"], main=DRIVER
+        )
+        for name, program in (("tiled", source), ("joined", text))
+    ]
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize(
+    ("declarations", "two"),
+    [
+        ("integer :: two\n  parameter(two = 2)", "two"),
+        ("integer(4), parameter :: two = 2", "two"),
+        ("integer :: unused", "1_4+1_4"),
+    ],
+)
+def test_step_and_divisor_share_constant_rules(declarations, two):
+    source = SWEEP.replace("integer :: n", f"{declarations}\n  integer :: n")
+    source = source.replace("-1,2)", f"-1,{two})").replace(
+        "n), 2", f"n), {two}"
+    )
+    _, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1

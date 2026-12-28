@@ -47,7 +47,7 @@ dividend, joining preserves that colour even across odd strip widths:
 
 becomes, for strips starting at one,
 
-    do i = 1+mod(j+k,2), n, 2
+    do i = 1+mod(1+j+k-1,2), n, 2
 
 A strip width that is no positive constant is checked first, since no strip
 runs with a width below one.
@@ -67,6 +67,7 @@ from typing import NamedTuple, NotRequired, TypedDict
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.arguments import map_actual_arguments
 from compiler.frontend.syntax import (
     DoCounter,
     find_do_counter,
@@ -120,6 +121,7 @@ from .forms import (
     are_equal,
     counts_by_one,
     evaluate_integer_constant,
+    evaluate_step,
     is_never_above,
     make_choice,
     parse_expression,
@@ -1029,6 +1031,29 @@ class _StripNest(NamedTuple):
     condition: str
 
 
+def _read_integer_counter(name: str, loop: Loop, scopes: Scopes) -> str:
+    """Require an integer counter and return its normalized type spec."""
+    found = scopes.find(name, loop.statement)
+    if isinstance(found, Named) and found.type_spec:
+        spec = normalize(found.type_spec)
+        if spec.startswith("integer"):
+            return spec
+
+    raise Unchanged("the colour requires integer counters")
+
+
+def _write_first_strip(first: int, spec: str) -> str:
+    """Write the first value with the kind of the strip counter it replaces."""
+    if spec == "integer":
+        return str(first)
+
+    kind = re.fullmatch(r"integer\((?:kind=)?(\d+)\)", spec)
+    if not kind:
+        raise Unchanged("unknown strip counter kind")
+
+    return f"{first}_{kind[1]}"
+
+
 def _join_parity_start(
     loop: Loop,
     strip: _Strip,
@@ -1044,7 +1069,16 @@ def _join_parity_start(
     ):
         raise Unchanged("the offset must be intrinsic MOD")
 
-    dividend, divisor = list_actual_arguments(reference)
+    if not means_intrinsic("min", loop.statement, scopes):
+        raise Unchanged("the strip must be clipped by intrinsic MIN")
+
+    arguments = map_actual_arguments(
+        ("a", "p"), list_actual_arguments(reference)
+    )
+    if not arguments or len(arguments) != 2:
+        raise Unchanged("MOD requires a dividend and divisor")
+
+    dividend, divisor = arguments["a"], arguments["p"]
     if evaluate_integer_constant(divisor, loop, scopes) != 2:
         raise Unchanged("MOD must have divisor two")
 
@@ -1061,36 +1095,40 @@ def _join_parity_start(
     if first is None:
         raise Unchanged("the first strip has no known start")
 
-    values = {strip.variable: Form(constant=first)}
-    for node in walk(dividend, Fortran2003.Name):
-        name = normalize(node)
-        if name != strip.variable and name not in outer:
-            value = evaluate_integer_constant(node, loop, scopes)
-            if value is None:
-                raise Unchanged("the colour may change across strips")
-
-            values[name] = Form(constant=value)
+    # Bound each enclosing point at the end that minimizes its contribution.
+    # A negative dividend can start the loop before the strip.
+    minimum = form.constant + first
+    names = {normalize(node): node for node in walk(dividend, Fortran2003.Name)}
+    for name, node in names.items():
+        if name == strip.variable:
             continue
 
-        found = scopes.find(name, loop.statement)
-        if not isinstance(found, Named) or not normalize(
-            found.type_spec or ""
-        ).startswith("integer"):
-            raise Unchanged("the colour requires integer counters")
+        factor = form.terms.get(name, 0)
+        if name in outer:
+            _read_integer_counter(name, loop, scopes)
+            enclosing = outer[name].loop
+            counter = _require_counter(enclosing)
+            bound = counter.lower if factor > 0 else counter.upper
+            value = evaluate_integer_constant(bound, enclosing, scopes)
+        else:
+            value = evaluate_integer_constant(node, loop, scopes)
 
-    # Fortran MOD can start before the strip for a negative dividend.
-    # Bound each outer point at the end that minimizes its contribution.
-    joined = form.substitute(values)
-    minimum = joined.substitute(
-        {
-            name: pair.lower if joined.terms.get(name, 0) > 0 else pair.upper
-            for name, pair in outer.items()
-        }
-    )
-    if not is_never_above(Form(), minimum):
+        if value is None:
+            raise Unchanged("the colour has no known lower bound")
+
+        minimum += factor * value
+
+    if minimum < 0:
         raise Unchanged("the MOD dividend may be negative")
 
-    return f"{first}+mod({joined.write_expression()},2)"
+    # Preserve the grouping and kinds of the original arithmetic. Collecting
+    # constants can overflow a literal even when the source never overflows.
+    spec = _read_integer_counter(strip.variable, loop, scopes)
+    literal = _write_first_strip(first, spec)
+    replacement = f"({literal})" if first < 0 else literal
+    pattern = _build_name_pattern([strip.variable])
+    joined = pattern.sub(replacement, normalize(dividend))
+    return f"{literal}+mod({joined},{normalize(divisor)})"
 
 
 def _find_strips(
@@ -1144,11 +1182,7 @@ def _find_strips(
 
         loop = Loop(node)
         counter = _require_counter(loop)
-        step = (
-            1
-            if counter.step is None
-            else evaluate_integer_constant(counter.step, loop, scopes)
-        )
+        step = evaluate_step(loop, scopes)
         start = unwrap_parentheses(counter.lower)
         offset = None
         if (
@@ -1192,9 +1226,7 @@ def _find_strips(
 
     conditions = []
     for strip in strips:
-        step = strip.loop.step
-        assert step is not None
-        width = evaluate_integer_constant(step, strip.loop, scopes)
+        width = evaluate_step(strip.loop, scopes)
         if width is None or width < 1:
             conditions.append(f"{strip.step.write_expression()} >= 1")
 
@@ -1410,7 +1442,7 @@ def join_strips(
 
     For a red-black sweep the same strips turn
     ``do i = bi+mod(bi+j+k-1,2), min(bi+strip-1,n), 2`` into
-    ``do i = 1+mod(j+k,2), n, 2`` when the enclosing points ``j`` and
+    ``do i = 1+mod(1+j+k-1,2), n, 2`` when the enclosing points ``j`` and
     ``k`` start at one. A possibly negative dividend keeps the strips.
     """
     rewrite = Rewrite.begin(text, routines, PRIVATE_MARKER)
