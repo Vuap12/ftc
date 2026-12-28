@@ -56,8 +56,8 @@ from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import map_actual_arguments
-from compiler.frontend.resolver import list_whole_uses
 from compiler.frontend.syntax import (
+    find_parent_past,
     get_assignment_target,
     get_literal_kind,
     get_reference_name,
@@ -69,6 +69,7 @@ from compiler.frontend.syntax import (
     walk_nodes,
     walk_parent_pairs,
 )
+from compiler.frontend.uses import read_use_statement
 from compiler.resident.editing import (
     CHARACTER_LITERAL,
     INDENT,
@@ -88,12 +89,12 @@ from compiler.resident.routines import (
     Rewrite,
     RoutinePatterns,
     collapse_blanks,
-    list_names_in,
     list_referenced_names,
     normalize,
     read_line_span,
 )
 from compiler.scopes.resident_syntax import (
+    INQUIRIES,
     MANY_ASSIGNING,
     collect_other_names,
     is_whole_axis,
@@ -1668,19 +1669,37 @@ def _list_section_numbers(source_names: Iterable[str]) -> set[int]:
     }
 
 
-def _check_combined_assignment(statement: Base, names: Names) -> None:
+def _check_combined_assignment(
+    statement: Base, assignment: Base, names: Names
+) -> None:
     """
     Check the names and bounds of a section assignment with reductions.
 
     A loop can drop a bound, as in b(1:m) assigned to a(1:n). Check m even
     when only n will appear in the loop. A literal like 1_wp also names wp.
     """
-    # The position of a source element can depend on the target's lower
-    # bound. In a(sum(a(:)):n) = b(:) + sum(b), it would change with a.
-    target = get_assignment_target(statement)
-    name = get_reference_name(target)
-    if name in list_names_in(list_subscripts(target)):
-        raise Unchanged(f"it reads {name} in its own subscripts")
+    # The loop can reevaluate subscripts on either side after a write.
+    # Check what remains after replacing reductions with scalars.
+    name = get_reference_name(get_assignment_target(assignment))
+    excluded = collect_other_names(assignment)
+    for reference in walk(assignment, Fortran2003.Part_Ref):
+        for node in walk(list_subscripts(reference), Fortran2003.Name):
+            if id(node) in excluded or str(node).lower() != name:
+                continue
+
+            holder = find_parent_past(
+                node, {"Actual_Arg_Spec", "Actual_Arg_Spec_List"}
+            )
+            if (
+                holder is not None
+                and kind_of(holder) == "Intrinsic_Function_Reference"
+                and get_reference_name(holder) in INQUIRIES
+            ):
+                continue
+
+            raise Unchanged(
+                f"it reads {name} in a subscript while assigning to it"
+            )
 
     other = collect_other_names(statement)
     for node in walk_nodes(statement):
@@ -1688,7 +1707,11 @@ def _check_combined_assignment(statement: Base, names: Names) -> None:
             names.read_rank(str(node))
 
         kind = get_literal_kind(node)
-        if kind is not None and not kind.isdigit():
+        if (
+            kind is not None
+            and not kind.isdigit()
+            and names.find_kind_source(kind.lower(), names.chain) is None
+        ):
             names.read_rank(kind)
 
 
@@ -1787,7 +1810,7 @@ def _write_section_statement(
     ]
     if partial and _runs_long(partial, names):
         if reductions:
-            _check_combined_assignment(statement, names)
+            _check_combined_assignment(statement, assignment, names)
 
         skip_reserved()
         try:
@@ -1915,16 +1938,21 @@ def lower_section_operations(
     records: list[SectionOperationRecord] = []
     numbers = Numbered(Prefix.SECTION_LOOP)
     modules = Modules.read(text, sources)
+
+    # A reduction declaration can copy a kind from the routine's host.
+    # A USE without ONLY, even inside a BLOCK, can bring additional names.
+    reserved = _list_section_numbers(list_referenced_names(rewrite.tree))
+    for node in walk(rewrite.tree, Fortran2003.Use_Stmt):
+        used = read_use_statement(node)
+        if not used.only:
+            reserved.update(
+                _list_section_numbers(
+                    modules.resolver.list_offered(used.module)
+                )
+            )
+
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
-
-        # A USE without ONLY can bring names absent from the source text.
-        reserved = _list_section_numbers(list_referenced_names(scope.node))
-        imports = modules.resolver.find_scope_names(scope.node).imports
-        for module in list_whole_uses(imports):
-            reserved.update(
-                _list_section_numbers(modules.resolver.list_offered(module))
-            )
 
         # The statements outside every nest, by their ids.
         # Those in WHERE and FORALL constructs are kept apart.

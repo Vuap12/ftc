@@ -1,5 +1,5 @@
 program main
-  use columns
+  use columns, only: step
   implicit none
   integer :: a(3,3), b(3,3), i
 
