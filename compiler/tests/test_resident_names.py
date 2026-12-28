@@ -376,27 +376,6 @@ def test_array_is_allocatable_as_declaration_says():
         names.is_allocatable("c")
 
 
-@pytest.mark.parametrize(
-    ("statement", "targets"),
-    [("target :: w(n)", {"w"}), ("TaRgEt :: W(2*n+1), T", {"w", "t"})],
-)
-def test_target_applies_only_to_listed_variables(statement, targets):
-    source = dedent(f"""\
-        module host
-        contains
-        subroutine s(w, n)
-        integer :: n
-        real :: w, t
-        {statement}
-        end subroutine
-        end module
-        """)
-    names = _read_names(source, "host::s", [])
-    assert {
-        name for name in ("w", "n", "t") if names.locate(name) is None
-    } == targets
-
-
 def test_only_shape_and_storage_statements_change_known_declarations():
     source = dedent("""\
         module host

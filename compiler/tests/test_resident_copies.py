@@ -311,16 +311,21 @@ def declare_middle_argument(declaration):
     "declaration",
     [
         "real(8), target :: y(:,:)",
-        "real(8) :: y(:,:)\nTaRgEt :: y",
+        dedent("""\
+            real(8) :: y(:,:), w
+            TaRgEt :: w(4), Y"""),
         "real(8), pointer :: y(:,:)",
-        "real(8) :: y(:,:)\nPoInTeR :: y",
+        dedent("""\
+            real(8) :: y(:,:)
+            PoInTeR :: y"""),
     ],
 )
 def test_target_or_pointer_allows_contiguity_test(tmp_path, declaration):
     work = declare_middle_argument(declaration)
-    result, text = prepare_work(
-        tmp_path, "shared => a\n  call middle(shared)", work=work
-    )
+    calls = dedent("""\
+        shared => a
+        call middle(shared)""")
+    result, text = prepare_work(tmp_path, calls, work=work)
     middle = read_routine_text(text, "middle")
     assert "is_contiguous(y)" in middle
     assert "fort_contig1 => y" in middle

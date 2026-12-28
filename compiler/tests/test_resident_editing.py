@@ -367,6 +367,27 @@ def test_parent_found_past_kinds():
     assert find_parent_past(tree, ()) is None
 
 
+@pytest.mark.parametrize(
+    ("statement", "targets"),
+    [("target :: w(n)", {"w"}), ("TaRgEt :: W(2*n+1), T", {"w", "t"})],
+)
+def test_target_applies_only_to_listed_variables(statement, targets):
+    source = dedent(f"""\
+        subroutine s(w, n)
+        integer :: n
+        real :: w, t
+        {statement}
+        end subroutine
+        """)
+    given = read_separate_attributes(
+        walk(parse_fortran_once(source)), {"Target_Stmt", "Pointer_Stmt"}
+    )
+    assert set(given) == targets
+    assert given["w"]["Target_Stmt"] is not None
+    if "t" in targets:
+        assert given["t"] == {"Target_Stmt": None}
+
+
 def test_separate_statements_give_bounds_only_to_listed_entities():
     source = dedent("""\
         subroutine s(n)
