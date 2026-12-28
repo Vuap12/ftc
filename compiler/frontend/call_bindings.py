@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 from fparser.two.utils import Base
 
 from compiler.frontend.arguments import (
+    AssignmentReceiver,
     MisplacedArgument,
     map_actual_arguments,
     match_actuals_to_dummies,
@@ -754,6 +755,7 @@ def matches_assignment(
     analysis: SourceEffects,
     callee: Routine | None,
     operands: Sequence[OriginalActualType | None],
+    receiver: AssignmentReceiver | None,
 ) -> bool | None:
     """Match both operands, leaving uncertain overloads undecided."""
     if callee is None or len(callee.arguments) != 2:
@@ -774,16 +776,26 @@ def matches_assignment(
         if actual.rank != expected.rank:
             return False
         if actual.schema is not None and expected.schema is not None:
+            # A child can introduce an assignment generic for a Routine
+            # inherited from its parent.
+            # The parent's objects still lack that generic.
+            owners = {
+                id(parent.node)
+                for parent in list_type_hierarchy(
+                    actual.schema, analysis.derived_types.resolve
+                )
+            }
+            if (
+                receiver is not None
+                and receiver.dummy == name
+                and receiver.owner not in owners
+            ):
+                return False
             if actual.schema.node is expected.schema.node:
                 continue
             if not dummy.dtype.startswith("class"):
                 return False
-            if not any(
-                parent.node is expected.schema.node
-                for parent in list_type_hierarchy(
-                    actual.schema, analysis.derived_types.resolve
-                )
-            ):
+            if id(expected.schema.node) not in owners:
                 return None
         elif actual.dtype != expected.dtype:
             return False

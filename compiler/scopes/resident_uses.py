@@ -777,13 +777,19 @@ class _ArrayUses:
             item: find_routine(self.analysis, item.routine)
             for item in found.routines
         }
-        matches = {
-            item: matches_assignment(self.analysis, routine, (left, right))
-            for item, routine in routines.items()
-        }
 
-        defined = True in matches.values()
-        uncertain = None in matches.values()
+        def matches(
+            item: Callee, rhs: OriginalActualType | None
+        ) -> bool | None:
+            """Check both operands against one assignment Routine."""
+            return matches_assignment(
+                self.analysis, routines[item], (left, rhs), item.assignment
+            )
+
+        applicable = {item: matches(item, right) for item in routines}
+
+        defined = True in applicable.values()
+        uncertain = None in applicable.values()
         if uncertain and not defined:
             # Intrinsic assignment to a scalar object needs a scalar of
             # the same type.
@@ -792,8 +798,7 @@ class _ArrayUses:
             value = unwrap_parentheses(get_assignment_value(site.node))
             scopes = self.facts.get_call_model().scopes[self.routine.qualified]
             defined = excludes_scalar_object(value, scopes) or any(
-                matches_assignment(self.analysis, routine, (left, left))
-                for routine in routines.values()
+                matches(item, left) for item in routines
             )
 
         if not defined:
@@ -819,7 +824,7 @@ class _ArrayUses:
 
         found = found._replace(
             routines=tuple(
-                item for item, match in matches.items() if match is not False
+                item for item, match in applicable.items() if match is not False
             )
         )
         return CallSite(

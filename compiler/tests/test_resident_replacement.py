@@ -1120,3 +1120,41 @@ def test_whole_object_uses_imported_name(
     host = prepare_imported_step(tmp_path, imports, array, statement)
     check_access_before(host, statement, array, access)
     assert f"({owner}%" not in host
+
+
+@pytest.mark.parametrize(
+    ("target", "access"), [("obj", release), ("ext", None)]
+)
+def test_assignment_generic_belongs_to_extension(tmp_path, target, access):
+    modules = dedent("""\
+        module extra
+          use data
+          type, extends(holder) :: extended
+          contains
+            generic :: assignment(=) => add_to
+          end type
+          type(extended) :: ext
+        end module""")
+    bindings = dedent("""\
+        contains
+        procedure :: add_to""")
+    routines = dedent(f"""\
+        contains
+        {write_add_to("class(holder)", "type(holder)")}
+        {ASSIGN_NUMBER}""")
+    statement = f"{target} = other"
+    array = f"{target}%c"
+    host = prepare_imported_step(
+        tmp_path,
+        "use extra" if target == "ext" else "use data",
+        array,
+        statement,
+        bindings=bindings,
+        interface=write_assignment_interface("assign_number"),
+        routines=routines,
+        modules=modules,
+    )
+    if access is None:
+        assert "resident%" not in host
+    else:
+        check_access_before(host, statement, array, access)

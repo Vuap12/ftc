@@ -21,6 +21,7 @@ from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import (
     Actual,
+    AssignmentReceiver,
     list_explicit_dummies,
     pair_actuals,
 )
@@ -477,6 +478,10 @@ class Callee(NamedTuple):
     # The implementation alone cannot tell which keywords are valid.
     unknown_interface: bool = False
 
+    # Both operands of a defined assignment are explicit.
+    # The receiver still determines which generic applies.
+    assignment: AssignmentReceiver | None = None
+
 
 def pair_call_arguments(
     dummies: Sequence[str], actuals: Iterable[Base], target: Callee | None
@@ -852,15 +857,20 @@ def read_source_routines(
     )
 
 
-def _join_operation_callees(found: Iterable[Callees]) -> Callees:
+def _bind_operation(
+    callees: Callees, *, assignment_owner: int | None = None
+) -> Callees:
     """Pass the operands of an operation by position, even for PASS."""
-    return join_callees(
-        callees._replace(
-            routines=tuple(
-                Callee(callee.routine) for callee in callees.routines
+    return callees._replace(
+        routines=tuple(
+            Callee(
+                callee.routine,
+                assignment=AssignmentReceiver(assignment_owner, callee.passed)
+                if assignment_owner is not None and callee.passed is not None
+                else None,
             )
+            for callee in callees.routines
         )
-        for callees in found
     )
 
 
@@ -869,6 +879,9 @@ class _AssignmentBinding(NamedTuple):
 
     # The declaring scope for a private assignment, None for a public one.
     scope: int | None
+
+    # Identity of the Derived_Type_Def declaring the generic.
+    owner: int
     name: str
 
 
@@ -895,6 +908,12 @@ def _read_derived_types(
     parents: dict[str, str | None] = {}
     overrides: dict[str, set[str]] = {}
     finalizes = False
+
+    def register(assignment: _AssignmentBinding, found: Callees) -> None:
+        """Keep the declaring type and visibility of the generic."""
+        type_assignments.setdefault(assignment.scope, []).append(
+            _bind_operation(found, assignment_owner=assignment.owner)
+        )
 
     for lookup in lookups:
         owner = lookup.list_scopes()[0]
@@ -941,7 +960,9 @@ def _read_derived_types(
                                 ) == "private"
                                 assignment_bindings.extend(
                                     _AssignmentBinding(
-                                        id(owner) if private else None, each
+                                        id(owner) if private else None,
+                                        id(item),
+                                        each,
                                     )
                                     for each in listed.bindings
                                 )
@@ -953,9 +974,7 @@ def _read_derived_types(
 
                 for assignment in assignment_bindings:
                     if assignment.name in specific_bindings:
-                        type_assignments.setdefault(
-                            assignment.scope, []
-                        ).append(specific_bindings[assignment.name])
+                        register(assignment, specific_bindings[assignment.name])
                     else:
                         inherited.append(assignment)
             elif kind == "Proc_Decl":
@@ -985,15 +1004,13 @@ def _read_derived_types(
     # For inherited and deferred bindings, keep all possible implementations.
     for assignment in inherited:
         if assignment.name in bindings:
-            type_assignments.setdefault(assignment.scope, []).append(
-                bindings[assignment.name]
-            )
+            register(assignment, bindings[assignment.name])
 
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
         if read_generic_specs(name):
             operators.setdefault(name, []).append(
-                _join_operation_callees(found)
+                _bind_operation(join_callees(found))
             )
         else:
             bindings[name] = join_callees(
@@ -1019,8 +1036,7 @@ def _read_derived_types(
             key: join_callees(group) for key, group in assignments.items()
         },
         type_assignments={
-            key: _join_operation_callees(group)
-            for key, group in type_assignments.items()
+            key: join_callees(group) for key, group in type_assignments.items()
         },
         defines_final=finalizes,
         # A polymorphic object of a type without FINAL may be of an
