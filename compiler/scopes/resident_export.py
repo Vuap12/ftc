@@ -574,13 +574,19 @@ class _RoutineScan:
         # A guard or loop bound may itself need the latest device values.
         # Keep even inquiries in their original scope, where a rank
         # associate may have the same name as a runtime import.
-        conditional = not uses.touches_assumed_rank
+        touches_assumed_rank = uses.touches_assumed_rank or any(
+            record.get("captures_assumed_rank") for record in records
+        )
         found: HostCode = {
             "arrays": list_touched_arrays(uses),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
-            **build_statement_form(nodes, conditional_access=conditional),
+            **build_statement_form(
+                nodes, conditional_access=not touches_assumed_rank
+            ),
         }
-        if conditional and (runs := self._write_runs_condition(nodes)):
+        if not touches_assumed_rank and (
+            runs := self._write_runs_condition(nodes)
+        ):
             found["runs"] = runs
 
         if reached:
@@ -598,7 +604,7 @@ class _RoutineScan:
         # Publish before host access here, where the array cannot be
         # requested by rank, even if the caller took it before the call.
         if (
-            uses.touches_assumed_rank
+            touches_assumed_rank
             or OPAQUE in uses.calls
             or through.changed
             or any(record["opaque"] for record in records)
@@ -838,6 +844,14 @@ class _SelectedRoutine(_RoutineScan):
             and is_over_parts_of_nests(self.facts, self.routine, nodes[0])
             and self.descend(nodes[0], outer)
         ):
+            return
+
+        # Check the original Nest before an attempt can take out a
+        # branch that names the rank associate.
+        try:
+            check_assumed_rank(self.analysis, self.routine, group.selected)
+        except CompilationError as error:
+            self._split_or_reject(group, error)
             return
 
         self._attempt(group)
@@ -1146,7 +1160,6 @@ class _SelectedRoutine(_RoutineScan):
         scalars decide; each nest on its own; as a loop that the host runs,
         with what stands in its body looked at in its own right.
         """
-        nodes, outer = group.nodes, group.outer
         if sectioned:
             # The nests may be an entry with the arrays whole.
             self._attempt(group, False, without)
@@ -1163,6 +1176,12 @@ class _SelectedRoutine(_RoutineScan):
                 self._attempt(group, parts, (header,))
                 if len(self.found.entries) > entries:
                     return
+
+        self._split_or_reject(group, error)
+
+    def _split_or_reject(self, group: _Group, error: CompilationError) -> None:
+        """Try independent Nests separately before recording the rejection."""
+        nodes, outer = group.nodes, group.outer
 
         # A larger interface can expose an unsupported association
         # even when its individual source nests remain exportable.

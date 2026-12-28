@@ -1118,9 +1118,15 @@ def find_source_scope(
 
 
 def is_assumed_rank_name(
-    analysis: SourceEffects, scope: Scope, name: Base
+    analysis: SourceEffects,
+    scope: Scope,
+    name: Base,
+    non_variable_ids: set[int],
 ) -> bool:
     """Tell whether a reference names assumed-rank data in its own scope."""
+    if kind_of(name) != "Name" or id(name) in non_variable_ids:
+        return False
+
     local = find_source_scope(analysis, name, scope)
     return analysis.assumed_rank.resolve(local, str(name).lower()) is True
 
@@ -1132,13 +1138,9 @@ def find_assumed_rank_reference(
     if not scope.has_assumed_rank():
         return None
 
-    others = collect_other_names(node)
+    non_variable_ids = collect_other_names(node)
     for item in walk_nodes(node):
-        if (
-            kind_of(item) == "Name"
-            and id(item) not in others
-            and is_assumed_rank_name(analysis, scope, item)
-        ):
+        if is_assumed_rank_name(analysis, scope, item, non_variable_ids):
             return item
     return None
 

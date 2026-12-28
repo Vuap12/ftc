@@ -16,6 +16,7 @@ from typing import NamedTuple
 from fparser.two.Fortran2003 import Name, Part_Ref
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.component_bindings import find_assumed_rank_reference
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_index_of,
@@ -30,8 +31,13 @@ from compiler.scopes.numerical import (
     DummyArgument,
     resolve_resource_binding,
 )
+from compiler.scopes.reach import walk_closure
 from compiler.scopes.regions import is_host_only
-from compiler.scopes.resident_calls import list_callees
+from compiler.scopes.resident_calls import (
+    find_routine,
+    list_called,
+    list_callees,
+)
 from compiler.scopes.resident_facts import ExportFacts
 from compiler.scopes.resident_syntax import (
     ABSENT,
@@ -400,13 +406,32 @@ class DecidedBranches:
                 return header
         return None
 
-    def comes_to_entries(self, statements: Iterable[Base]) -> bool:
-        """Tell whether the statements call what may come to an entry."""
-        return any(
-            name in self.launching
+    def must_keep_calls(self, statements: Iterable[Base]) -> bool:
+        """Keep calls that reach Entries or use assumed-rank data."""
+        called = (
+            name
             for statement in statements
             for name in list_callees(self.facts, self.routine, statement)
         )
+        for name in walk_closure(
+            called, lambda key: list_called(self.facts, key)
+        ):
+            if name in self.launching:
+                return True
+
+            helper = find_routine(self.analysis, name)
+            if helper is None:
+                continue
+
+            if helper.scope.assumed_rank or (
+                helper.execution is not None
+                and find_assumed_rank_reference(
+                    self.analysis, helper.scope, helper.execution
+                )
+                is not None
+            ):
+                return True
+        return False
 
     def find_host_only_branches(self) -> list[Base] | None:
         """
@@ -451,8 +476,8 @@ class DecidedBranches:
         Take the branches out of the parse tree, through ``edits``.
 
         ``headers`` are the statements that open them. Returns their conditions.
-        A branch that calls what may come to an entry stays: the host runs the
-        loop around such a call, and the entries in there.
+        Keep branches that call what may come to an entry or depend on
+        assumed rank so that the host runs the surrounding loop.
         """
         conditions: list[str] = []
         for header in headers:
@@ -464,7 +489,7 @@ class DecidedBranches:
             content = getattr(owner, "content", None)
             if (
                 not isinstance(content, list)
-                or self.comes_to_entries(statements)
+                or self.must_keep_calls(statements)
                 or not all(
                     any(item is one for item in content) for one in statements
                 )

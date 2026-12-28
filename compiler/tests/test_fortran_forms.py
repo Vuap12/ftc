@@ -260,6 +260,67 @@ def test_malformed_statements_fail_parsing(statement):
         parse_fortran(source)
 
 
+@pytest.mark.parametrize("alias", ["v", "resident"])
+def test_rank_dependent_branch_keeps_entire_nest_on_host(tmp_path, alias):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a, flag)
+          real :: x(..), a(:)
+          logical, intent(in) :: flag
+          integer :: i
+          select rank ({alias} => x)
+          rank (1)
+            do i = 1, 10
+              if (flag) then
+                a(i) = {alias}(i)
+              else
+                a(i) = 1
+              end if
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 0
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]
+    check_prepared_fortran(tmp_path, prepared)
+
+
+@pytest.mark.parametrize("function", ["resident", "amount"])
+def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a, flag)
+          real :: x(..), a(:)
+          logical, intent(in) :: flag
+          integer :: i
+          do i = 1, 10
+            if (flag) then
+              a(i) = {function}()
+            else
+              a(i) = 1
+            end if
+          end do
+        contains
+          integer function {function}()
+            {function} = size(x)
+          end function
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 0
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]
+    check_prepared_fortran(tmp_path, prepared)
+
+
 def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):
     source = dedent("""\
         module m
@@ -605,16 +666,35 @@ def test_select_type_keeps_rank_rejection(tmp_path, case):
         assert prepared["selection"]["rejected"] == []
 
 
+class RankCall(NamedTuple):
+    """The sources, selected Routines and expected device launches."""
+
+    module: str
+    program: str
+    routines: tuple[str, ...]
+    launches: int
+
+
 ASSUMED_RANK = RESIDENT / "assumed_rank"
+BETWEEN_ENTRIES = RankCall(
+    "m.f90", "main.f90", ("m::fill", "m::update"), launches=2
+)
+FORWARD = RankCall(
+    "forward.f90",
+    "caller.f90",
+    ("forwarding::update", "forwarding::triple"),
+    launches=1,
+)
 
 
-@pytest.mark.parametrize("selection", [("m::fill",), ("m::fill", "m::update")])
+@pytest.mark.parametrize("selection", [("m::fill",), BETWEEN_ENTRIES.routines])
 def test_caller_takes_array_before_assumed_rank_call(tmp_path, selection):
     prepared, texts = prepare_sources(
-        tmp_path, (ASSUMED_RANK / "m.f90",), selection
+        tmp_path, (ASSUMED_RANK / BETWEEN_ENTRIES.module,), selection
     )
     assert prepared["selection"]["entries"] == 2
-    before, _ = texts["m.f90"].lower().split("call update(")
+    before, _ = texts[BETWEEN_ENTRIES.module].lower().split("call update(")
+
     # Exclude the first Entry's own fallback on the host.
     _, access = before.rsplit("end do", 1)
     assert "call resident%host_takes(" in access
@@ -685,14 +765,14 @@ def test_rank_associate_in_implied_do_bound_needs_publication(tmp_path):
 def test_rank_associate_published_before_control_expression(
     tmp_path, replacement
 ):
-    source = (ASSUMED_RANK / "forward.f90").read_text()
+    source = (ASSUMED_RANK / FORWARD.module).read_text()
     loop = "do i = 1, size(v)"
     _, texts = prepare_sources(
         tmp_path,
-        {"forward.f90": source.replace(loop, replacement)},
-        ("forwarding::update", "forwarding::triple"),
+        {FORWARD.module: source.replace(loop, replacement)},
+        FORWARD.routines,
     )
-    _, after = texts["forward.f90"].lower().split("call triple(v)")
+    _, after = texts[FORWARD.module].lower().split("call triple(v)")
     before, _ = after.split("call resident%publish()", 1)
     assert "v(1)" not in before
     assert "maxval(v)" not in before
@@ -701,8 +781,8 @@ def test_rank_associate_published_before_control_expression(
 def test_rank_associate_recovers_values_written_by_entry(tmp_path):
     prepared, _ = prepare_sources(
         tmp_path,
-        (ASSUMED_RANK / "forward.f90",),
-        ("forwarding::update", "forwarding::triple"),
+        (ASSUMED_RANK / FORWARD.module,),
+        FORWARD.routines,
     )
     assert prepared["selection"]["entries"] == 1
     (rejected,) = prepared["selection"]["rejected"]
@@ -710,27 +790,14 @@ def test_rank_associate_recovers_values_written_by_entry(tmp_path):
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize(
-    ("module", "program", "routines", "launches"),
-    [
-        ("m.f90", "main.f90", ("m::fill", "m::update"), 2),
-        (
-            "forward.f90",
-            "caller.f90",
-            ("forwarding::update", "forwarding::triple"),
-            1,
-        ),
-    ],
-)
-def test_assumed_rank_calls_see_device_values(
-    tmp_path, resident_builder, module, program, routines, launches
-):
+@pytest.mark.parametrize("case", [BETWEEN_ENTRIES, FORWARD])
+def test_assumed_rank_calls_see_device_values(tmp_path, resident_builder, case):
     device, native = build_and_run(
         tmp_path,
         resident_builder,
-        ASSUMED_RANK / module,
-        ASSUMED_RANK / program,
-        *routines,
+        ASSUMED_RANK / case.module,
+        ASSUMED_RANK / case.program,
+        *case.routines,
     )
     assert device.output == native.output
-    assert count_launches(device.trace) == launches
+    assert count_launches(device.trace) == case.launches

@@ -1038,10 +1038,8 @@ class _ArrayUses:
             if not isinstance(name, Name):
                 continue
 
-            if (
-                has_assumed_rank
-                and id(name) not in self.others
-                and is_assumed_rank_name(self.analysis, scope, name)
+            if has_assumed_rank and is_assumed_rank_name(
+                self.analysis, scope, name, self.others
             ):
                 self.touches_assumed_rank = True
                 continue
