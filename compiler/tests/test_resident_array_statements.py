@@ -706,6 +706,7 @@ ARRAY_STATEMENTS = [
 
 # The assignments whose reductions or sections `lower_section_operations`
 # records.
+# It leaves out line 88, whose sum has a constant extent.
 SECTION_OPERATIONS = [
     KeptAssignment("reductions_in_where", 87, IN_WHERE),
     KeptAssignment(
@@ -784,22 +785,22 @@ def test_kept_construct_leaves_lowering_around_it_unchanged(tmp_path):
     "statement",
     [
         "forall (j = 1:n) a(j, 1) = b(j, 1)",
-        """\
-forall (j = 1:n)
-  a(j, 1) = b(j, 1)
-end forall""",
-        """\
-real(8) :: own(3, 3)
-where (own > w)
-  own = w
-end where
-forall (j = 1:3) own(1:3, j) = w""",
-        """\
-do j = 1, n
-  where (b(:, j) > w)
-    a(:, j) = b(:, j)
-  end where
-end do""",
+        dedent("""\
+            forall (j = 1:n)
+              a(j, 1) = b(j, 1)
+            end forall"""),
+        dedent("""\
+            real(8) :: own(3, 3)
+            where (own > w)
+              own = w
+            end where
+            forall (j = 1:3) own(1:3, j) = w"""),
+        dedent("""\
+            do j = 1, n
+              where (b(:, j) > w)
+                a(:, j) = b(:, j)
+              end where
+            end do"""),
     ],
     ids=["element", "element_in_construct", "working_array", "in_nest"],
 )

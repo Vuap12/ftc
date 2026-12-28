@@ -388,9 +388,12 @@ def _find_assigned_array(target: Base, names: Names) -> str | None:
 
     It is ``a`` for the whole array ``a`` and for a section such as
     ``A(1:n, j)``.
-    Returns None for a scalar, an element or a component, for an array that
-    the sources do not declare, and for working storage of the routine (see
-    ``Names.is_private``).
+    Returns None for
+
+    * a scalar, an element or a component;
+    * the elements that a vector subscript names, as in ``a(list)``;
+    * an array that the sources do not declare;
+    * working storage of the routine (see ``Names.is_private``).
     """
     kind = kind_of(target)
     if kind == "Part_Ref":
@@ -402,7 +405,7 @@ def _find_assigned_array(target: Base, names: Names) -> str | None:
     elif kind != "Name":
         return None
 
-    name = str(target if kind == "Name" else target.items[0]).lower()
+    name = str(target).lower() if kind == "Name" else get_reference_name(target)
     return name if names.is_array(name) and not names.is_private(name) else None
 
 
@@ -450,8 +453,8 @@ def write_nest(
     of the assigned array runs where the two sections share no element (see
     ``_write_apart_condition``).
 
-    Returns None when the statement assigns no array (see
-    ``_find_assigned_array``).
+    Returns None when ``_find_assigned_array`` finds no array that the
+    statement assigns.
     Raises ``Unchanged``, with the reason, for an array assignment that a nest
     would not repeat exactly.
     Without ``otherwise`` that includes the two cases above.
@@ -998,6 +1001,7 @@ def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
     array assignment in its body is one more of them.
     Those in WHERE constructs, FORALL constructs and FORALL statements are
     listed too.
+    A one-line WHERE under a one-line IF is not: it stays without a record.
     """
     for node in _list_outside_nests(nodes):
         condition, statement = (
@@ -1006,11 +1010,9 @@ def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
             else (None, node)
         )
         kind = kind_of(statement)
-        if kind == "Assignment_Stmt" or (
-            kind == "Where_Stmt" and condition is None
-        ):
+        if kind == "Assignment_Stmt" or kind_of(node) == "Where_Stmt":
             yield _Assignment(node, condition, statement)
-        elif kind in MANY_ASSIGNING and kind != "Where_Stmt":
+        elif kind in {"Where_Construct", "Forall_Construct", "Forall_Stmt"}:
             for assignment in walk(statement, Fortran2003.Assignment_Stmt):
                 masked = find_parent_of_kind(assignment, "Where_Stmt")
                 inner = assignment if masked is None else masked
@@ -1098,10 +1100,9 @@ def lower_array_statements(
 
             kept = _explain_missing_loops(statement, execution)
             if kept is not None:
+                assigned = _find_assigned_array(target, names)
                 nested = _is_in_nest(node, execution)
-                if _find_assigned_array(
-                    target, names
-                ) is not None and not _is_section_operation(
+                if assigned is not None and not _is_section_operation(
                     node, names, nested
                 ):
                     records.append({**record, "reason": kept})
@@ -1935,6 +1936,8 @@ def _is_section_operation(statement: Base, names: Names, nested: bool) -> bool:
 
     It records an assignment that ``_write_section_statement`` writes as loops
     or gives a reason to keep, and no one-line WHERE or FORALL.
+    This asks again, since its records cannot tell apart two statements on one
+    line.
     """
     if kind_of(statement) != "Assignment_Stmt":
         return False
@@ -2084,10 +2087,8 @@ def lower_section_operations(
                     nested,
                 )
 
-                # ``lower_array_statements`` does not look into WHERE and
-                # FORALL constructs.
-                # A section assignment in one beside a nest is written as in a
-                # nest, only to record why it stays.
+                # A section assignment in a WHERE or FORALL construct beside a
+                # nest is written as in a nest, only to record why it stays.
                 if (
                     written is None
                     and id(node) in in_constructs
