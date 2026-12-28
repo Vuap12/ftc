@@ -18,6 +18,7 @@ from typing import Any, NamedTuple, TypedDict
 
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.resolver import list_specification_statements
 from compiler.frontend.syntax import (
     DoCounter,
     Module_Routine_Stmt,
@@ -787,7 +788,7 @@ def list_interface_bodies(
 
     ``abstract`` tells whether those of abstract interface blocks count.
     """
-    for block in list_children(find_part(scope, "Specification_Part")):
+    for block in list_specification_statements(scope):
         if kind_of(block) != "Interface_Block" or (
             not abstract
             and normalize(require_part(block, "Interface_Stmt")).startswith(
@@ -1029,7 +1030,7 @@ def list_type_declarations(node: Base) -> Iterator[TypeDeclaration]:
     """
     return (
         TypeDeclaration.read(statement)
-        for statement in list_children(find_part(node, "Specification_Part"))
+        for statement in list_specification_statements(node)
         if kind_of(statement) == "Type_Declaration_Stmt"
     )
 
@@ -1087,7 +1088,7 @@ def find_declarations_end(node: Base) -> int:
     """
     ends = [
         span[1]
-        for item in list_children(find_part(node, "Specification_Part"))
+        for item in list_specification_statements(node)
         if kind_of(item) != "Comment"
         and (span := find_line_span(item)) is not None
     ]

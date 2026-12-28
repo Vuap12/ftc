@@ -15,11 +15,12 @@ from compiler.frontend.resolver import (
 from compiler.frontend.syntax import (
     HeaderBinding,
     declares_routine_pointers,
-    find_part,
+    find_header,
     find_result_type_spec,
     find_statement_of,
     get_actual_value,
     get_argument_list,
+    get_array_specs,
     get_assignment_target,
     get_declared_binding,
     get_designator,
@@ -37,6 +38,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_attributes,
+    list_children,
     list_declared_names,
     list_operands,
     list_reference_parts,
@@ -362,6 +364,10 @@ class _Targets:
     def index_routine(self, routine: Routine) -> None:
         """Link separate implementations to their declared interfaces."""
         if not routine.hosts:
+            header = find_header(routine.node)
+            if header is not None:
+                key = ScopedName(id(routine.node), get_routine_name(header))
+                self.interfaces[key] = routine.node
             return
 
         header = read_header(routine.node)
@@ -582,6 +588,15 @@ class _Targets:
             lookup.list_scopes(), name, type_name=type_name
         )
         if found is None:
+            # An external routine has an explicit interface in its own
+            # body and in scopes that inherit its name.
+            if not type_name:
+                external = self.model.scopes.get(qualify_external(name))
+                if external and any(
+                    scope is external.routine.node
+                    for scope in lookup.list_scopes()
+                ):
+                    return ScopedName(id(external.routine.node), name)
             return None
         owner = resolver.find_declaring_node(found)
         return ScopedName(id(owner), found.name)
@@ -1123,9 +1138,15 @@ class _Targets:
                     lookup = scopes.names.look_at(node)
                     name = str(get_designator(node)).lower()
                     declared = self.resolve(lookup, name)
-                    if declared not in self.unavailable_interfaces and (
-                        declared is not None or self.is_implicit(lookup, name)
-                    ):
+                    if declared is None:
+                        implicit = self.is_implicit(lookup, name)
+                    else:
+                        implicit = (
+                            declared not in self.unavailable_interfaces
+                            and self.interfaces.get(declared)
+                            is not callee.routine.node
+                        )
+                    if implicit:
                         self.record_target_conflict(
                             callee.routine.node,
                             node,
@@ -1152,11 +1173,23 @@ class _Targets:
 
         # A generated call to resident%held only checks an address.
         # An imported routine with no visible interface may forward it.
-        opaque = method is None and any(
-            code.interface is None
-            and not code.described
-            and not code.defines_operation
-            for code in call.callees.outside
+        held = False
+        if method == "held" and call.receiver is not None:
+            receiver = read_base_name(call.receiver)
+            origins = scopes.names.look_at(node).find_origins(receiver)
+            held = (
+                origins is not None
+                and "fort_resident_application" in origins.outside
+            )
+        opaque = (
+            not held
+            and generic is None
+            and any(
+                code.interface is None
+                and not code.described
+                and not code.defines_operation
+                for code in call.callees.outside
+            )
         )
         if (
             opaque
@@ -1213,9 +1246,11 @@ class _Targets:
     def read_body(self, scopes: Scopes) -> None:
         for part in list_specifications(scopes.routine.node):
             self.read_calls(scopes, part)
-        execution = find_part(scopes.routine.node, "Execution_Part")
-        if execution is None:
-            return
+        for execution in list_children(scopes.routine.node):
+            if kind_of(execution) == "Execution_Part":
+                self.read_execution(scopes, execution)
+
+    def read_execution(self, scopes: Scopes, execution: Base) -> None:
         for node in walk(execution):
             if kind_of(node) == "Pointer_Assignment_Stmt":
                 self.read_assignment(scopes, node)
@@ -1264,10 +1299,35 @@ class _Targets:
                 before = original.get(span)
                 if before is None:
                     continue
+                self.record_pointer_conflicts(
+                    self.scopes[scope].list_scopes()[0],
+                    other.scopes[before].list_scopes()[0],
+                )
                 for name in self.dummies[scope] & other.dummies[before]:
                     self.connect_dummies(
                         ScopedName(scope, name), ScopedName(before, name)
                     )
+
+    def record_pointer_conflicts(self, body: Base, normal: Base) -> None:
+        """A TARGET required in ordinary code must also be legal with OpenMP."""
+        pointers = self.model.modules.read_scope(body).pointers
+        if not pointers:
+            return
+        incompatible = pointers & collect_dummy_targets(normal)
+        for statement in list_specification_statements(body):
+            kind = kind_of(statement)
+            if kind == "Pointer_Stmt":
+                names = list(get_array_specs(statement))
+            elif kind == "Type_Declaration_Stmt" and "pointer" in {
+                attr.lower() for attr in list_attributes(statement)
+            }:
+                names = list_declared_names(statement)
+            else:
+                continue
+            for name in incompatible.intersection(names):
+                self.conflicts[ScopedName(id(body), name)] = _Conflict(
+                    f"OpenMP declares {name} as a POINTER", statement
+                )
 
     def index_headers(self, tree: Base) -> dict[tuple[int, int], int]:
         """Index scopes with dummy arguments by their header lines."""

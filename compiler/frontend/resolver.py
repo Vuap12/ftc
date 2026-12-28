@@ -413,19 +413,9 @@ def _list_interface_names(block: Base) -> Iterator[str]:
 
 def list_entries(routine: Base) -> Iterator[Base]:
     """List the ENTRY statements of a routine."""
-    # An ENTRY statement among the declarations stands in a part of its own.
-    statements = [
-        *(
-            statement
-            for part in list_children(find_part(routine, "Specification_Part"))
-            if kind_of(part) == "Implicit_Part"
-            for statement in list_children(part)
-        ),
-        *list_children(find_part(routine, "Execution_Part")),
-    ]
     return (
         statement
-        for statement in statements
+        for statement in list_scope_statements(routine)
         if kind_of(statement) == "Entry_Stmt"
     )
 
@@ -444,15 +434,33 @@ def _list_header_names(node: Base) -> Iterator[str]:
         yield get_result_name(header)
 
 
+def list_scope_statements(
+    scope: Base, *, specification_only: bool = False
+) -> Iterator[Base]:
+    """
+    List the statements of a scope itself, without those inside constructs.
+
+    The parser takes a statement function for the first executable statement.
+    Declarations after it stand in another ``Specification_Part``, which
+    passes that read only the first do not see.
+    """
+    for part in list_children(scope):
+        if kind_of(part) != "Specification_Part" and (
+            specification_only or kind_of(part) != "Execution_Part"
+        ):
+            continue
+
+        for statement in list_children(part):
+            # PARAMETER and ENTRY statements can stand among IMPLICIT ones.
+            if kind_of(statement) == "Implicit_Part":
+                yield from list_children(statement)
+            else:
+                yield statement
+
+
 def list_specification_statements(node: Base) -> Iterator[Base]:
-    """List the statements of a scope's specification part."""
-    for statement in list_children(find_part(node, "Specification_Part")):
-        # The parser holds PARAMETER, DATA and ENTRY statements among the
-        # IMPLICIT ones where they come first.
-        if kind_of(statement) == "Implicit_Part":
-            yield from list_children(statement)
-        else:
-            yield statement
+    """List statements in every specification part of this scope."""
+    return list_scope_statements(node, specification_only=True)
 
 
 class ScopeNames(NamedTuple):

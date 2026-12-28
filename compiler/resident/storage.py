@@ -27,7 +27,7 @@ from typing import NamedTuple
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import SHAPING
+from compiler.frontend.resolver import SHAPING, list_scope_statements
 from compiler.frontend.syntax import (
     Separate_Module_Subprogram,
     find_header,
@@ -39,7 +39,6 @@ from compiler.frontend.syntax import (
     get_parent,
     get_result_name,
     kind_of,
-    list_children,
     list_constant_names,
     list_cray_pointees,
     list_entity_names,
@@ -646,31 +645,11 @@ class _Variable(NamedTuple):
     attributes: set[str]
 
 
-def _list_statements(scope: Base) -> Iterator[Base]:
-    """
-    List the statements of a scope itself, without those inside constructs.
-
-    The parser takes a statement function for the first executable statement.
-    Declarations after it stand in another ``Specification_Part``, which
-    passes that read only the first do not see.
-    """
-    for part in list_children(scope):
-        if kind_of(part) not in {"Specification_Part", "Execution_Part"}:
-            continue
-
-        for statement in list_children(part):
-            # PARAMETER and ENTRY statements can stand among IMPLICIT ones.
-            if kind_of(statement) == "Implicit_Part":
-                yield from list_children(statement)
-            else:
-                yield statement
-
-
 def _list_declarations(scope: Base) -> list[TypeDeclaration]:
     """List the type declarations of a scope itself."""
     return [
         TypeDeclaration.read(statement)
-        for statement in _list_statements(scope)
+        for statement in list_scope_statements(scope)
         if kind_of(statement) == "Type_Declaration_Stmt"
     ]
 
@@ -708,7 +687,7 @@ def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
         {"w": {"allocatable", "dimension"}, "a": {"intent"}}
     """
     found: dict[str, set[str]] = {}
-    for statement in _list_statements(scope):
+    for statement in list_scope_statements(scope):
         given = _ATTRIBUTE_STATEMENTS.get(kind_of(statement))
         for name, spec in _read_attributed_names(statement).items():
             attributes = found.setdefault(name, set())
@@ -741,7 +720,7 @@ def _find_implicit_types(scope: Base) -> dict[str, str]:
     """
     types = dict(_DEFAULT_IMPLICIT_TYPES)
     for host in reversed(_list_typing_scopes(scope)):
-        for statement in _list_statements(host):
+        for statement in list_scope_statements(host):
             if kind_of(statement) != "Implicit_Stmt":
                 continue
 
@@ -762,7 +741,7 @@ def collect_dummy_names(scope: Base) -> set[str]:
         return set()
 
     found = set(list_dummy_names(scope))
-    for statement in _list_statements(scope):
+    for statement in list_scope_statements(scope):
         if kind_of(statement) == "Entry_Stmt":
             found.update(get_entry_names(statement).dummy_arguments)
     return found
@@ -823,7 +802,7 @@ def _read_variables(
         if any(
             kind_of(statement) == "Include_Stmt"
             for host in _list_typing_scopes(scope)
-            for statement in _list_statements(host)
+            for statement in list_scope_statements(host)
         ):
             types = {
                 name: types.get(name, "REAL") for name in untyped & set(dummies)
@@ -943,7 +922,7 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
     ``_read_attributed_names`` gives ``a``.
     """
     pending = set(names)
-    for statement in _list_statements(scope):
+    for statement in list_scope_statements(scope):
         listed = [
             name
             for name in _read_attributed_names(statement)
@@ -1001,7 +980,7 @@ def _promote_targets(
     lines: Sequence[str], scope: Base, required: set[str]
 ) -> Iterator[Edit]:
     """Make an OpenMP-only TARGET unconditional for a shared binding."""
-    for statement in _list_statements(scope):
+    for statement in list_scope_statements(scope):
         if kind_of(statement) != "Target_Stmt":
             continue
         first, last = get_item_span(statement)
@@ -1071,7 +1050,7 @@ def write_targets(
             if kind_of(body) in _OWNERS
         }
 
-    # A scope can have several specification parts (see ``_list_statements``).
+    # A scope can have several specification parts after a statement function.
     # Nodes compare by content, so ``id`` tells the scopes apart.
     parts = walk(tree, Fortran2003.Specification_Part)
     scopes = {id(scope): scope for scope in map(get_parent, parts)}

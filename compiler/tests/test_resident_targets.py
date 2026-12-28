@@ -341,11 +341,20 @@ def test_unknown_call_keeps_possible_binding_but_c_interface_stays_unchanged(
 
 @pytest.mark.parametrize(
     "imports",
-    ["use api", "use api, only: unknown", "use api, only: run => unknown"],
+    [
+        "use api",
+        "use api, only: unknown",
+        "use api, only: run => unknown",
+        "use api, only: relay",
+    ],
 )
 def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
     api = dedent("""\
         module api
+        type :: relay
+        contains
+        procedure,nopass :: send => unknown
+        end type
         contains
         subroutine unknown(cb,v)
         interface
@@ -359,6 +368,7 @@ def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
         end module
         """)
     name = "run" if "=>" in imports else "unknown"
+    bound = "relay" in imports
     module = dedent(f"""\
         module m
         {imports}
@@ -366,7 +376,8 @@ def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
         contains
         subroutine choose(x)
         integer,intent(in) :: x(3)
-        call {name}(work,x)
+        {"type(relay) :: r" if bound else ""}
+        call {"r%send" if bound else name}(work,x)
         end subroutine
         subroutine work(y)
         integer,intent(in),target :: y(3)
@@ -377,6 +388,49 @@ def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
     assert "TARGET :: x(3)" in texts["m.f90"]
     check_syntax(tmp_path, {"api.f90": api, **texts})
+
+
+@pytest.mark.parametrize("use", ["p => work", "call apply(work)"])
+def test_recursive_external_matches_own_interface(tmp_path, use):
+    routine = dedent(f"""\
+        recursive subroutine work(x)
+        use api
+        integer,intent(in)::x(3)
+        procedure(work_i),pointer::p
+        {use}
+        if (x(1) > 0) call work(x)
+        !$fort observe(x)
+        end subroutine
+        """)
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "work.f90": routine}, ("work",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_statement_function_keeps_pointer_association(tmp_path, position):
+    declaration = "procedure(work_i), pointer :: p"
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine choose()
+        real twice,z
+        {before}
+        twice(z)=2*z
+        {after}
+        p => work
+        end subroutine
+        end module
+        """).format(
+        work=WORK,
+        before=declaration if position == "before" else "",
+        after=declaration if position == "after" else "",
+    )
+    check_client(tmp_path, module)
 
 
 def test_pointer_initializer_transmits_binding_through_callback_and_call(
@@ -634,6 +688,34 @@ def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
     assert text.count("TARGET :: first(3)") == 2
     assert text.count("INTENT(IN) :: second(3)") == 2
     check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        dedent("""\
+        integer,intent(in)::input(:)
+        !$ pointer :: input"""),
+        dedent("""\
+        !$ integer,pointer :: input
+        dimension :: input(:)
+        intent(in) :: input"""),
+    ],
+)
+def test_openmp_pointer_conflicts_with_ordinary_binding(tmp_path, declaration):
+    module = dedent("""\
+        module m
+        contains
+        subroutine work(input)
+        {declaration}
+        !$fort observe(input)
+        end subroutine
+        end module
+        """).format(declaration=declaration)
+    with pytest.raises(
+        ValueError, match=r"(?i)work\(input\).*TARGET.*OpenMP.*POINTER"
+    ):
+        prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
 
 
 def test_openmp_target_keeps_module_array_addressable(tmp_path):

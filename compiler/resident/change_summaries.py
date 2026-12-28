@@ -63,7 +63,12 @@ from compiler.frontend.openmp import (
     list_tokens,
     read_parts,
 )
-from compiler.frontend.resolver import SHAPING, Declared, Resolver
+from compiler.frontend.resolver import (
+    SHAPING,
+    Declared,
+    Resolver,
+    list_specification_statements,
+)
 from compiler.frontend.syntax import (
     KEYWORD_ARGUMENTS,
     find_parent_begun_by,
@@ -1301,7 +1306,7 @@ def list_specifications(node: Base) -> Iterator[Base]:
         if prefix is not None:
             yield prefix
 
-    for statement in list_children(find_part(node, "Specification_Part")):
+    for statement in list_specification_statements(node):
         kind = kind_of(statement)
         if kind == "Type_Declaration_Stmt":
             yield statement
