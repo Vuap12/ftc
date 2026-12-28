@@ -72,42 +72,8 @@ def resolve_in(routine, *sources, outside_code=()) -> Resolved:
     return Resolved(sorted(each.routine for each in found.routines), found)
 
 
-# Another binding named fill, of a type that a frame never is, and a variable
-# of the type.
-BOXES = dedent("""\
-    module boxes
-      implicit none
-      type, abstract :: frame
-      contains
-        procedure(fill_interface), deferred :: fill
-      end type
-      abstract interface
-        subroutine fill_interface(self)
-          import :: frame
-          class(frame), intent(inout) :: self
-        end subroutine
-      end interface
-      type, extends(frame) :: plane
-      contains
-        procedure :: fill => plane_fill
-      end type
-      type :: record
-      contains
-        procedure :: fill => record_fill
-      end type
-      type :: holder
-        type(plane) :: one
-        class(frame), allocatable :: any
-      end type
-    contains
-      subroutine plane_fill(self)
-        class(plane), intent(inout) :: self
-      end subroutine
-      subroutine record_fill(self)
-        class(record), intent(inout) :: self
-      end subroutine
-    end module
-    """)
+# record binds fill too, and is never a frame.
+BOXES = (RESIDENT / "receivers/boxes.f90").read_text()
 
 EVERY_FILL = ["boxes::plane_fill", "boxes::record_fill"]
 
@@ -334,39 +300,7 @@ def test_narrowed_binding_keeps_its_passed_object(
 # ``ext`` cannot access the binding fill of ``base``.
 # The standard then gives ``go`` the binding of ``base``, and GNU Fortran that
 # of ``ext``.
-PRIVATE = dedent("""\
-    module bases
-      implicit none
-      type :: base
-      contains
-        procedure, private :: fill => base_fill
-        generic :: go => fill
-      end type
-      type, extends(base) :: near
-      contains
-        procedure :: fill => near_fill
-      end type
-    contains
-      subroutine base_fill(self)
-        class(base) :: self
-      end subroutine
-      subroutine near_fill(self)
-        class(near) :: self
-      end subroutine
-    end module
-    module extensions
-      use bases
-      implicit none
-      type, extends(base) :: ext
-      contains
-        procedure :: fill => ext_fill
-      end type
-    contains
-      subroutine ext_fill(self)
-        class(ext) :: self
-      end subroutine
-    end module
-    """)
+PRIVATE = (RESIDENT / "receivers/private_binding.f90").read_text()
 
 
 @pytest.mark.parametrize(

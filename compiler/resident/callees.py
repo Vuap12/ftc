@@ -76,6 +76,7 @@ from compiler.frontend.uses import read_use_statement
 from compiler.resident.associations import Scopes, calls_function
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
+    DERIVED_TYPE,
     Entity,
     Modules,
     Names,
@@ -244,10 +245,6 @@ _OPTIONAL = re.compile(r"\boptional\b")
 # The attributes that make two **Dummy arguments** of one type, kind and rank
 # distinguishable.
 _POINTER_OR_ALLOCATABLE = re.compile(r"\b(?:pointer|allocatable)\b")
-
-# The type spec of an object of a derived type, in normalized text, with the
-# name of the type: ``class(grid)``.
-_DERIVED = re.compile(r"(?:type|class)\((\w+)\)")
 
 # The statements that may run a routine of defined input or output.
 TRANSFERRING = frozenset({"Read_Stmt", "Write_Stmt", "Print_Stmt"})
@@ -597,7 +594,7 @@ def read_outside_call(code: OutsideCode, modules: Modules) -> OutsideCall:
     dummies = list_dummy_names(node)
     pointers: set[str] = set()
     for name, declaration in read_declarations(node).items():
-        derived = _DERIVED.fullmatch(normalize(declaration.dtype))
+        derived = DERIVED_TYPE.fullmatch(normalize(declaration.dtype))
         if derived is None or name not in dummies:
             continue
         chain = _list_interface_scopes(node, derived[1])
@@ -869,9 +866,9 @@ def _read_derived_types(
         for binding in each.specifics.values()
         if not binding.deferred
     }
-    named: dict[str, list[Callees]] = {}
+    by_name: dict[str, list[Callees]] = {}
     for binding, found in bound.items():
-        named.setdefault(binding.syntax.name, []).append(found)
+        by_name.setdefault(binding.syntax.name, []).append(found)
 
     generic: dict[str, set[str]] = {}
     operators: dict[str, list[Callees]] = {}
@@ -913,7 +910,7 @@ def _read_derived_types(
                         )
                     )
 
-    bindings = {name: join_callees(found) for name, found in named.items()}
+    bindings = {name: join_callees(found) for name, found in by_name.items()}
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
         if read_generic_specs(name):
@@ -949,7 +946,7 @@ def _read_derived_types(
         # A polymorphic object of a type without FINAL may be of an
         # extension with FINAL, or with a component of one.
         finalizes_unseen=finalizes
-        and (unlimited or any(each.parent_name for each in types)),
+        and (unlimited or any(each.derived.parent for each in types)),
     )
 
 
@@ -2041,9 +2038,11 @@ def _resolve_binding(
     if (
         receiver is not None
         and declared is not None
-        # An included file could declare an extension.
+        # An included file could declare an extension, or other bindings.
         and not routines.includes
         and name not in routines.pointer_components
+        # Only a component of an associate name has a type here.
+        # That type rules out Outside code, but not bindings.
         and not scopes.is_associate_name(read_base_name(receiver), at)
     ):
         possible = declared.list_bindings(name)
@@ -2063,7 +2062,7 @@ def _resolve_binding(
 
     if declared is not None:
         # A type of the sources without the binding has a component of the
-        # name.
+        # name, or defers the binding to extensions that no source defines.
         return found or Callees()
     if found is None and routines.includes:
         return Callees(
@@ -2095,6 +2094,7 @@ def _read_receiver_type(
     start = scopes.find_start(path, at)
     if start is None:
         return None
+
     declaring = scopes.names.modules.read_declaring(start.origin)
     type_spec = declaring.type_specs.get(start.origin.name)
     if type_spec is None:

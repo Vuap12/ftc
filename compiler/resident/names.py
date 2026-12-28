@@ -189,7 +189,7 @@ _EXPOSING_STATEMENTS = {
 
 # The type of an object of a derived type, as a normalized declaration writes
 # it, with the name of the type.
-_DERIVED = re.compile(r"(?:type|class)\((\w+)\)")
+DERIVED_TYPE = re.compile(r"(?:type|class)\((\w+)\)")
 
 # An intrinsic type, as a normalized declaration starts with it.
 _INTRINSIC_TYPE = re.compile(
@@ -226,7 +226,7 @@ def _read_type_name(located: Located) -> str | None:
     ``holder`` for what ``type(holder) :: h`` declares, and None for a variable
     of an intrinsic type.
     """
-    typed = _DERIVED.fullmatch(normalize(located.declaration.dtype))
+    typed = DERIVED_TYPE.fullmatch(normalize(located.declaration.dtype))
     return None if typed is None else typed[1]
 
 
@@ -610,16 +610,21 @@ def read_derived_types(node: Base) -> dict[str, DerivedType]:
 
         statement = require_part(definition, "Derived_Type_Stmt")
         (name,) = list_declared_names(statement)
-        found[name] = DerivedType(
-            read_declarations(definition),
-            get_extended_type(statement),
-            any(
-                kind_of(item) == "Private_Components_Stmt"
-                for item in list_children(definition)
-            ),
-            definition,
-        )
+        found[name] = read_derived_type(definition)
     return found
+
+
+def read_derived_type(definition: Base) -> DerivedType:
+    """Read what one derived type definition declares."""
+    return DerivedType(
+        read_declarations(definition),
+        get_extended_type(require_part(definition, "Derived_Type_Stmt")),
+        any(
+            kind_of(item) == "Private_Components_Stmt"
+            for item in list_children(definition)
+        ),
+        definition,
+    )
 
 
 def _collect_attributed(

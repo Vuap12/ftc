@@ -1048,7 +1048,7 @@ class Scopes:
         """Tell whether ASSOCIATE or SELECT TYPE gives ``name`` at ``at``."""
         return isinstance(self._find_construct_naming(name, at), _Associated)
 
-    def find_start(self, path: Sequence[str], at: Base) -> VariableStart | None:
+    def find_start(self, path: Sequence[str], at: Base) -> DeclaredStart | None:
         """
         Find the variable that a path of names at ``at`` starts from and its
         declaration, following associate names to their selectors.
@@ -1063,7 +1063,8 @@ class Scopes:
         )
         if start is None or origin is None:
             return None
-        return VariableStart(
+
+        return DeclaredStart(
             origin,
             self.names.look_at(start.at).enter_declaring(origin),
             start.components,
@@ -1328,8 +1329,8 @@ class _Start(NamedTuple):
     components: Sequence[str]
 
 
-class VariableStart(NamedTuple):
-    """A variable that a path of names starts from (see ``Scopes``)."""
+class DeclaredStart(NamedTuple):
+    """Where the variable that a path of names starts from is declared."""
 
     origin: Declared
 

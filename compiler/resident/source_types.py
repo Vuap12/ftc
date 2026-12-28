@@ -7,8 +7,7 @@ and a USE statement may rename one.
 
 from __future__ import annotations
 
-import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -17,23 +16,18 @@ from fparser.two.utils import Base, walk
 from compiler.frontend.syntax import (
     SpecificBinding,
     find_part,
-    get_extended_type,
     kind_of,
     list_children,
     read_generic_binding,
     read_specific_binding,
-    require_part,
 )
-from compiler.resident.names import VisibleNames
-from compiler.resident.routines import (
-    Declaration,
-    normalize,
-    read_declarations,
+from compiler.resident.names import (
+    DERIVED_TYPE,
+    DerivedType,
+    VisibleNames,
+    read_derived_type,
 )
-
-# The type spec of an object of a derived type, in normalized text, with the
-# keyword and the name of the type: ``class(grid)``.
-_DERIVED = re.compile(r"(type|class)\((\w+)\)")
+from compiler.resident.routines import normalize
 
 
 # Compared by identity: each binding statement is one binding.
@@ -60,7 +54,7 @@ class TypeBinding:
         """
         return (
             not inherited.private
-            or self.owner.lookup.chain[-1] is inherited.owner.lookup.chain[-1]
+            or self.owner.get_module() is inherited.owner.get_module()
         )
 
 
@@ -69,15 +63,12 @@ class TypeBinding:
 class SourceType:
     """A derived type that a source defines."""
 
-    definition: Base
+    derived: DerivedType
 
     # The names that its scope sees, which its declarations use.
     lookup: VisibleNames
 
-    # As the EXTENDS attribute writes it, also the name of the parent component.
-    parent_name: str | None
-
-    # None where the sources do not show it.
+    # None where it extends no type, or one that the sources do not show.
     parent: SourceType | None = None
 
     # The types that extend it directly, and those that may.
@@ -89,7 +80,9 @@ class SourceType:
     # The specific bindings that each generic name lists here.
     generics: dict[str, list[str]] = field(default_factory=dict)
 
-    components: Mapping[str, Declaration] = field(default_factory=dict)
+    def get_module(self) -> Base:
+        """Get the module, or other outermost scope, that holds it."""
+        return self.lookup.chain[-1]
 
     def list_chain(self) -> list[SourceType]:
         """List this type and those it extends, the nearest first."""
@@ -103,7 +96,7 @@ class SourceType:
     def extends_unknown(self) -> bool:
         """Tell whether it extends, at some step, a type no source defines."""
         last = self.list_chain()[-1]
-        return last.parent_name is not None and last.parent is None
+        return last.derived.parent is not None and last.parent is None
 
     def list_family(self) -> list[SourceType]:
         """List this type and those that extend it, at any depth."""
@@ -184,12 +177,13 @@ class SourceTypes:
     """The derived types of the sources, each by its definition."""
 
     def __init__(self, types: Iterable[SourceType] = ()):
-        self._types = {id(each.definition): each for each in types}
+        self._types = {id(each.derived.definition): each for each in types}
 
         for each in self:
-            if each.parent_name is None:
+            if each.derived.parent is None:
                 continue
-            meaning = self._find_meaning(each.parent_name, each.lookup)
+
+            meaning = self._find_meaning(each.derived.parent, each.lookup)
             if meaning.certain:
                 (each.parent,) = meaning.candidates
 
@@ -227,13 +221,17 @@ class SourceTypes:
         Returns None for an intrinsic type, ``class(*)``, and where the sources
         do not show the type.
         """
-        written = _DERIVED.fullmatch(normalize(type_spec))
-        if written is None:
+        written = normalize(type_spec)
+        named = DERIVED_TYPE.fullmatch(written)
+        if named is None:
             return None
-        meaning = self._find_meaning(written[2], lookup)
+
+        meaning = self._find_meaning(named[1], lookup)
         if not meaning.certain:
             return None
-        return ObjectType(meaning.candidates[0], written[1] == "class")
+
+        (found,) = meaning.candidates
+        return ObjectType(found, polymorphic=written.startswith("class("))
 
     def select_component(
         self, object_type: ObjectType, name: str
@@ -243,11 +241,10 @@ class SourceTypes:
         ``frame`` in ``self%frame`` is of ``type(frame)``.
         """
         for owner in object_type.type.list_chain():
-            if name in owner.components:
-                return self.read_object_type(
-                    owner.components[name].dtype, owner.lookup
-                )
-            if name == owner.parent_name and owner.parent is not None:
+            component = owner.derived.components.get(name)
+            if component is not None:
+                return self.read_object_type(component.dtype, owner.lookup)
+            if name == owner.derived.parent and owner.parent is not None:
                 return ObjectType(owner.parent, polymorphic=False)
         return None
 
@@ -266,12 +263,7 @@ def read_source_types(lookups: Sequence[VisibleNames]) -> SourceTypes:
 
 def _read_source_type(definition: Base, lookup: VisibleNames) -> SourceType:
     """Read a derived type definition, without the types that it names."""
-    found = SourceType(
-        definition,
-        lookup,
-        get_extended_type(require_part(definition, "Derived_Type_Stmt")),
-        components=read_declarations(definition),
-    )
+    found = SourceType(read_derived_type(definition), lookup)
     bindings = list_children(find_part(definition, "Type_Bound_Procedure_Part"))
     private = any(kind_of(item) == "Binding_Private_Stmt" for item in bindings)
     for item in bindings:
