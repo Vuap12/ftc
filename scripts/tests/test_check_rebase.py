@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.tests.git_support import ROOT, read_environment
+from scripts.tests.git_support import LONG_COMMENT, ROOT, WRAP, read_environment
 from scripts.tests.git_support import Repository as GitRepository
 
 SCRIPT = ROOT / "scripts" / "check_rebase.py"
@@ -348,9 +348,8 @@ def test_each_names_commit_failing_standards_in_export(repository: Repository):
     )
 
     repository.run_git("switch", "-q", "-c", "rebased", "main")
-    long_comment = "# " + "x" * 79 + "\n"
     bad_commit = repository.commit_file(
-        "compiler/code.py", long_comment + "x = 1\n", "Introduce long comment"
+        "compiler/code.py", LONG_COMMENT + "x = 1\n", "Introduce long comment"
     )
     # The new base still lacks this violation, even after the first commit.
     still_bad = repository.commit_file("README.md", "updated again\n")
@@ -367,7 +366,7 @@ def test_each_names_commit_failing_standards_in_export(repository: Repository):
     assert result.returncode == 1
     assert bad_commit[:7] in result.stdout
     assert "Introduce long comment" in result.stdout
-    assert "wrap at 80 columns" in result.stdout
+    assert WRAP in result.stdout
     assert still_bad[:7] in result.stdout
     assert good_tip[:7] not in result.stdout
     assert repository.run_git("show", ":compiler/code.py") == "x = 2"
@@ -378,16 +377,15 @@ def test_each_checks_moved_violation_and_changed_glossary(
     repository: Repository,
 ):
     seed_settings(repository)
-    long_comment = "# " + "x" * 79 + "\n"
     repository.commit_file(
-        "compiler/example.py", long_comment + "answer = 42\n"
+        "compiler/example.py", LONG_COMMENT + "answer = 42\n"
     )
     repository.commit_file("compiler/unchanged.py", "read_banner = 1\n")
 
     repository.run_git("switch", "-q", "-c", "topic")
     clean = repository.commit_file("compiler/clean.py", "answer = 1\n")
     moved = repository.commit_file(
-        "compiler/example.py", "answer = 42\n" + long_comment
+        "compiler/example.py", "answer = 42\n" + LONG_COMMENT
     )
     repository.commit_file("compiler/example.py", "answer = 42\n")
     glossary = (ROOT / "GLOSSARY.md").read_text()
@@ -403,7 +401,7 @@ def test_each_checks_moved_violation_and_changed_glossary(
     assert [
         line for line in lines if line.startswith(("compiler/", "pre-commit: "))
     ] == [
-        "compiler/example.py:2: wrap at 80 columns",
+        f"compiler/example.py:2: {WRAP}",
         "pre-commit: coding standards check failed.",
         'compiler/unchanged.py:1: use Title line instead of "banner"',
         "pre-commit: coding standards check failed.",

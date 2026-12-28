@@ -4,7 +4,24 @@ import os
 import subprocess
 from pathlib import Path
 
+from scripts.check_standards import read_limit
+
 ROOT = Path(__file__).resolve().parents[2]
+
+# The most columns of a comment or docstring, from this repository's settings.
+LIMIT = read_limit()
+
+# What the standards checker says about a longer line.
+WRAP = f"wrap at {LIMIT} columns"
+
+
+def write_comment(columns: int) -> str:
+    """Write a comment line that fills `columns` columns."""
+    return "# ".ljust(columns, "x") + "\n"
+
+
+# A module of one violation: a comment one column too long.
+LONG_COMMENT = write_comment(LIMIT + 1)
 
 
 def read_environment() -> dict[str, str]:

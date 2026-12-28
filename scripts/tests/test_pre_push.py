@@ -19,16 +19,15 @@ from typing import NamedTuple
 import pytest
 
 from scripts.tests.git_support import (
+    LONG_COMMENT,
     ROOT,
+    WRAP,
     read_environment,
     write_pull_request_row,
 )
 from scripts.tests.git_support import Repository as GitRepository
 
 HOOK = ROOT / "scripts" / "pre-push"
-
-# A compiler module violating the 80-column comment rule.
-LONG_COMMENT = "# " + "x" * 79 + "\n"
 
 # The object of a ref that the remote does not have, in git's push lines.
 ABSENT = "0" * 40
@@ -1502,7 +1501,7 @@ def test_violation_fixed_at_tip_stops_push_before_tests(repository):
     assert result.returncode != 0
     hook_log = (repository.folder / ".git/pre-push.log").read_text()
     for output in (result.stderr, hook_log):
-        assert "compiler/bad.py:1: wrap at 80 columns" in output
+        assert f"compiler/bad.py:1: {WRAP}" in output
         assert f"pre-push: coding standards check of {bad} failed" in output
     assert repository.read_runs() == []
 
@@ -1518,7 +1517,7 @@ def test_moved_violation_from_main_stops_push(repository):
     )
 
     assert result.returncode == 1
-    assert f"{path}:2: wrap at 80 columns" in result.stderr
+    assert f"{path}:2: {WRAP}" in result.stderr
     assert repository.read_runs() == []
 
 
@@ -1546,7 +1545,7 @@ def test_new_branch_checks_commit_of_other_remote_branch(repository):
     )
 
     assert result.returncode == 1
-    assert "compiler/bad.py:1: wrap at 80 columns" in result.stderr
+    assert f"compiler/bad.py:1: {WRAP}" in result.stderr
     assert repository.read_runs() == []
 
 
@@ -1644,7 +1643,7 @@ def test_standards_check_ignores_and_keeps_index_and_working_folder(repository):
     )
 
     assert bad_result.returncode != 0
-    assert "compiler/bad.py:1: wrap at 80 columns" in bad_result.stderr
+    assert f"compiler/bad.py:1: {WRAP}" in bad_result.stderr
     assert len(repository.read_runs()) == 1
     assert repository.run_git("diff", "--cached") == cached_before
     assert (repository.folder / "compiler/bad.py").read_text() == working_before
@@ -1673,7 +1672,7 @@ def test_behind_main_branch_checks_against_merge_base(repository):
     )
 
     assert bad_result.returncode != 0
-    assert "compiler/topic.py:1: wrap at 80 columns" in bad_result.stderr
+    assert f"compiler/topic.py:1: {WRAP}" in bad_result.stderr
     assert "compiler/on_main.py" not in bad_result.stderr
     assert len(repository.read_runs()) == 1
 
@@ -1692,7 +1691,7 @@ def test_docs_only_top_commit_still_catches_branch_violation(repository):
     assert bad_result.returncode != 0
     hook_log = (repository.folder / ".git/pre-push.log").read_text()
     for output in (bad_result.stderr, hook_log):
-        assert "compiler/bad.py:1: wrap at 80 columns" in output
+        assert f"compiler/bad.py:1: {WRAP}" in output
     assert repository.read_runs() == []
 
     repository.run_git("switch", "-q", "-c", "clean", start)
@@ -1750,7 +1749,7 @@ def test_orphan_branch_checks_all_its_modules(repository):
     )
 
     assert result.returncode == 1
-    assert "compiler/code.py:1: wrap at 80 columns" in result.stderr
+    assert f"compiler/code.py:1: {WRAP}" in result.stderr
     assert repository.read_runs() == []
 
 
