@@ -1070,23 +1070,24 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
         *_list_component_definitions(node),
     ):
         dimension = declaration.dimension
-        common = [
+        dimension_text = str(dimension)
+        common = ", ".join(
             attr.lower()
             for attr in declaration.attributes
-            if attr != str(dimension)
-        ]
+            if attr != dimension_text
+        )
 
         for entity in declaration.entities:
             name = read_entity_name(entity)
             bounds = assumed_rank.get(name) or find_entity_shape(
                 entity, dimension
             )
-            attributes = common.copy()
+            attributes = common
             if name in contiguous:
-                attributes.append("contiguous")
+                attributes = f"{common}, contiguous" if common else "contiguous"
             found[name] = Declaration(
                 declaration.dtype,
-                ", ".join(attributes),
+                attributes,
                 None if bounds is None else normalize(bounds),
                 find_entity_initializer(entity) is not None,
             )

@@ -78,6 +78,7 @@ from compiler.frontend.syntax import (
     get_reference_name,
     kind_of,
     list_children,
+    list_implicit_statements,
     parse_fortran,
     read_implicit_types,
     walk_nodes,
@@ -2305,10 +2306,9 @@ def _may_be_host_implicit(name: str, scopes: Scopes) -> bool:
     implicit = (
         read_implicit_types(statement)
         for host in hosts
-        for statement in list_children(
-            find_part(find_part(host, "Specification_Part"), "Implicit_Part")
+        for statement in list_implicit_statements(
+            find_part(host, "Specification_Part")
         )
-        if kind_of(statement) == "Implicit_Stmt"
     )
     for types in implicit:
         if types is None:

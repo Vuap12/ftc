@@ -921,3 +921,17 @@ def test_error_around_unnamed_main_program_is_reported(text):
 def test_text_without_program_units_has_only_its_comments(text):
     tree = parse_fortran(text)
     assert [str(node) for node in tree.content] == text.splitlines()
+
+
+def test_rank_associate_shadows_intrinsic_only_inside_its_construct():
+    text = dedent("""\
+        subroutine read_values(x, y)
+        real :: x(..), y
+        select rank (abs => x)
+        rank (1)
+          y = abs(1)
+        end select
+        y = abs(y)
+        end subroutine
+        """)
+    assert _list_intrinsics(parse_fortran(text)) == ["abs"]

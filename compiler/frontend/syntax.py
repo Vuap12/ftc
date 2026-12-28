@@ -62,6 +62,7 @@ from fparser.two.utils import (
     EndStmtBase,
     FortranSyntaxError,
     NoMatchError,
+    ScopingRegionMixin,
     StmtBase,
     walk,
 )
@@ -213,7 +214,7 @@ def list_associations(header: Base) -> list[Association]:
     return [Association(selector if name is None else name, selector)]
 
 
-class Select_Rank_Stmt(StmtBase):
+class Select_Rank_Stmt(StmtBase, ScopingRegionMixin):
     """Select the rank of a Dummy argument, optionally under another name."""
 
     @staticmethod
@@ -224,6 +225,11 @@ class Select_Rank_Stmt(StmtBase):
         if match:
             return Name(match[1]) if match[1] else None, Name(match[2])
         return None
+
+    def get_scope_name(self) -> str:
+        # Distinguish even unnamed constructs in this parse. The table
+        # lives only as long as the parse, and ':' cannot occur in a name.
+        return f"rank:{id(self)}"
 
     def get_start_name(self) -> str | None:
         return get_construct_name(self)
@@ -717,6 +723,13 @@ def _declare_in_scopes(
         enter_scope(name, node)
         scope = SYMBOL_TABLES.current_scope
         assert scope is not None
+        if isinstance(node, Select_Rank_Stmt):
+            # In SELECT RANK (abs => x), abs(i) indexes the array even
+            # when its subscripts would be valid arguments of ABS.
+            (association,) = list_associations(node)
+            scope.add_data_symbol(str(association.name), "variable")
+            return
+
         declared = declarations.get(_read_scope_names(scope), _Declarations())
         for routine in declared.routines:
             scope.add_data_symbol(routine, "routine")
@@ -1409,11 +1422,18 @@ def list_cray_pointees(statement: Base) -> list[str]:
     ]
 
 
+def list_implicit_statements(spec: Base | None) -> Iterator[Base]:
+    """Yield IMPLICIT statements of this specification, excluding interfaces."""
+    for item in list_children(find_part(spec, "Implicit_Part")):
+        if kind_of(item) == "Implicit_Stmt":
+            yield item
+
+
 def requires_explicit_external(spec: Base | None) -> bool:
     """Tell whether this specification part requires explicit EXTERNAL."""
     return any(
         isinstance(item, Implicit_Stmt) and "EXTERNAL" in item.items[0]
-        for item in list_children(find_part(spec, "Implicit_Part"))
+        for item in list_implicit_statements(spec)
     )
 
 

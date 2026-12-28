@@ -334,3 +334,49 @@ def test_contiguous_statement_allows_inlining(tmp_path):
         tmp_path, {"m.f90": source}, ("m::step",), inline=("m::fill",)
     )
     assert prepared["selection"]["entries"] == 1
+
+
+@pytest.mark.parametrize(("rank", "indices"), [(1, "i"), (2, "i, 1")])
+def test_rank_associate_can_shadow_intrinsic(tmp_path, rank, indices):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..)
+          real, intent(out) :: a(:)
+          integer :: i
+          select rank (abs => x)
+          rank ({rank})
+            do i = 1, 10
+              a(i) = abs({indices})
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 0
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]
+
+
+@pytest.mark.parametrize(
+    ("attribute", "statement"),
+    [(", contiguous", ""), ("", "contiguous :: x")],
+)
+def test_lowering_reports_unsupported_separate_shape(
+    tmp_path, attribute, statement
+):
+    routine = dedent(f"""\
+        subroutine fill(x)
+        real{attribute} :: x
+        dimension x(:)
+        {statement}
+        end subroutine
+        """)
+    with pytest.raises(
+        CompilationError,
+        match="unsupported specification statement Dimension_Stmt",
+    ):
+        lower_file(write_module(tmp_path, routine), "fill")
