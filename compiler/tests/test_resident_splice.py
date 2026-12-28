@@ -767,18 +767,22 @@ def test_result_in_interface_body_is_left_alone(tmp_path, function):
 
 # Declarations of ``a`` and ``n`` around the statement function ``twice``.
 AROUND_STATEMENT_FUNCTION = {
-    "array before": (
-        "integer, intent(in) :: a(:)\nreal twice, z\ntwice(z) = 2 * z\n"
-        "integer, intent(in) :: n"
-    ),
-    "array after": (
-        "integer, intent(in) :: n\nreal twice, z\ntwice(z) = 2 * z\n"
-        "integer, intent(in) :: a(:)"
-    ),
-    "attributes after": (
-        "integer :: a, n\nreal twice, z\ntwice(z) = 2 * z\n"
-        "intent(in) a, n\ndimension a(:)"
-    ),
+    "array before": dedent("""\
+        integer, intent(in) :: a(:)
+        real twice, z
+        twice(z) = 2 * z
+        integer, intent(in) :: n"""),
+    "array after": dedent("""\
+        integer, intent(in) :: n
+        real twice, z
+        twice(z) = 2 * z
+        integer, intent(in) :: a(:)"""),
+    "attributes after": dedent("""\
+        integer :: a, n
+        real twice, z
+        twice(z) = 2 * z
+        intent(in) a, n
+        dimension a(:)"""),
 }
 
 
@@ -823,15 +827,17 @@ def test_implicitly_typed_arrays_around_statement_function_get_target(
 
 @pytest.mark.parametrize(
     "form",
-    ["integer, intent(in) :: {}(3)", "dimension {}(3)\nintent(in) {}"],
+    [
+        "integer, intent(in) :: {arrays}",
+        "dimension {arrays}\nintent(in) {listed}",
+    ],
     ids=["type declaration", "implicit type"],
 )
 def test_written_declaration_fits_line_length_limit(tmp_path, form):
     names = [f"argument_with_long_name_{number}" for number in range(8)]
     listed = ", &\n".join(names)
-    declared = form.replace("{}(3)", "(3), &\n".join(names) + "(3)").replace(
-        "{}", listed
-    )
+    arrays = ", &\n".join(f"{name}(3)" for name in names)
+    declared = form.format(arrays=arrays, listed=listed)
     text = dedent("""\
         module m
         contains
@@ -843,6 +849,50 @@ def test_written_declaration_fits_line_length_limit(tmp_path, form):
     changed = make_arrays_addressable(text)
     assert changed.count("TARGET") == 1
     assert max(map(len, changed.splitlines())) <= 132
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+@pytest.mark.parametrize(
+    ("own", "included"),
+    [
+        ("include 'd.inc'\ndimension q(3)", "real, target :: q"),
+        ("dimension q(3)\ninclude 'd.inc'", "equivalence (q, z)"),
+        ("include 'd.inc'\ncommon /shared/ q(3)", "complex q"),
+    ],
+    ids=["TARGET", "EQUIVALENCE", "type"],
+)
+def test_untyped_array_beside_include_line_is_left_alone(
+    tmp_path, own, included
+):
+    # The included file may declare the array otherwise.
+    text = f"module m\n{own}\nend module\n"
+    assert make_arrays_addressable(text) == text
+    (tmp_path / "d.inc").write_text(included + "\n")
+    check_syntax(tmp_path, {"m.f90": text})
+
+
+def test_include_line_of_host_can_change_implicit_types():
+    text = dedent("""\
+        program p
+        include 'implicit.inc'
+        contains
+        subroutine show()
+        allocatable w(:)
+        end subroutine
+        end program
+        """)
+    assert make_arrays_addressable(text) == text
+
+
+def test_untyped_dummy_beside_include_line_still_agrees(tmp_path):
+    text = write_callback_module(
+        write_interface("work_i", INTENT_FORMS["inline"]),
+        "include 'd.inc'\ndimension a(:)\nintent(in) a, n",
+    )
+    (tmp_path / "d.inc").write_text("integer a, n\n")
+    changed = make_arrays_addressable(text)
+    assert changed.count("TARGET") == 2
     assert make_arrays_addressable(changed) == changed
     check_syntax(tmp_path, {"m.f90": changed})
 

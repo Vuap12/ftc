@@ -650,7 +650,7 @@ def _list_statements(scope: Base) -> Iterator[Base]:
     List the statements of a scope itself, without those inside constructs.
 
     The parser takes a statement function for the first executable statement.
-    Declarations after it stand in a second ``Specification_Part``, which
+    Declarations after it stand in another ``Specification_Part``, which
     passes that read only the first do not see.
     """
     for part in list_children(scope):
@@ -718,21 +718,28 @@ def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
     return found
 
 
+def _list_typing_scopes(scope: Base) -> list[Base]:
+    """
+    List the scopes whose IMPLICIT statements hold in a scope: itself and its
+    hosts, from the inside out.
+
+    An interface body takes nothing from its host.
+    """
+    found: list[Base] = []
+    for node in (scope, *walk_ancestors(scope)):
+        found.append(node)
+        if kind_of(node) in _BODIES:
+            break
+    return found
+
+
 def _find_implicit_types(scope: Base) -> dict[str, str]:
     """
     Find the type that a scope gives names without a type declaration, by
     their first letter.
-
-    A scope takes the types of its host, unless it is an interface body.
     """
-    hosts: list[Base] = []
-    for node in (scope, *walk_ancestors(scope)):
-        hosts.append(node)
-        if kind_of(node) in _BODIES:
-            break
-
     types = dict(_DEFAULT_IMPLICIT_TYPES)
-    for host in reversed(hosts):
+    for host in reversed(_list_typing_scopes(scope)):
         for statement in _list_statements(host):
             if kind_of(statement) != "Implicit_Stmt":
                 continue
@@ -743,6 +750,21 @@ def _find_implicit_types(scope: Base) -> dict[str, str]:
             else:
                 types.update(given)
     return types
+
+
+def _collect_dummy_names(scope: Base) -> set[str]:
+    """
+    Collect the lower-case names of a scope's dummy arguments, with those of
+    its ENTRY statements.
+    """
+    if kind_of(scope) not in _WITH_DUMMIES:
+        return set()
+
+    found = set(list_dummy_names(scope))
+    for statement in _list_statements(scope):
+        if kind_of(statement) == "Entry_Stmt":
+            found.update(get_entry_names(statement).dummy_arguments)
+    return found
 
 
 def _read_result_type(scope: Base) -> dict[str, str]:
@@ -759,12 +781,14 @@ def _read_result_type(scope: Base) -> dict[str, str]:
     return {get_result_name(header): str(spec)}
 
 
-def _read_variables(scope: Base) -> dict[str, _Variable]:
+def _read_variables(
+    scope: Base, dummies: Collection[str]
+) -> dict[str, _Variable]:
     """
     Read the variables that a scope declares, by lower-case name.
 
     One without a type declaration is there if another statement gives it an
-    attribute.
+    attribute. ``dummies`` are the scope's dummy arguments.
     """
     separate = _read_separate_attributes(scope)
     found: dict[str, _Variable] = {}
@@ -789,6 +813,19 @@ def _read_variables(scope: Base) -> dict[str, _Variable]:
             name: implicit[name[0]] for name in untyped if name[0] in implicit
         }
         types.update(_read_result_type(scope))
+
+        # An included file may declare the name otherwise, so other variables
+        # stay out.
+        # A dummy argument has to agree with interfaces that show its type.
+        # Few arrays are of a type that no domain binds.
+        if any(
+            kind_of(statement) == "Include_Stmt"
+            for host in _list_typing_scopes(scope)
+            for statement in _list_statements(host)
+        ):
+            types = {
+                name: types.get(name, "REAL") for name in untyped & set(dummies)
+            }
         found.update(
             (name, _Variable(types[name], separate[name]))
             for name in untyped & types.keys()
@@ -814,14 +851,8 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
     if owner is None:
         return set()
 
-    dummies: set[str] = set()
-    is_external = False
-    if kind_of(scope) in _WITH_DUMMIES:
-        dummies.update(list_dummy_names(scope))
-        for statement in _list_statements(scope):
-            if kind_of(statement) == "Entry_Stmt":
-                dummies.update(get_entry_names(statement).dummy_arguments)
-        is_external = kind_of(get_parent(scope)) == "Program"
+    dummies = _collect_dummy_names(scope)
+    is_external = kind_of(get_parent(scope)) == "Program"
 
     def needs_target(name: str, variable: _Variable) -> bool:
         attributes = variable.attributes
@@ -850,7 +881,7 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
 
     return {
         name
-        for name, variable in _read_variables(scope).items()
+        for name, variable in _read_variables(scope, dummies).items()
         if needs_target(name, variable)
     }
 
@@ -888,8 +919,8 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
     """
     Declare TARGET for variables without a type declaration.
 
-    ``TARGET :: a`` goes before the first statement that gives ``a`` one of
-    the attributes that this pass reads.
+    ``TARGET :: a`` goes before the first statement for which
+    ``_read_attributed_names`` gives ``a``.
     """
     pending = set(names)
     for statement in _list_statements(scope):
@@ -942,7 +973,7 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     tree = parse_fortran(text)
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
-    # A scope can have two specification parts (see ``_list_statements``).
+    # A scope can have several specification parts (see ``_list_statements``).
     # Nodes compare by content, so ``id`` tells the scopes apart.
     parts = walk(tree, Fortran2003.Specification_Part)
     scopes = {id(scope): scope for scope in map(get_parent, parts)}
