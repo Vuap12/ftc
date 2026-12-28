@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator
 from hashlib import sha256
+from typing import NamedTuple
 
 from fparser.two.Fortran2003 import (
     Allocate_Stmt,
@@ -21,6 +22,7 @@ from fparser.two.Fortran2003 import (
 )
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_do_counter,
     find_part,
@@ -250,6 +252,32 @@ def collect_other_names(node: Base) -> set[int]:
         elif kind in {"Actual_Arg_Spec", "Component_Spec"}:
             found.add(id(item.items[0]))
     return found
+
+
+class NamedArray(NamedTuple):
+    """A name in a statement and the array that it is."""
+
+    name: Name
+    binding: Binding
+
+
+def list_named_arrays(
+    analysis: SourceEffects, routine: Routine, node: Base
+) -> Iterator[NamedArray]:
+    """
+    List the names in ``node`` that are arrays the routine can name.
+
+    The names of ``collect_other_names`` are left out: ``t`` is no array in
+    ``b%t`` and in ``twice(t=1)``.
+    """
+    others = collect_other_names(node)
+    for name in walk(node, Name):
+        if id(name) in others:
+            continue
+
+        binding = analysis._find_binding(routine.scope, name)
+        if binding is not None and binding.rank:
+            yield NamedArray(name, binding)
 
 
 def find_do_variable(statement: Base) -> str | None:
