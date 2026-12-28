@@ -240,6 +240,73 @@ _SCALAR_REDUCTIONS = SELECTOR_REDUCTIONS | {
     "parity",
 }
 
+# Elemental functions beyond the selector rewrite set that can supply an
+# INTEGER dimension or LOGICAL mask to a reduction.
+_INTEGER_ELEMENTALS = frozenset(
+    {
+        "dshiftl",
+        "dshiftr",
+        "iabs",
+        "ibits",
+        "idim",
+        "idint",
+        "idnint",
+        "ifix",
+        "ishftc",
+        "isign",
+        "leadz",
+        "maskl",
+        "maskr",
+        "max0",
+        "max1",
+        "merge_bits",
+        "min0",
+        "min1",
+        "popcnt",
+        "poppar",
+        "shifta",
+        "shiftl",
+        "shiftr",
+        "trailz",
+    }
+)
+_LOGICAL_ELEMENTALS = frozenset(
+    {
+        "logical",
+        "btest",
+        "bge",
+        "bgt",
+        "ble",
+        "blt",
+        "lge",
+        "lgt",
+        "lle",
+        "llt",
+        "is_iostat_end",
+        "is_iostat_eor",
+    }
+)
+_OPERAND_ELEMENTALS = (
+    ELEMENTAL_INTRINSICS | _INTEGER_ELEMENTALS | _LOGICAL_ELEMENTALS
+)
+
+# Scalar integer functions that can supply DIM irrespective of input rank.
+_INTEGER_INQUIRIES = frozenset(
+    {
+        "bit_size",
+        "command_argument_count",
+        "digits",
+        "maxexponent",
+        "minexponent",
+        "precision",
+        "radix",
+        "range",
+        "selected_char_kind",
+        "selected_int_kind",
+        "selected_real_kind",
+    }
+)
+
 # The MERGE arguments that supply the result type.
 _MERGE_SOURCES = tuple(
     key for key in INTRINSICS["merge"].keywords if key != "mask"
@@ -1911,21 +1978,7 @@ class OperandRanks(NamedTuple):
         """Distinguish INTEGER and LOGICAL intrinsic results for DIM or MASK."""
         if name in _REDUCED_RESULTS:
             return _REDUCED_RESULTS[name]
-        if name in {
-            "logical",
-            "parity",
-            "btest",
-            "bge",
-            "bgt",
-            "ble",
-            "blt",
-            "lge",
-            "lgt",
-            "lle",
-            "llt",
-            "is_iostat_end",
-            "is_iostat_eor",
-        }:
+        if name in _LOGICAL_ELEMENTALS or name == "parity":
             return _Category.LOGICAL
         if name in {"merge", "transfer", "dot_product"}:
             if name == "merge":
@@ -1948,7 +2001,8 @@ class OperandRanks(NamedTuple):
         if (
             name in _SCALAR_REDUCTIONS
             or name in _LOCATIONS
-            or name in ELEMENTAL_INTRINSICS
+            or name in _OPERAND_ELEMENTALS
+            or name in _INTEGER_INQUIRIES
             or name in INTRINSICS
         ):
             return _Category.NUMERIC
@@ -2100,7 +2154,9 @@ class OperandRanks(NamedTuple):
             if mold.minimum:
                 return OperandRank(1)
             return mold
-        if name in ELEMENTAL_INTRINSICS:
+        if name in _INTEGER_INQUIRIES:
+            return OperandRank(0)
+        if name in _OPERAND_ELEMENTALS:
             return self.infer_elemental_rank(
                 get_actual_value(item) for item in actuals
             )

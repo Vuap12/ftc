@@ -464,7 +464,8 @@ class _ArrayUses:
             access = self.find_access(reference)
             return access.binding if access is not None else None
 
-        binding = self.analysis._find_binding(self.routine.scope, reference)
+        scope = find_source_scope(self.analysis, reference, self.routine.scope)
+        binding = self.analysis._find_binding(scope, reference)
         return (
             rename_binding_as_written(binding, reference)
             if binding is not None
@@ -503,9 +504,10 @@ class _ArrayUses:
         if stand_in is not None:
             reference = stand_in.reference
 
+        scope = find_source_scope(self.analysis, reference, self.routine.scope)
         access = find_known_access(
-            self.analysis, self.routine.scope, reference
-        ) or _find_whole_field(self.analysis, self.routine, reference)
+            self.analysis, scope, reference
+        ) or _find_whole_field(self.analysis, scope, reference)
         if access is None or "element_field" not in access.binding.attributes:
             return access
 
@@ -542,7 +544,7 @@ class _ArrayUses:
 
     def _list_object_arrays(self, name: Base) -> list[Binding]:
         """Resolve a whole object, including a type-bound call receiver."""
-        scope = self.routine.scope
+        scope = find_source_scope(self.analysis, name, self.routine.scope)
         if kind_of(name) == "Data_Ref":
             access = self.find_access(name)
             binding = access.binding if access is not None else None
@@ -1173,13 +1175,12 @@ class _ArrayUses:
             stand_in = find_stand_in(self.analysis, self.routine, ref)
             target = stand_in.reference if stand_in is not None else ref
 
-            access = find_known_access(
-                self.analysis, self.routine.scope, target
-            )
+            scope = find_source_scope(self.analysis, target, self.routine.scope)
+            access = find_known_access(self.analysis, scope, target)
             if access is None:
                 # ``objects%field``: the field of every element, which is the
                 # same array as that of one.
-                access = _find_whole_field(self.analysis, self.routine, target)
+                access = _find_whole_field(self.analysis, scope, target)
                 if access is not None:
                     self.moved.add(id(find_leading_name(ref)))
 
@@ -1712,9 +1713,10 @@ def list_fields_inside(
             if id(reference) in covered:
                 continue
 
-            access = find_known_access(analysis, routine.scope, reference)
+            scope = find_source_scope(analysis, reference, routine.scope)
+            access = find_known_access(analysis, scope, reference)
             if access is None:
-                access = _find_whole_field(analysis, routine, reference)
+                access = _find_whole_field(analysis, scope, reference)
 
             if (
                 access is not None
@@ -1835,7 +1837,7 @@ def list_same_fields(
 
 
 def _find_whole_field(
-    analysis: SourceEffects, routine: Routine, reference: Base
+    analysis: SourceEffects, scope: Scope, reference: Base
 ) -> ComponentAccess | None:
     """
     Find what ``objects%field`` accesses.
@@ -1849,14 +1851,14 @@ def _find_whole_field(
         return None
 
     objects, field = list_reference_parts(reference)
-    binding = analysis._find_binding(routine.scope, objects)
+    binding = analysis._find_binding(scope, objects)
     if binding is None or binding.rank < 1:
         return None
 
     subscripts = ",".join("1" * binding.rank)
     return find_known_access(
         analysis,
-        routine.scope,
+        scope,
         Data_Ref(f"{objects}({subscripts}) % {field}"),
     )
 

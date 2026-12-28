@@ -1306,6 +1306,39 @@ def test_whole_object_uses_imported_name(
 
 
 @pytest.mark.parametrize(
+    ("owner", "array", "statement", "access"),
+    [
+        RenamedObject("out", "x%in%c", "x%in = out%in", take),
+        RenamedObject("out", "out%in%c", "out%in = other", release),
+        RenamedObject("out", "out%in%c", "other = out%in", observe),
+        RenamedObject("obj", "obj%c", "x = holder(obj%c * 2)", take),
+        RenamedObject("obj", "x%c", "x = obj", take),
+        RenamedObject(
+            "out",
+            "out%in%c",
+            "if (out%in%c(1) > 3) call move_alloc(b, out%in%c)",
+            take,
+        ),
+    ],
+)
+def test_block_import_resolves_entry_object(
+    tmp_path, owner, array, statement, access
+):
+    imported = f"use data, only: x => {owner}"
+    block = dedent(f"""\
+        block
+          use data
+          {statement}
+        end block""")
+    entry_array = "x" + array[array.index("%") :]
+    host = prepare_imported_step(tmp_path, imported, entry_array, block)
+    check_access_before(host, statement, array, access)
+    if access != release:
+        assert release(entry_array) not in host
+        assert release(owner + entry_array[1:]) not in host
+
+
+@pytest.mark.parametrize(
     ("target", "caller_access"), [("obj", release), ("ext", None)]
 )
 def test_assignment_generic_belongs_to_extension(
@@ -1516,6 +1549,12 @@ def test_transfer_vector_selects_defined_assignment(
         "values(sum(matrix, sum([1])))",
         "values(sum(matrix, dim=sum([1])))",
         "values(sum(matrix, abs(1)))",
+        "values(sum(matrix, popcnt(1)))",
+        "values(sum(matrix, dim=popcnt(1)))",
+        "values(sum(matrix, trailz(2)))",
+        "values(sum(matrix, dim=trailz(2)))",
+        "values(maxloc(idx, btest(1, 0)))",
+        "values(maxloc(idx, mask=btest(1, 0)))",
         "values(sum(matrix, len_trim('x')))",
         "values(sum(matrix, dim=len_trim('x')))",
         "values(sum(matrix, merge(1, 1, n > 0)))",
@@ -1602,6 +1641,8 @@ def test_array_expression_selects_defined_assignment(
         "sum(matrix, logical(.true.))",
         "sum(matrix, merge(.true., .false., n > 0))",
         "maxloc(idx, len_trim('x'))",
+        "maxloc(idx, popcnt(1))",
+        "sum(matrix, btest(1, 0))",
         "sum(matrix, .not. logical(.false.))",
         "maxloc(idx, sum([1]))",
         "maxloc(reshape(idx, [2]), dim=1)",
