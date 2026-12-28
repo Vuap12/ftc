@@ -122,7 +122,7 @@ COPY_PATH = re.compile(
 NESTS_MODULE = "resident/extracted/fort_inline_*.f90"
 INTERFACE = "resident/entries/*/shared_interface.f90"
 
-# The record of every **Entry** that compiled, with its folder.
+# The record of every **Entry** that the compiler kept, with its folder.
 ENTRIES_RECORD = "resident/entries/device-entries.json"
 
 # The kind of the files of **Entries** and of their **Entry nests**.
@@ -592,7 +592,7 @@ class FileGroup(NamedTuple):
 
     identity: str
 
-    # None for files of no **Entry**.
+    # None if `ENTRIES_RECORD` names none for these files.
     entry: RecordedEntry | None
 
     # By path, with the hash masked.
@@ -610,7 +610,7 @@ class FileGroup(NamedTuple):
         nests = self.files.get(NESTS_MODULE)
         return nests.path if nests else None
 
-    def get_key(self) -> EntryKey | None:
+    def get_entry_key(self) -> EntryKey | None:
         """Get the **Routine** and lines of the **Entry**, if there is one."""
         return self.entry.key if self.entry else None
 
@@ -728,7 +728,7 @@ def pair_groups(
 
     pairing = pair_more(
         pairing,
-        lambda group: group.get_key() if has_same_source(group) else None,
+        lambda group: group.get_entry_key() if has_same_source(group) else None,
         equal_counts=True,
     )
 
@@ -744,7 +744,9 @@ def pair_groups(
 
     # Lines come last here, since another **Entry** can move to them.
     return pair_more(
-        pairing, limit_to_other_sources(FileGroup.get_key), equal_counts=False
+        pairing,
+        limit_to_other_sources(FileGroup.get_entry_key),
+        equal_counts=False,
     )
 
 
@@ -937,7 +939,7 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
         kinds.setdefault(key.kind, []).append(group)
 
     for alike in kinds.values():
-        alike.sort(key=lambda group: group.get_key() or ())
+        alike.sort(key=lambda group: group.get_entry_key() or ())
 
     return kinds
 
