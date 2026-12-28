@@ -5,7 +5,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates git build-essential make \
     gfortran-15 gcc-14 g++-14 python3 python3-venv python3-dev \
-    libfftw3-dev libopenblas-dev liblapack-dev time procps
+    libfftw3-dev libopenblas-dev liblapack-dev libssl-dev libcgal-dev time procps
 update-alternatives --install /usr/bin/gfortran gfortran /usr/bin/gfortran-15 100
 update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 100
 update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 100
