@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 from textwrap import dedent
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -121,33 +122,114 @@ def test_supported_entries_are_written_and_rejected_span_stays_with_caller(
     ).exists()
 
 
+class _Build(NamedTuple):
+    """The record and the files of compiled entries, the same in any folder."""
+
+    record: dict[str, Any]
+    files: dict[str, str]
+
+
+def compile_serial_and_pooled(tmp_path, exported) -> _Build:
+    """
+    Compile the entries of an export one by one and with a pool.
+
+    Both must give the same record and files. Returns them.
+    """
+
+    def expand(entry_nests):
+        return exported["retry"](
+            entry_nests["routine"],
+            entry_nests["first_line"],
+            entry_nests["last_line"],
+        )
+
+    def build(name, pool) -> _Build:
+        folder = tmp_path / name
+        record = compile_resident_entries(
+            exported, folder, expand=expand, pool=pool
+        )
+        return _Build(
+            json.loads(json.dumps(record).replace(str(folder), "@")),
+            {
+                str(path.relative_to(folder)): path.read_text().replace(
+                    str(folder), "@"
+                )
+                for path in folder.rglob("*")
+                if path.is_file()
+            },
+        )
+
+    serial = build("serial", None)
+    pool = make_compiling_pool(2)
+    assert pool is not None
+    with pool:
+        pooled = build("pooled", pool)
+    assert pooled == serial
+    return serial
+
+
 def test_entries_compiled_at_same_time_are_those_compiled_one_by_one(
     tmp_path,
 ):
-    exported = export(tmp_path)
-    pool = make_compiling_pool(2)
-    assert pool is not None
-    try:
-        records = [
-            compile_resident_entries(exported, tmp_path / name, pool=using)
-            for name, using in (("one", None), ("two", pool))
-        ]
-    finally:
-        pool.shutdown()
-    one, two = (
-        json.dumps(record).replace(str(tmp_path / name), "@")
-        for record, name in zip(records, ("one", "two"), strict=True)
+    build = compile_serial_and_pooled(tmp_path, export(tmp_path))
+    assert len(build.record["entries"]) == 1
+    assert len(build.record["rejected"]) == 1
+
+
+SWEEPS = RESIDENT / "entry_compilation/sweeps.f90"
+
+# The first lines of the nests of ``both`` and ``last``.
+# The second nest of ``both`` does not compile, so neither does their entry.
+FIRST_NEST, SECOND_NEST, LAST_NEST = 8, 11, 18
+
+
+def export_sweeps(tmp_path, *, sharing=(), unused=False):
+    """
+    Export the entries of SWEEPS: one that splits into its two nests, and a
+    later one.
+
+    The nests at the lines ``sharing`` share the directory of the later entry.
+    An ``unused`` later entry stands for part of the first nest, which
+    compiles.
+    """
+    exported = export_resident_entries(
+        [SWEEPS], ["sweeps::both", "sweeps::last"], tmp_path / "exported"
     )
-    assert one == two
-    files = [
-        sorted(
-            (path.relative_to(tmp_path / name), path.read_bytes())
-            for path in (tmp_path / name).rglob("*")
-            if path.is_file() and path.name != "device-entries.json"
-        )
-        for name in ("one", "two")
+    both, last = exported["entries"]
+    assert (both["first_line"], last["first_line"]) == (FIRST_NEST, LAST_NEST)
+    if unused:
+        first_span = both["source_loop_spans"][0]
+        last = {**last, "routine": both["routine"]}
+        last["alternative_of"] = [first_span]
+
+    def retry(*span):
+        more = exported["retry"](*span)
+        return {
+            **more,
+            "entries": [
+                {**item, "source_identity": last["source_identity"]}
+                if item["first_line"] in sharing
+                else item
+                for item in more["entries"]
+            ],
+        }
+
+    return {**exported, "entries": [both, last], "retry": retry}
+
+
+def list_kept_lines(build):
+    return [
+        item["entry_nests"]["first_line"] for item in build.record["entries"]
     ]
-    assert files[0] == files[1]
+
+
+def test_entry_split_into_nests_keeps_source_order(tmp_path):
+    build = compile_serial_and_pooled(tmp_path, export_sweeps(tmp_path))
+    assert list_kept_lines(build) == [FIRST_NEST, LAST_NEST]
+    assert [item["first_line"] for item in build.record["rejected"]] == [
+        SECOND_NEST
+    ]
+    assert len(build.files) == 9
 
 
 def test_in_process_compilation_writes_entry_as_command_line_writes_it(
