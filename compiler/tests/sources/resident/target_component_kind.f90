@@ -17,6 +17,7 @@ integer, parameter :: k=8
 type :: t
   integer(k) :: field
 end type
+type(t) :: outer
 contains
 subroutine choose(y,z)
 integer, parameter :: k=4
@@ -25,6 +26,16 @@ integer(k) :: local
 type(t) :: obj
 call run(y,obj%field)
 call run(z,local)
+end subroutine
+subroutine shadow(a,b)
+integer, parameter :: k=4
+type :: t
+  integer(k) :: field
+end type
+integer, intent(in) :: a(3), b(3)
+type(t) :: inner
+call run(a,outer%field)
+call run(b,inner%field)
 end subroutine
 end subroutine
 end module

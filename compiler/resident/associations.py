@@ -114,7 +114,6 @@ from compiler.resident.names import (
     ALWAYS_CALLING,
     ELEMENTAL,
     ELEMENTWISE_OPERATIONS,
-    Located,
     Modules,
     Named,
     Names,
@@ -897,13 +896,10 @@ class Scopes:
         self, path: Sequence[str], at: Base
     ) -> Declaration | None:
         """Find the declaration of a component through its visible variable."""
-        located = self.locate_selected(path, at)
-        return None if located is None else located.declaration
-
-    def locate_selected(self, path: Sequence[str], at: Base) -> Located | None:
-        """Find a selected component and the module that gives its type."""
         selected = self._find_selected(path, at)
-        return selected.located if isinstance(selected, Named) else None
+        if isinstance(selected, Named) and selected.located is not None:
+            return selected.located.declaration
+        return None
 
     def has_fixed_binding(self, receiver: Base, name: str, at: Base) -> bool:
         """Tell whether the object at a type-bound call fixes its binding."""

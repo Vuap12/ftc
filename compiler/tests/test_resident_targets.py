@@ -712,6 +712,8 @@ def test_component_kind_uses_declaring_scope(tmp_path):
     text = texts[source.name]
     assert "TARGET :: y(3)" in text
     assert "INTENT(IN) :: z(3)" in text
+    assert "TARGET :: a(3)" in text
+    assert "INTENT(IN) :: b(3)" in text
     check_syntax(tmp_path, texts)
 
 
@@ -984,32 +986,50 @@ def test_forwarded_component_requires_parent_only_for_its_own_storage(
     check_syntax(tmp_path, texts)
 
 
-@pytest.mark.parametrize("statement", ["obj = y", "call obj%assign(y)"])
-def test_assignment_forwards_to_unseen_binding(tmp_path, statement):
+@pytest.mark.parametrize(
+    ("store", "load"),
+    [("obj = x", "y = obj"), ("call obj%store(x)", "call obj%load(y)")],
+)
+def test_assignment_forwards_to_unseen_binding(tmp_path, store, load):
     module = dedent("""\
         module m
         type :: t
         contains
-        procedure :: assign
-        generic :: assignment(=)=>assign
+        procedure :: store
+        procedure, pass(rhs) :: load
+        generic :: assignment(=)=>store,load
         end type
         interface
-        subroutine assign(lhs,rhs)
+        subroutine store(lhs,rhs)
         import :: t
         class(t), intent(out) :: lhs
         integer, target, intent(in) :: rhs(3)
         end subroutine
+        subroutine load(lhs,rhs)
+        import :: t
+        integer, target, intent(out) :: lhs(3)
+        class(t), intent(in) :: rhs
+        end subroutine
         end interface
         contains
-        subroutine choose(y)
-        integer, intent(in) :: y(3)
+        subroutine idle()
+        end subroutine
+        subroutine choose(x,y,z,mask)
+        integer, intent(in) :: x(3)
+        integer, intent(out) :: y(3),z(3)
+        logical, intent(in) :: mask(3,3)
         type(t) :: obj
-        {statement}
+        {store}
+        {load}
+        z = count(mask,dim=1)
         end subroutine
         end module
-        """).format(statement=statement)
-    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
-    assert "TARGET :: y(3)" in texts["m.f90"]
+        """).format(store=store, load=load)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::idle",))
+    text = texts["m.f90"]
+    assert "TARGET :: x(3)" in text
+    assert "TARGET :: y(3)" in text
+    assert "INTENT(OUT) :: z(3)" in text
     check_syntax(tmp_path, texts)
 
 
@@ -1334,6 +1354,18 @@ OVERLOADS = (
     ),
     OverloadCase("all(v==1)", "flag", "logical(8) :: flag", "logical(4)"),
     OverloadCase("any(mask)", "flag", "logical(4) :: flag", "logical(8)"),
+    OverloadCase("[1,2]", "flag", "integer :: flag", "integer,dimension(:)"),
+    OverloadCase(
+        "int([1,2])", "flag", "integer :: flag", "integer,dimension(:)"
+    ),
+    OverloadCase("sum(matrix,parity(mask))+1", "flag", "integer :: flag(:)"),
+    OverloadCase("v(count(v==1,dim=1))", "flag", "integer :: flag(3)"),
+    OverloadCase(
+        "v(count(matrix==1,dim=1))",
+        "flag",
+        "integer :: flag",
+        "integer,dimension(:)",
+    ),
     OverloadCase("sum(matrix,parity(mask))", "flag", "integer :: flag(:)"),
     OverloadCase(
         "count(abs(matrix)>0,dim=1,kind=8)",

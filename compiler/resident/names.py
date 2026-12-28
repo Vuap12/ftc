@@ -228,9 +228,6 @@ class Located(NamedTuple):
 
     declaration: Declaration
 
-    # A component's kind names belong to the scope defining the type.
-    component_scope: Base | None = None
-
 
 def _read_type_name(located: Located) -> str | None:
     """
@@ -356,6 +353,11 @@ class DerivedType(NamedTuple):
     private_components: bool
 
     definition: Base
+
+    @property
+    def scope(self) -> Base | None:
+        """Scope in which the type names its parent and component kinds."""
+        return find_parent_past(self.definition, {"Specification_Part"})
 
 
 class Meaning[Offered: (Declaration, DerivedType)](NamedTuple):
@@ -1381,6 +1383,81 @@ class VisibleNames:
                 return exposure
         return None
 
+    def _find_in_scopes[Offered: (Declaration, DerivedType)](
+        self,
+        name: str,
+        table: Callable[[_Scope], Mapping[str, Offered | None]],
+        *,
+        type_name: bool = False,
+    ) -> Meaning[Offered] | None:
+        """
+        Find what the routine means by ``name`` in ``table``.
+
+        The name means what ``resolver.Resolver.find_meaning`` says.
+        ``table`` gives the variables or the derived types of a scope, and
+        ``type_name`` tells which.
+        Returns None if unknown.
+        """
+        found = self.modules.resolver.find_declared(
+            self.list_scopes(), name, type_name=type_name
+        )
+        return (
+            None if found is None else self.modules.read_meaning(found, table)
+        )
+
+    def _list_type_chain(
+        self, module: str | None, type_name: str | None
+    ) -> Iterator[Meaning[DerivedType]]:
+        """Yield the declared type followed by each parent the sources show."""
+        seen: set[tuple[str | None, str]] = set()
+        lookup: VisibleNames = self
+        while type_name is not None and (module, type_name) not in seen:
+            seen.add((module, type_name))
+            defined = lookup._find_derived_type(module, type_name)
+            if defined is None:
+                return
+            yield defined
+            module, type_name = defined.module, defined.value.parent
+            if type_name and module is None:
+                scope = defined.value.scope
+                if scope is not None:
+                    lookup = lookup.enter(scope)
+
+    def _find_derived_type(
+        self, module: str | None, name: str
+    ) -> Meaning[DerivedType] | None:
+        """
+        Find the derived type ``name`` and the module that defines it.
+
+        The type is looked for as ``module``, which declares what is of the
+        type, sees it or, where ``module`` is None, as the routine and its hosts
+        see it.
+        """
+        if module is not None:
+            return self.modules.find_within(
+                module, name, lambda offer: offer.types, type_name=True
+            )
+
+        return self._find_in_scopes(
+            name, lambda offer: offer.types, type_name=True
+        )
+
+    def find_component_owner(
+        self, module: str | None, type_name: str | None, name: str
+    ) -> Meaning[DerivedType] | None:
+        """
+        Find the type that declares the component ``name``.
+
+        The type is ``type_name`` as ``module`` sees it or, where ``module`` is
+        None, as the routine sees it.
+        A component that the type does not define is looked for in the type it
+        extends.
+        """
+        for owner in self._list_type_chain(module, type_name):
+            if name in owner.value.components:
+                return owner
+        return None
+
     def find_visible_module_variable(self, name: str) -> Entity | None:
         """Find a visible module variable, including names brought by BLOCKs."""
         found = self.modules.resolver.find_visible_declaration(
@@ -1812,28 +1889,6 @@ class Names(VisibleNames):
             return UNKNOWN
         return self.find_variable(name)
 
-    def _find_in_scopes[Offered: (Declaration, DerivedType)](
-        self,
-        name: str,
-        table: Callable[[_Scope], Mapping[str, Offered | None]],
-        *,
-        type_name: bool = False,
-    ) -> Meaning[Offered] | None:
-        """
-        Find what the routine means by ``name`` in ``table``.
-
-        The name means what ``resolver.Resolver.find_meaning`` says.
-        ``table`` gives the variables or the derived types of a scope, and
-        ``type_name`` tells which.
-        Returns None if unknown.
-        """
-        found = self.resolver.find_declared(
-            self.chain, name, type_name=type_name
-        )
-        return (
-            None if found is None else self.modules.read_meaning(found, table)
-        )
-
     def find_named(self, name: str) -> Named | None:
         """
         Find what the innermost scope that names ``name`` makes it.
@@ -2109,29 +2164,13 @@ class Names(VisibleNames):
             if found is None:
                 return None
 
-            found = self._locate_type_component(
+            owner = self.find_component_owner(
                 found.module, _read_type_name(found), name
             )
+            if owner is None:
+                return None
+            found = Located(owner.module, owner.value.components[name])
         return found
-
-    def _locate_type_component(
-        self, module: str | None, type_name: str | None, name: str
-    ) -> Located | None:
-        """
-        Locate the component ``name`` of a derived type, as ``locate`` does.
-
-        The type is ``type_name`` as ``module`` sees it or, where ``module`` is
-        None, as the routine sees it.
-        A component that the type does not define is looked for in the type it
-        extends.
-        """
-        for owner, derived in self._list_type_chain(module, type_name):
-            if name in derived.components:
-                scope = find_parent_past(
-                    derived.definition, {"Specification_Part"}
-                )
-                return Located(owner, derived.components[name], scope)
-        return None
 
     def has_trivial_finalization(self, declared: Declaration) -> bool:
         """
@@ -2183,38 +2222,6 @@ class Names(VisibleNames):
                     if read_generic_binding(binding).spec.lower() == name:
                         return not polymorphic
         return False
-
-    def _list_type_chain(
-        self, module: str | None, type_name: str | None
-    ) -> Iterator[Meaning[DerivedType]]:
-        """Yield the declared type followed by each parent the sources show."""
-        seen: set[tuple[str | None, str]] = set()
-        while type_name is not None and (module, type_name) not in seen:
-            seen.add((module, type_name))
-            defined = self._find_derived_type(module, type_name)
-            if defined is None:
-                return
-            yield defined
-            module, type_name = defined.module, defined.value.parent
-
-    def _find_derived_type(
-        self, module: str | None, name: str
-    ) -> Meaning[DerivedType] | None:
-        """
-        Find the derived type ``name`` and the module that defines it.
-
-        The type is looked for as ``module``, which declares what is of the
-        type, sees it or, where ``module`` is None, as the routine and its hosts
-        see it.
-        """
-        if module is not None:
-            return self.modules.find_within(
-                module, name, lambda offer: offer.types, type_name=True
-            )
-
-        return self._find_in_scopes(
-            name, lambda offer: offer.types, type_name=True
-        )
 
     def is_array(self, name: str) -> bool:
         """

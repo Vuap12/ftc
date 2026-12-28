@@ -2213,11 +2213,18 @@ def _find_rank_argument(
     )
 
 
+def _unknown_source_type(value: Base) -> None:
+    """Before export, resolved function results are unavailable."""
+    return None
+
+
 class OperandRanks(NamedTuple):
-    """Infer ranks of assignment operands with the current source bindings."""
+    """Infer operand ranks with the current source bindings."""
 
     scopes: Scopes
-    find_source_type: Callable[[Base], OriginalActualType | None]
+    find_source_type: Callable[[Base], OriginalActualType | None] = (
+        _unknown_source_type
+    )
 
     def infer_elemental_rank(self, arguments: Iterable[Base]) -> OperandRank:
         """All nonscalar operands of an elemental operation conform."""
@@ -2380,10 +2387,11 @@ class OperandRanks(NamedTuple):
     def infer_rank(self, argument: Base) -> OperandRank:
         """Infer the rank, or a lower bound when some axes are unknown."""
         argument = unwrap_parentheses(argument)
-        typed = _read_operand_type(argument, argument, self.scopes)
-        if typed is not None:
-            return OperandRank(typed.rank)
         kind = kind_of(argument)
+        if kind != "Intrinsic_Function_Reference":
+            typed = _read_operand_type(argument, argument, self.scopes)
+            if typed is not None:
+                return OperandRank(typed.rank)
         if kind == "Array_Constructor":
             return OperandRank(1)
         if self._has_intrinsic_operator(argument):
@@ -2397,6 +2405,8 @@ class OperandRanks(NamedTuple):
             return self._infer_selection_rank(argument)
 
         name = get_reference_name(argument)
+        if name in _SCALAR_RESULTS:
+            return OperandRank(0)
         actuals = list_actual_arguments(argument)
         if name in BOUND_INTRINSICS:
             return OperandRank(int(find_dim_argument(actuals) is None))
@@ -2547,22 +2557,26 @@ def _read_reference_type(
     owner = lookup.enter_declaration(found.origin)
     rank = _read_rank(declared)
     if kind == "Part_Ref":
-        rank = _read_selected_rank(operand, rank, at, scopes)
+        rank = _read_selected_rank(operand, rank, scopes)
     elif kind == "Data_Ref":
         *parents, last = list_path_parts(operand)
         if any(kind_of(part) != "Name" for part in parents):
             return None
-        for place in range(2, len(path) + 1):
-            component = scopes.locate_selected(path[:place], at)
-            if component is None or rank is None:
+        for place, name in enumerate(path[1:], start=2):
+            definition = owner.find_component_owner(
+                None, read_derived_type_name(declared.dtype), name
+            )
+            if definition is None or rank is None:
                 return None
-            declared = component.declaration
-            if component.component_scope is not None:
-                owner = lookup.enter(component.component_scope)
+            scope = definition.value.scope
+            if scope is None:
+                return None
+            declared = definition.value.components[name]
+            owner = owner.enter(scope)
             component_rank = _read_rank(declared)
             if place == len(path) and kind_of(last) == "Part_Ref":
                 component_rank = _read_selected_rank(
-                    last, component_rank, at, scopes
+                    last, component_rank, scopes
                 )
             if component_rank is None:
                 return None
@@ -2582,15 +2596,13 @@ def _read_intrinsic_result(
     a module that no source holds, may give the name another meaning.
     """
     name = get_reference_name(reference)
-    category = _SCALAR_RESULTS.get(name)
-    if (
-        name in _REDUCED_RESULTS
-        and find_dim_argument(list_actual_arguments(reference)) is None
-    ):
-        category = _REDUCED_RESULTS[name]
+    category = _SCALAR_RESULTS.get(name) or _REDUCED_RESULTS.get(name)
     if category is None or not means_intrinsic(name, at, scopes):
         return None
-    return _OperandType(category, 0)
+    if name in _SCALAR_RESULTS:
+        return _OperandType(category, 0)
+    rank = OperandRanks(scopes).infer_rank(reference)
+    return _OperandType(category, rank.minimum) if rank.exact else None
 
 
 def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
@@ -2618,7 +2630,7 @@ def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
 
 
 def _read_selected_rank(
-    reference: Base, rank: int | None, at: Base, scopes: Scopes
+    reference: Base, rank: int | None, scopes: Scopes
 ) -> int | None:
     """
     Read the rank of what subscripts select of an array of ``rank``: 0 for
@@ -2635,11 +2647,8 @@ def _read_selected_rank(
     if len(parts) != rank:
         return None
 
-    def infer_rank(part: Base) -> OperandRank:
-        found = _read_operand_type(part, at, scopes)
-        return OperandRank(found.rank) if found is not None else _UNKNOWN_RANK
-
-    selected = _infer_subscript_rank(parts, infer_rank)
+    ranks = OperandRanks(scopes)
+    selected = _infer_subscript_rank(parts, ranks.infer_rank)
     return selected.minimum if selected.exact else None
 
 
@@ -2748,19 +2757,12 @@ def _read_intrinsic_actual(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
     """Read the result of a scalar inquiry, reduction or conversion."""
-    conversion = get_reference_name(value)
-    # No resolved function results are available during preparation.
-    # An intrinsic can still establish rank without establishing type.
-    category = _SCALAR_RESULTS.get(conversion)
-    if category is not None:
-        rank = OperandRank(0)
-    else:
-        rank = OperandRanks(scopes, lambda _: None).infer_rank(value)
-        category = _REDUCED_RESULTS.get(conversion)
-    if category is not None and rank.exact:
-        base = "logical" if category == _Category.LOGICAL else "integer"
+    name = get_reference_name(value)
+    result = _read_intrinsic_result(value, at, scopes)
+    if result is not None:
+        base = "logical" if result.category == _Category.LOGICAL else "integer"
         kind = DEFAULT_KIND
-        if _REDUCED_RESULTS.get(conversion) == _Category.LOGICAL:
+        if _REDUCED_RESULTS.get(name) == _Category.LOGICAL:
             mask = _find_rank_argument(
                 list_actual_arguments(value), ("mask",), "mask"
             )
@@ -2774,7 +2776,7 @@ def _read_intrinsic_actual(
                 if argument and argument.intrinsic
                 else None
             )
-        elif dummies := _INQUIRY_ARGUMENTS.get(conversion):
+        elif dummies := _INQUIRY_ARGUMENTS.get(name):
             arguments = map_actual_arguments(
                 dummies, list_actual_arguments(value)
             )
@@ -2783,32 +2785,28 @@ def _read_intrinsic_actual(
                 if arguments
                 else None
             )
-        return _ActualType(rank.minimum, _IntrinsicType(base, kind))
+        return _ActualType(result.rank, _IntrinsicType(base, kind))
 
-    if conversion not in {"int", "real", "logical"}:
-        return _ActualType(rank.minimum, None) if rank.exact else None
-
-    dummies = (
-        ("l", "kind")
-        if conversion == "logical"
-        else INTRINSICS[conversion].keywords
-    )
-    name = dummies[0]
-    arguments = map_actual_arguments(dummies, list_actual_arguments(value))
-    if not arguments or name not in arguments:
+    if name not in {"int", "real", "logical"}:
         return None
-    operand = _read_actual_type(arguments[name], at, scopes)
+
+    dummies = ("l", "kind") if name == "logical" else INTRINSICS[name].keywords
+    source = dummies[0]
+    arguments = map_actual_arguments(dummies, list_actual_arguments(value))
+    if not arguments or source not in arguments:
+        return None
+    operand = _read_actual_type(arguments[source], at, scopes)
     if operand is None:
         return None
 
     kind = _read_result_kind(arguments, scopes.names.look_at(at))
-    if conversion == "real" and "kind" not in arguments:
+    if name == "real" and "kind" not in arguments:
         # REAL of a complex value preserves the kind of its real part.
         if operand.intrinsic is None:
             kind = None
         elif operand.intrinsic.base == "complex":
             kind = operand.intrinsic.kind
-    base = "integer" if conversion == "int" else conversion
+    base = "integer" if name == "int" else name
     return _ActualType(operand.rank, _IntrinsicType(base, kind))
 
 
@@ -2993,10 +2991,17 @@ def has_type_mismatch(
         if dummy is None:
             continue
         given = _read_actual_type(value, at, scopes)
+        expected_rank = _read_rank(dummy)
+        if not elemental and expected_rank is not None:
+            rank = (
+                OperandRank(given.rank)
+                if given is not None
+                else OperandRanks(scopes).infer_rank(value)
+            )
+            if rank.exact and expected_rank != rank.minimum:
+                return True
         if given is None:
             continue
-        if not elemental and _read_rank(dummy) not in {None, given.rank}:
-            return True
 
         wanted = _read_intrinsic_type(dummy.dtype, callee)
         supplied = given.intrinsic
