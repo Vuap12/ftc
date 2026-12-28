@@ -64,9 +64,9 @@ and flag calls that might reach unknown code.
 
 | Change by | Read from |
 | --- | --- |
-| Assignment, READ item, status or other specifier, ALLOCATE, DEALLOCATE | `list_changed_references` |
+| Assignment, `READ` item, status or other specifier, `ALLOCATE`, `DEALLOCATE` | `list_changed_references` |
 | Call | `list_changed_dummies` of each known target. An unknown target may change every Actual argument. |
-| READ of a namelist group | `Names.list_namelist_variables`. WRITE reads the same variables. |
+| `READ` of a namelist group | `Names.list_namelist_variables`. `WRITE` reads the same variables. |
 
 A namelist group makes the statement `publish` where:
 
