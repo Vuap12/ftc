@@ -13,8 +13,8 @@ from compiler.resident.project import Assumption
 from compiler.tests.resident_application_support import prepare_sources
 from compiler.tests.source_paths import RESIDENT
 
-# A loop that accumulates a maximum and also updates the array: no pass
-# rewrites the reduction, and the nest stays on the host.
+# A loop that accumulates a maximum of an element that another iteration
+# updates: no pass rewrites the reduction, and the nest stays on the host.
 MIXED_REDUCTION = dedent("""\
     module m
     implicit none
@@ -26,7 +26,7 @@ MIXED_REDUCTION = dedent("""\
       s = 0
       !$omp parallel do reduction(max:s)
       do i = 1, size(x)
-        s = max(s, abs(x(i)))
+        s = max(s, abs(x(1)))
         x(i) = x(i) + 1
       end do
       !$omp end parallel do
@@ -107,6 +107,35 @@ def test_reduction_alone_names_its_loop_line(tmp_path: Path) -> None:
     (reduction,) = prepared.project["reductions"]
     assert _read_line(reduction) == ("m.f90", 10)
     _assert_names_no_prepared_file(prepared.project, tmp_path)
+
+
+def test_nests_after_splits_keep_their_loop_lines(tmp_path: Path) -> None:
+    # Each split adds lines, so that those of the last loops lie past the end of
+    # the source.
+    loop = dedent("""\
+        !$omp parallel do reduction(max:s)
+        do i = 1, size(x)
+          s = max(s, abs(x(i)))
+          y(i) = x(i) + 1
+        end do
+        !$omp end parallel do
+        """)
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine step(x, y, s)
+        real(8), contiguous, intent(inout) :: x(:), y(:)
+        real(8), intent(inout) :: s
+        integer :: i
+        @LOOPS@
+        end subroutine
+        end module
+        """).replace("@LOOPS@\n", loop * 3)
+    prepared = prepare_sources(tmp_path, {"m.f90": source}, ("m::step",))
+
+    lines = [record["line"] for record in prepared.project["reductions"]]
+    assert sorted(lines) == [9, 9, 15, 15, 21, 21]
 
 
 def test_nests_stand_at_lines_of_their_files_around_includes(tmp_path: Path):
