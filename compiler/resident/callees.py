@@ -118,6 +118,7 @@ from compiler.resident.names import (
     list_kind_names,
     list_path_parts,
     list_subscripts,
+    read_derived_type_name,
     read_generic_specs,
     read_path,
 )
@@ -2213,7 +2214,7 @@ def _find_rank_argument(
     )
 
 
-def _unknown_source_type(value: Base) -> None:
+def _skip_source_lookup(value: Base) -> None:
     """Before export, resolved function results are unavailable."""
     return None
 
@@ -2223,7 +2224,7 @@ class OperandRanks(NamedTuple):
 
     scopes: Scopes
     find_source_type: Callable[[Base], OriginalActualType | None] = (
-        _unknown_source_type
+        _skip_source_lookup
     )
 
     def infer_elemental_rank(self, arguments: Iterable[Base]) -> OperandRank:
@@ -2563,16 +2564,10 @@ def _read_reference_type(
         if any(kind_of(part) != "Name" for part in parents):
             return None
         for place, name in enumerate(path[1:], start=2):
-            definition = owner.find_component_owner(
-                None, read_derived_type_name(declared.dtype), name
-            )
-            if definition is None or rank is None:
+            component = owner.select_component(declared.dtype, name)
+            if component is None or rank is None:
                 return None
-            scope = definition.value.scope
-            if scope is None:
-                return None
-            declared = definition.value.components[name]
-            owner = owner.enter(scope)
+            declared, owner = component
             component_rank = _read_rank(declared)
             if place == len(path) and kind_of(last) == "Part_Ref":
                 component_rank = _read_selected_rank(
@@ -2813,8 +2808,35 @@ def _read_intrinsic_actual(
 def _read_actual_type(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
-    """Read the type and rank of an actual argument where known."""
+    """Keep exact rank even when the argument type is unknown."""
     value = unwrap_parentheses(value)
+    known = _read_known_type(value, at, scopes)
+    if known is not None:
+        return known
+    rank = OperandRanks(scopes).infer_rank(value)
+    return _ActualType(rank.minimum, None) if rank.exact else None
+
+
+def _read_known_type(
+    value: Base, at: Base, scopes: Scopes
+) -> _ActualType | None:
+    """Read the type and rank of an actual argument where known."""
+    if kind_of(value) == "Array_Constructor":
+        # Without a Type spec all elements have the same type and kind.
+        for item in list_constructor_values(value):
+            if kind_of(item) == "Ac_Spec":
+                spec = find_part(item, "Intrinsic_Type_Spec")
+                if spec is None:
+                    return None
+                intrinsic = _read_intrinsic_type(
+                    str(spec), scopes.names.look_at(at)
+                )
+                return _ActualType(1, intrinsic)
+            element = _read_actual_type(item, at, scopes)
+            if element is not None and element.intrinsic is not None:
+                return element._replace(rank=1)
+        return None
+
     if kind_of(value) in _INTRINSIC_OPERATIONS:
         operands = []
         known = []
@@ -2991,17 +3013,10 @@ def has_type_mismatch(
         if dummy is None:
             continue
         given = _read_actual_type(value, at, scopes)
-        expected_rank = _read_rank(dummy)
-        if not elemental and expected_rank is not None:
-            rank = (
-                OperandRank(given.rank)
-                if given is not None
-                else OperandRanks(scopes).infer_rank(value)
-            )
-            if rank.exact and expected_rank != rank.minimum:
-                return True
         if given is None:
             continue
+        if not elemental and _read_rank(dummy) not in {None, given.rank}:
+            return True
 
         wanted = _read_intrinsic_type(dummy.dtype, callee)
         supplied = given.intrinsic
@@ -3310,16 +3325,6 @@ def read_receiver_type_name(
         found = scopes.find(path[0], at)
         type_spec = found.type_spec if isinstance(found, Named) else None
     return read_derived_type_name(type_spec)
-
-
-def read_derived_type_name(type_spec: str | None) -> str | None:
-    """Read the name from a TYPE or CLASS spec, or None for CLASS(*)."""
-    typed = (
-        None
-        if type_spec is None
-        else DERIVED_TYPE.fullmatch(normalize(type_spec))
-    )
-    return None if typed is None else typed[1]
 
 
 def _read_receiver_type(

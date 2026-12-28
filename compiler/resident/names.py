@@ -229,14 +229,13 @@ class Located(NamedTuple):
     declaration: Declaration
 
 
-def _read_type_name(located: Located) -> str | None:
-    """
-    Read the lower-case name of the derived type of what ``located`` locates.
-
-    ``holder`` for what ``type(holder) :: h`` declares, and None for a variable
-    of an intrinsic type.
-    """
-    typed = DERIVED_TYPE.fullmatch(normalize(located.declaration.dtype))
+def read_derived_type_name(type_spec: str | None) -> str | None:
+    """Read the name from a TYPE or CLASS spec, or None for CLASS(*)."""
+    typed = (
+        None
+        if type_spec is None
+        else DERIVED_TYPE.fullmatch(normalize(type_spec))
+    )
     return None if typed is None else typed[1]
 
 
@@ -1458,6 +1457,20 @@ class VisibleNames:
                 return owner
         return None
 
+    def select_component(
+        self, type_spec: str, name: str
+    ) -> tuple[Declaration, VisibleNames] | None:
+        """Read a component and enter the scope that defines its type."""
+        owner = self.find_component_owner(
+            None, read_derived_type_name(type_spec), name
+        )
+        if owner is None:
+            return None
+        scope = owner.value.scope
+        if scope is None:
+            return None
+        return owner.value.components[name], self.enter(scope)
+
     def find_visible_module_variable(self, name: str) -> Entity | None:
         """Find a visible module variable, including names brought by BLOCKs."""
         found = self.modules.resolver.find_visible_declaration(
@@ -1990,7 +2003,11 @@ class Names(VisibleNames):
     def find_module_type(self, dummy: str) -> DerivedType | None:
         """Find the type of a dummy if the routine's own module defines it."""
         declared = self.locate(dummy)
-        name = _read_type_name(declared) if declared is not None else None
+        name = (
+            read_derived_type_name(declared.declaration.dtype)
+            if declared is not None
+            else None
+        )
         if name is None or self.scopes[-1].module is None:
             return None
 
@@ -2145,7 +2162,11 @@ class Names(VisibleNames):
         The path is that of ``find_component_of``.
         """
         located = self._locate_components(found.located, components[:-1])
-        type_name = None if located is None else _read_type_name(located)
+        type_name = (
+            None
+            if located is None
+            else read_derived_type_name(located.declaration.dtype)
+        )
         defined = (
             self._find_derived_type(located.module, type_name)
             if located is not None and type_name is not None
@@ -2165,7 +2186,9 @@ class Names(VisibleNames):
                 return None
 
             owner = self.find_component_owner(
-                found.module, _read_type_name(found), name
+                found.module,
+                read_derived_type_name(found.declaration.dtype),
+                name,
             )
             if owner is None:
                 return None
@@ -2182,7 +2205,7 @@ class Names(VisibleNames):
         """
         if normalize(declared.dtype).startswith("class("):
             return False
-        name = _read_type_name(Located(None, declared))
+        name = read_derived_type_name(declared.dtype)
         if name is None:
             return False
 
@@ -2208,7 +2231,7 @@ class Names(VisibleNames):
         """
         polymorphic = normalize(receiver.declaration.dtype).startswith("class(")
         for _, derived in self._list_type_chain(
-            receiver.module, _read_type_name(receiver)
+            receiver.module, read_derived_type_name(receiver.declaration.dtype)
         ):
             for binding in walk(derived.definition):
                 if kind_of(binding) == "Specific_Binding":

@@ -986,6 +986,38 @@ def test_forwarded_component_requires_parent_only_for_its_own_storage(
     check_syntax(tmp_path, texts)
 
 
+@pytest.mark.parametrize("pointer", [True, False])
+def test_forwarded_component_uses_host_type(tmp_path, pointer):
+    field = "integer :: values(3)"
+    link = "integer, pointer :: values(:)"
+    module = dedent("""\
+        module m
+        contains
+        {work}
+        subroutine host(records)
+        type :: record
+        {member}
+        end type
+        type(record), intent(in) :: records(:)
+        contains
+        subroutine forward()
+        type :: record
+        {shadow}
+        end type
+        call work(records(1)%values)
+        end subroutine
+        end subroutine
+        end module
+        """).format(
+        work=WORK,
+        member=link if pointer else field,
+        shadow=field if pointer else link,
+    )
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    assert ("TARGET :: records(:)" in texts["m.f90"]) == (not pointer)
+    check_syntax(tmp_path, texts)
+
+
 @pytest.mark.parametrize(
     ("store", "load"),
     [("obj = x", "y = obj"), ("call obj%store(x)", "call obj%load(y)")],
@@ -1354,6 +1386,27 @@ OVERLOADS = (
     ),
     OverloadCase("all(v==1)", "flag", "logical(8) :: flag", "logical(4)"),
     OverloadCase("any(mask)", "flag", "logical(4) :: flag", "logical(8)"),
+    OverloadCase(
+        "int(sum(matrix,1),kind=8)",
+        "flag",
+        "integer(4) :: flag(:)",
+        "integer(8),dimension(:)",
+    ),
+    OverloadCase(
+        "parity(logical(btest(v,0),kind=8))",
+        "flag",
+        "logical(4) :: flag",
+        "logical(8)",
+    ),
+    OverloadCase(
+        "parity([.true._8])", "flag", "logical(4) :: flag", "logical(8)"
+    ),
+    OverloadCase(
+        "parity([logical(8):: .true.])",
+        "flag",
+        "logical(4) :: flag",
+        "logical(8)",
+    ),
     OverloadCase("[1,2]", "flag", "integer :: flag", "integer,dimension(:)"),
     OverloadCase(
         "int([1,2])", "flag", "integer :: flag", "integer,dimension(:)"

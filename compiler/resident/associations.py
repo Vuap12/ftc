@@ -935,15 +935,21 @@ class Scopes:
 
     def goes_through_pointer_component(self, reference: Base, at: Base) -> bool:
         """Tell whether a reference goes through a known pointer component."""
-        start = self._follow_reference(reference, at)
-        if start is None or start.named is None:
+        path = self.read_variable_path(reference, at)
+        if path is None:
             return False
-        for end in range(1, len(start.components) + 1):
-            selected = self.names.find_component_of(
-                start.named, start.components[:end]
-            )
-            if selected and selected.is_pointer:
+        start = self.locate_receiver(path, at)
+        if not isinstance(start, Receiver):
+            return False
+        type_spec, lookup, components = start
+        for name in components:
+            component = lookup.select_component(type_spec, name)
+            if component is None:
+                return False
+            declared, lookup = component
+            if "pointer" in declared.attributes:
                 return True
+            type_spec = declared.dtype
         return False
 
     def may_go_through_pointer(self, path: Sequence[str], at: Base) -> bool:

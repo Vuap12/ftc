@@ -62,7 +62,6 @@ from compiler.resident.callees import (
     match_calls,
     means_intrinsic,
     qualify_external,
-    read_derived_type_name,
     read_receiver_type_name,
     resolve_c_binding,
     takes_arguments,
@@ -80,6 +79,7 @@ from compiler.resident.names import (
     VisibleNames,
     list_entry_specifications,
     list_path_parts,
+    read_derived_type_name,
 )
 from compiler.resident.routines import (
     Routine,
