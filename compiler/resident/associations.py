@@ -924,6 +924,19 @@ class Scopes:
             return None
         return self.names.find_component_of(start.named, start.components)
 
+    def through_pointer_component(self, reference: Base, at: Base) -> bool:
+        """Tell whether a reference goes through a known pointer component."""
+        start = self._follow_reference(reference, at)
+        if start is None or start.named is None:
+            return False
+        for end in range(1, len(start.components) + 1):
+            selected = self.names.find_component_of(
+                start.named, start.components[:end]
+            )
+            if selected and selected.is_pointer:
+                return True
+        return False
+
     def may_go_through_pointer(self, path: Sequence[str], at: Base) -> bool:
         """
         Tell whether a part of a path of names at ``at`` may be a pointer.

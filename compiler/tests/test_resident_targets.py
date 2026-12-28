@@ -597,7 +597,14 @@ def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "attribute", ["", "!$ target :: x", "!$ target :: x, y"]
+    "attribute",
+    [
+        "",
+        "!$ target :: x",
+        "!$ target :: x, y",
+        "!$ target :: x; integer :: n",
+        "!$ integer :: n; target :: x",
+    ],
 )
 def test_field_registration_keeps_object_array_addressable(tmp_path, attribute):
     module = dedent(f"""\
@@ -620,6 +627,8 @@ def test_field_registration_keeps_object_array_addressable(tmp_path, attribute):
         assert "\nTARGET :: x\n" in texts["m.f90"]
         if "y" in attribute:
             assert "!$ TARGET :: y" in texts["m.f90"]
+        if ";" in attribute:
+            assert "!$ integer :: n" in texts["m.f90"]
         check_syntax(tmp_path, texts, flags=["-fopenmp"])
     else:
         assert "TARGET :: x(:)" in texts["m.f90"]
@@ -698,44 +707,46 @@ def test_matching_routines_match_their_callback_interfaces(tmp_path):
 
 
 def test_address_of_pointer_component_does_not_bind_parent_array(tmp_path):
-    api = tmp_path / "api.f90"
-    api.write_text(
-        dedent("""\
-        module api
-        use iso_c_binding
-        type :: record
-        integer(c_int),pointer :: value
-        end type
-        contains
-        subroutine apply(cb)
-        interface
-        subroutine cb(a)
-        import record
-        type(record),intent(in) :: a(:)
-        end subroutine
-        end interface
-        end subroutine
-        end module
-        """)
-    )
+    project = RESIDENT / "target_address"
+    _, texts = prepare_sources(tmp_path, [project / "m.f90"], ("m::idle",))
+    assert "TARGET :: x" not in texts["m.f90"]
+    check_syntax(tmp_path, texts, dependencies=[project / "api.f90"])
+
+
+@pytest.mark.parametrize(
+    "member", ["integer, pointer :: values(:)", "integer :: values(3)"]
+)
+@pytest.mark.parametrize("alias", [False, True])
+def test_forwarded_component_requires_parent_only_for_its_own_storage(
+    tmp_path, member, alias
+):
     module = dedent("""\
         module m
-        use api
-        use iso_c_binding
+        type :: record
+        {member}
+        end type
         contains
-        subroutine idle(x)
-        type(record),intent(in) :: x(:)
-        type(c_ptr) :: addr
-        addr=c_loc(x(1)%value)
-        end subroutine
-        subroutine choose()
-        call apply(idle)
+        {work}
+        subroutine forward(records)
+        type(record),intent(in) :: records(:)
+        {call}
         end subroutine
         end module
-        """)
-    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::idle",))
-    assert "TARGET :: x" not in texts["m.f90"]
-    check_syntax(tmp_path, texts, dependencies=[api])
+        """).format(
+        member=member,
+        work=WORK,
+        call=dedent("""\
+            associate (items => records(1)%values)
+            call work(items)
+            end associate""")
+        if alias
+        else "call work(records(1)%values)",
+    )
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    text = texts["m.f90"]
+    assert "TARGET :: x(3)" in text
+    assert ("TARGET :: records(:)" in text) == ("pointer" not in member)
+    check_syntax(tmp_path, texts)
 
 
 def test_defined_operations_forward_arrays_by_position(tmp_path):

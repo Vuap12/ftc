@@ -52,12 +52,12 @@ from compiler.frontend.syntax import (
     walk_ancestors,
 )
 from compiler.resident.editing import (
+    OPENMP_ONLY_LINE,
     Edit,
     apply_edits,
     read_indent,
     wrap_statement,
 )
-from compiler.resident.element_versions import OPENMP_ONLY_LINE
 from compiler.resident.named_constants import NO_CONSTANTS, IntegerConstants
 from compiler.resident.routines import (
     LOOP,

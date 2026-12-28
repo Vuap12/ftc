@@ -113,7 +113,7 @@ from compiler.resident.callees import (
     takes_arguments,
 )
 from compiler.resident.directives import read_active_variable
-from compiler.resident.element_versions import OPENMP_ONLY_LINE
+from compiler.resident.editing import OPENMP_ONLY_LINE, uncomment_openmp_line
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
     Modules,
@@ -1184,19 +1184,6 @@ def summarize_changes(
     a module, calls a routine that no source defines.
     """
     return ChangeSummaries(texts, outside_code)
-
-
-def uncomment_openmp_line(line: str) -> str:
-    """
-    Write a line as a compiler with OpenMP reads it.
-
-    A line that only OpenMP compiles loses its sentinel, its columns kept:
-    ``!$ tid = 0`` becomes ``   tid = 0``.
-    Any other line stays as it is.
-    """
-    if OPENMP_ONLY_LINE.match(line):
-        return line.replace("!$", "  ", 1)
-    return line
 
 
 def write_openmp_source(text: str) -> str | None:

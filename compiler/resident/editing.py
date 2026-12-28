@@ -31,6 +31,10 @@ from compiler.scopes.line_maps import is_tracing, note_change
 # it.
 INDENT = "  "
 
+# The start of a line that only OpenMP compiles: ``!$`` of ``!$ n = 1``, and
+# of a line that continues one, as ``!$& + 1`` does.
+OPENMP_ONLY_LINE = re.compile(r"\s*!\$(?:\s|&|$)")
+
 # The width past which a generated statement is continued on the next line.
 _WIDTH = 110
 
@@ -489,13 +493,27 @@ def normalize_line_ends(text: str) -> str:
     return _OTHER_LINE_ENDS.sub(" ", text.replace("\r\n", "\n"))
 
 
+def uncomment_openmp_line(line: str) -> str:
+    """
+    Write a line as a compiler with OpenMP reads it.
+
+    A line that only OpenMP compiles loses its sentinel, its columns kept:
+    ``!$ tid = 0`` becomes ``   tid = 0``.
+    Any other line stays as it is.
+    """
+    if OPENMP_ONLY_LINE.match(line):
+        return line.replace("!$", "  ", 1)
+    return line
+
+
 def separate_statements(text: str) -> str:
     """
     Put every statement that follows a semicolon on a line of its own.
 
     The line has the indentation of the one it was part of. A comment at the
     end of a line stays at the end of its last statement; an empty statement
-    goes. Comment lines are left as they are. For example,
+    goes. Each conditional OpenMP statement keeps its sentinel.
+    Ordinary comments stay as they are. For example,
 
         a = 1; b = 2  ! both
 
@@ -510,7 +528,13 @@ def separate_statements(text: str) -> str:
     origins: list[int] = []
     quote = ""
     for number, line in enumerate(text.splitlines(keepends=True), 1):
-        written, quote = _separate_line(line, quote)
+        active = uncomment_openmp_line(line)
+        written, quote = _separate_line(active, quote)
+        if active != line:
+            start = line.index("!$")
+            written = [
+                item[:start] + "!$" + item[start + 2 :] for item in written
+            ]
         output += written
         origins += [number] * len(written)
 

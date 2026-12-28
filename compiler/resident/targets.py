@@ -806,7 +806,7 @@ class _Targets:
             )
 
     def is_implicit(self, lookup: VisibleNames, name: str) -> bool:
-        """Check that no declaration or USE association can supply a name."""
+        """Rule out a declaration or USE association for this name."""
         origins = self.imports.find_origins(lookup.list_scopes(), name)
         return origins is not None and origins.is_empty()
 
@@ -850,6 +850,8 @@ class _Targets:
     ) -> ScopedName | None:
         """Follow a section or an associate name to its dummy argument."""
         if kind_of(value) not in {"Name", "Part_Ref", "Data_Ref"}:
+            return None
+        if scopes.through_pointer_component(value, at):
             return None
         reference = scopes.find_reference(read_base_name(value), at)
         if not isinstance(reference, Change):
