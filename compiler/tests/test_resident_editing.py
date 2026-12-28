@@ -50,6 +50,7 @@ from compiler.resident.routines import (
     find_local_candidate,
     list_routines,
     read_declarations,
+    read_separate_attributes,
 )
 from compiler.scopes.resident_syntax import write_text_of
 
@@ -364,6 +365,49 @@ def test_parent_found_past_kinds():
     assert find_parent_past(row, {"Section_Subscript_List"}) is target
     assert find_parent_past(row, ()) is target.items[1]
     assert find_parent_past(tree, ()) is None
+
+
+@pytest.mark.parametrize(
+    ("statement", "targets"),
+    [("target :: w(n)", {"w"}), ("TaRgEt :: W(2*n+1), T", {"w", "t"})],
+)
+def test_target_applies_only_to_listed_variables(statement, targets):
+    source = dedent(f"""\
+        subroutine s(w, n)
+        integer :: n
+        real :: w, t
+        {statement}
+        end subroutine
+        """)
+    given = read_separate_attributes(
+        walk(parse_fortran_once(source)), {"Target_Stmt", "Pointer_Stmt"}
+    )
+    assert set(given) == targets
+    assert given["w"]["Target_Stmt"] is not None
+    if "t" in targets:
+        assert given["t"] == {"Target_Stmt": None}
+
+
+def test_separate_statements_give_bounds_only_to_listed_entities():
+    source = dedent("""\
+        subroutine s(n)
+        integer :: n, k
+        parameter (k = 2)
+        intent(in) :: n
+        common /block/ c(k)
+        equivalence (c(k), e)
+        pointer (ip, p(n)), (iq, q)
+        end subroutine
+        """)
+    given = read_separate_attributes(walk(parse_fortran_once(source)))
+    assert set(given) == {"k", "n", "c", "e", "p", "q"}
+    assert given["k"] == {"Parameter_Stmt": None}
+    assert given["n"] == {"Intent_Stmt": None}
+    assert given["e"] == {"Equivalence_Stmt": None}
+    assert given["c"]["Equivalence_Stmt"] is None
+    assert str(given["c"]["Common_Stmt"]) == "k"
+    assert str(given["p"]["Cray_Pointer_Stmt"]) == "n"
+    assert given["q"] == {"Cray_Pointer_Stmt": None}
 
 
 def test_routine_declarations_and_calls_are_resolved():

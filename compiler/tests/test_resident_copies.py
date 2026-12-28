@@ -300,21 +300,59 @@ def test_arrays_handed_whole_are_tested_together(tmp_path):
     assert "call both(fort_copy1, fort_copy2)" in pair
 
 
-def test_array_that_is_neither_pointer_nor_target_keeps_its_temporary_alone(
-    tmp_path,
-):
-    # A dummy without INTENT gets no TARGET in the resident source: no pointer
-    # may point at it.
-    untargeted = WORK.replace(
-        "    real(8), intent(inout) :: y(-1:, -1:)\n",
-        "    real(8) :: y(-1:, -1:)\n",
+def declare_middle_argument(declaration):
+    """Replace the declaration of y and leave the call to scale in place."""
+    return WORK.replace(
+        "    real(8), intent(inout) :: y(-1:, -1:)", indent(declaration, "    ")
     )
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "real(8), target :: y(:,:)",
+        dedent("""\
+            real(8) :: y(:,:), w
+            TaRgEt :: w(4), Y"""),
+        "real(8), pointer :: y(:,:)",
+        dedent("""\
+            real(8) :: y(:,:)
+            PoInTeR :: y"""),
+    ],
+)
+def test_target_or_pointer_allows_contiguity_test(tmp_path, declaration):
+    work = declare_middle_argument(declaration)
+    calls = dedent("""\
+        shared => a
+        call middle(shared)""")
+    result, text = prepare_work(tmp_path, calls, work=work)
+    middle = read_routine_text(text, "middle")
+    assert "is_contiguous(y)" in middle
+    assert "fort_contig1 => y" in middle
+    dump_compiled_tree(result, tmp_path, "work.f90")
+
+
+@pytest.mark.parametrize("bound", [None, "4", "size(y,1)"])
+def test_array_without_pointer_or_target_keeps_only_its_temporary(
+    tmp_path, bound
+):
+    # A dummy without INTENT gets no TARGET, even when it gives w its size.
+    declaration = "real(8) :: y(-1:, -1:)"
+    if bound is not None:
+        declaration = dedent(f"""\
+            {declaration}
+            real(8) :: w
+            target :: w({bound})""")
+
+    untargeted = declare_middle_argument(declaration)
     result, text = prepare_work(tmp_path, "call middle(a)", work=untargeted)
+    dump_compiled_tree(result, tmp_path, "work.f90")
     assert [
         (row["untested"], row["temporaries"]) for row in result["copies"]
     ] == [("y is neither a pointer nor a target", True)]
     middle = read_routine_text(text, "middle")
     assert "is_contiguous" not in middle
+    assert "=> y" not in middle
     assert "call scale(fort_copy1)" in middle
     assert "unless" not in result["audit"][0]
 
