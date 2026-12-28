@@ -822,6 +822,16 @@ def write_column_source(statement):
 COLUMN_PRODUCT = "a(1:n, j) = b(1:n, j) * sum(b(:, j))"
 
 
+def prepare_column_entry(tmp_path, source):
+    """Prepare a column loop and check that it becomes one Entry."""
+    prepared, _ = prepare_sources(
+        tmp_path, {"columns.f90": source}, ("columns::step",)
+    )
+    assert prepared["selection"]["entries"] == 1
+    assert prepared["selection"]["rejected"] == []
+    return prepared
+
+
 @pytest.mark.parametrize(
     ("statement", "loops", "first_column"),
     [
@@ -854,9 +864,7 @@ def test_section_assignment_with_reduction_becomes_one_entry(
     tmp_path, statement, loops, first_column
 ):
     source = write_column_source(statement)
-    prepared, _ = prepare_sources(
-        tmp_path, {"columns.f90": source}, ("columns::step",)
-    )
+    prepared = prepare_column_entry(tmp_path, source)
     assert prepared["section_operations"] == [
         {
             "source": str(tmp_path / "columns.f90"),
@@ -865,8 +873,6 @@ def test_section_assignment_with_reduction_becomes_one_entry(
             "loops": loops,
         }
     ]
-    assert prepared["selection"]["entries"] == 1
-    assert prepared["selection"]["rejected"] == []
 
     text, _ = lower_section_operations(source, ["columns::step"])
     before, after = run_before_and_after(
@@ -884,11 +890,25 @@ def test_section_assignment_with_reduction_becomes_one_entry(
             "it reads other elements of a than it assigns",
         ),
         (
+            "a(1:n, j) = sum(b(:, j)) + b(1:missing, j)",
+            "missing is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = b(max(1, min(n, b(:, j) + sum(b(:, j)))), j)",
+            "an array is used as a subscript: MAX(1, MIN(n, b(:, j) + SUM(b(:, j))))",
+        ),
+        (
             "a(1:n, j) = sum(b(:, j)) + missing",
             "missing is not declared in the project's sources with all its attributes",
         ),
         (
             "a(1:n, j) = sum(b(:, j)) + FORT_aop1",
+            "fort_aop1 is not declared in the project's sources with all its attributes",
+        ),
+        (
+            dedent("""\
+                a(1:n, j) = sum(b(:, j)) + fort_&
+                &aoP1"""),
             "fort_aop1 is not declared in the project's sources with all its attributes",
         ),
     ],
@@ -915,10 +935,25 @@ def test_rejected_section_keeps_reduction_and_names_source(statement, reason):
 def test_column_reduction_without_combined_loops_keeps_entry(
     tmp_path, statement
 ):
-    prepared, _ = prepare_sources(
-        tmp_path,
-        {"columns.f90": write_column_source(statement)},
-        ("columns::step",),
+    prepare_column_entry(tmp_path, write_column_source(statement))
+
+
+def test_column_reduction_preserves_names_from_module(tmp_path):
+    # Even a 63-character name must leave room for short loop counters.
+    long_name = "fort_aop" + "9" * 55
+    source = write_column_source(
+        "a(1:n, j) = sum(b(:, j)) + fort_aop1_1 + fort_aop3_1"
+    ).replace(
+        "contains",
+        dedent(f"""\
+            integer :: FORT_aop1_1 = 2, FORT_aop3_1 = 5, {long_name}
+            contains"""),
     )
-    assert prepared["selection"]["entries"] == 1
-    assert prepared["selection"]["rejected"] == []
+    text, records = lower_section_operations(source, ["columns::step"])
+    assert records == [
+        {"routine": "columns::step", "line": 10, "loops": ["sum", "assignment"]}
+    ]
+    before, after = run_before_and_after(
+        tmp_path, source, RESIDENT / "section_operations/columns_main.f90", text
+    )
+    assert after == before

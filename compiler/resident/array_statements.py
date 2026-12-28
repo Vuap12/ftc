@@ -72,6 +72,7 @@ from compiler.resident.editing import (
     Numbered,
     Prefix,
     read_indent,
+    rename_in_lines,
     shares_lines,
     wrap_statement,
 )
@@ -86,7 +87,11 @@ from compiler.resident.routines import (
     normalize,
     read_line_span,
 )
-from compiler.scopes.resident_syntax import MANY_ASSIGNING, is_whole_axis
+from compiler.scopes.resident_syntax import (
+    MANY_ASSIGNING,
+    collect_other_names,
+    is_whole_axis,
+)
 
 from .forms import Form, parse_strict_form
 from .names import (
@@ -1642,10 +1647,26 @@ def _list_outermost_reductions(value: Base) -> list[Base]:
     ]
 
 
+def _list_section_numbers(tree: Base) -> set[int]:
+    """
+    Reserve the numbers of source names like fort_aop1 and fort_aop1_1.
+
+    A name may continue across lines. Skip only the numbers in use, since
+    starting after a long numeric suffix can make a counter name too long.
+    """
+    pattern = re.compile(rf"{Prefix.SECTION_LOOP}(\d+)(?:_\d+)?", re.IGNORECASE)
+    return {
+        int(match[1])
+        for name in walk(tree, Fortran2003.Name)
+        if (match := pattern.fullmatch(str(name)))
+    }
+
+
 def _write_section_statement(
     statement: Base,
     names: Names,
     numbers: Numbered,
+    reserved: set[int],
     indent: str,
     nested: bool = True,
 ) -> _Written | None:
@@ -1663,10 +1684,16 @@ def _write_section_statement(
     Returns None where the statement holds no such operation.
     Raises ``Unchanged``, with the reason, where one has to stay.
     """
+
+    def skip_reserved() -> None:
+        while numbers.next in reserved:
+            numbers.take()
+
     written = _Written([], [], [], [])
-    reductions: set[str] = set()
+    reductions: dict[str, str] = {}
     text = collapse_blanks(statement)
     for call in _list_outermost_reductions(statement.items[2]):
+        skip_reserved()
         reduced = _write_reduction(
             call, names, numbers.next, indent, alone=not nested
         )
@@ -1674,8 +1701,8 @@ def _write_section_statement(
             continue
 
         scalar = numbers.take_name()
-        reductions.add(scalar)
-        found = _find_in_code(text, [collapse_blanks(call)])
+        reductions[scalar] = collapse_blanks(call)
+        found = _find_in_code(text, [reductions[scalar]])
         if not found:
             raise Unchanged("the statement could not be taken apart")
 
@@ -1729,14 +1756,30 @@ def _write_section_statement(
         )
     ]
     if partial and _runs_long(partial, names):
-        made = write_nest(
-            assignment,
-            names,
-            numbers.take(),
-            indent,
-            prefix=Prefix.SECTION_LOOP,
-            reductions=reductions,
-        )
+        # The loops can drop a bound, as in b(1:m) assigned to a(1:n).
+        # Check the source bounds before combining the loops.
+        if reductions:
+            for triplet in walk(statement, Fortran2003.Subscript_Triplet):
+                other = collect_other_names(triplet)
+                for name in walk(triplet, Fortran2003.Name):
+                    if id(name) not in other:
+                        names.read_rank(str(name))
+
+        skip_reserved()
+        try:
+            made = write_nest(
+                assignment,
+                names,
+                numbers.take(),
+                indent,
+                prefix=Prefix.SECTION_LOOP,
+                reductions=reductions,
+            )
+        except Unchanged as reason:
+            # A rejected subscript, for example, can contain a reduction.
+            (original,) = rename_in_lines([str(reason)], reductions)
+            raise Unchanged(original.rstrip()) from reason
+
         if made is None:
             raise Unchanged("it assigns no array of this file")
 
@@ -1846,7 +1889,8 @@ def lower_section_operations(
 
     lines, edits = rewrite.lines, rewrite.edits
     records: list[SectionOperationRecord] = []
-    numbers = Numbered.start_after(Prefix.SECTION_LOOP, text)
+    numbers = Numbered(Prefix.SECTION_LOOP)
+    reserved = _list_section_numbers(rewrite.tree)
     modules = Modules.read(text, sources)
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
@@ -1890,6 +1934,7 @@ def lower_section_operations(
                     statement,
                     names,
                     numbers,
+                    reserved,
                     indent + (INDENT if condition is not None else ""),
                     nested,
                 )
@@ -1905,7 +1950,7 @@ def lower_section_operations(
                 ):
                     nested = True
                     written = _write_section_statement(
-                        statement, names, numbers, indent, nested
+                        statement, names, numbers, reserved, indent, nested
                     )
 
                 if written is not None:
