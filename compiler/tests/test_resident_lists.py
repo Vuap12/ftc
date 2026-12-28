@@ -120,7 +120,11 @@ def test_nests_over_one_list_become_entries_and_host_code_finds_lists_under_ever
     # One through a pointer that no element of a table holds reaches what no
     # array stands for.
     assert (
-        "      if (resident%active) call resident%publish()\nbox%points(2)%ustar = box%points(2)%ustar + 4 * by"
+        """\
+      if (resident%active) call resident%publish()
+    end block
+box%points(2)%ustar = box%points(2)%ustar + 4 * by
+"""
         in step
     )
     mean = read_routine_text(spliced, "mean")

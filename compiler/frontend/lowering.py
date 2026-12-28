@@ -1107,8 +1107,8 @@ class _Lowerer:
         Also accept CONTIGUOUS statements, IMPLICIT NONE and USE of an
         intrinsic module, such as `use iso_fortran_env`.
         """
-        # Check separate statements before deciding whether a CONTIGUOUS
-        # entity is a scalar, since one of them can supply its shape.
+        # Report an unsupported separate shape statement before treating
+        # the CONTIGUOUS entity as a scalar based on its type alone.
         statements: list[Base] = []
         contiguous: set[str] = set()
         for child in node.content:

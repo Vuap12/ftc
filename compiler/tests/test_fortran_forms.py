@@ -346,6 +346,36 @@ def test_pure_rank_access_avoids_runtime_calls(tmp_path, target):
     check_rank_rejection(tmp_path, prepared)
 
 
+@pytest.mark.parametrize("actual", ["resident", "fort_host"])
+def test_assumed_rank_call_keeps_actual_visible(tmp_path, actual):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill({actual})
+          real :: {actual}(:)
+          call update({actual})
+        end subroutine
+        subroutine update(x)
+          real :: x(..)
+          integer :: i
+          select rank (v => x)
+          rank (1)
+            do i = 1, size(v)
+              v(i) = v(i) + 1
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, texts = prepare_sources(
+        tmp_path, {"m.f90": source}, ("m::fill", "m::update")
+    )
+    before, _ = texts["m.f90"].lower().split("call update(")
+    assert "call resident%publish()" in before
+    check_rank_rejection(tmp_path, prepared)
+
+
 def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):
     source = dedent("""\
         module m
@@ -723,13 +753,15 @@ FORWARD = RankCall(
 def test_caller_takes_array_before_assumed_rank_call(
     tmp_path, selection, prefix
 ):
-    source = (ASSUMED_RANK / BETWEEN_ENTRIES.module).read_text()
-    header = "subroutine update(values)"
-    prepared, texts = prepare_sources(
-        tmp_path,
-        {BETWEEN_ENTRIES.module: source.replace(header, prefix + header)},
-        selection,
-    )
+    path = ASSUMED_RANK / BETWEEN_ENTRIES.module
+    source = path
+    if prefix:
+        text = path.read_text()
+        header = "subroutine update(values)"
+        assert text.count(header) == 1
+        source = text.replace(header, prefix + header)
+
+    prepared, texts = prepare_sources(tmp_path, {path.name: source}, selection)
     assert prepared["selection"]["entries"] == 2
     before, _ = texts[BETWEEN_ENTRIES.module].lower().split("call update(")
 

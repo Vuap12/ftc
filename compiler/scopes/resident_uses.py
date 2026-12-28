@@ -92,6 +92,7 @@ from compiler.scopes.resident_syntax import (
     DERIVED_TYPE,
     DO_STATEMENT,
     EXISTS,
+    GENERATED,
     LEAVING,
     OPAQUE,
     REENTRANT,
@@ -328,7 +329,8 @@ class ArrayUses(NamedTuple):
     # ``is_askable_pointer``).
     pointers: set[str]
 
-    # Whether the host touches data for which it has no fixed-rank Binding.
+    # Whether assumed-rank access needs publication because the host
+    # cannot name the array in a runtime block.
     touches_assumed_rank: bool = False
 
 
@@ -347,6 +349,7 @@ class _ArrayUses:
         self.released: set[str] = set()
         self.changed: set[int] = set()
         self.touches_assumed_rank = False
+        self.hands_assumed_rank = False
 
         # The names that are whole arrays handed to a routine, by identity.
         self.passed: set[int] = set()
@@ -527,6 +530,7 @@ class _ArrayUses:
             if actual.assumed_rank:
                 # The callee cannot request Host access without a known
                 # rank, so the caller takes the array before handing it on.
+                self.hands_assumed_rank = True
                 self.elsewhere.update(self._note_written_argument(value))
                 continue
 
@@ -1037,6 +1041,18 @@ class _ArrayUses:
         for name in walk_nodes(node):
             if not isinstance(name, Name):
                 continue
+
+            # A caller can usually take the actual by name.
+            # If a runtime import or generated local could hide a name
+            # in the call, publish in a separate block instead.
+            if self.hands_assumed_rank:
+                identifier = str(name).lower()
+                if identifier in {
+                    "resident",
+                    "c_loc",
+                    "c_size_t",
+                } or identifier.startswith(GENERATED):
+                    self.touches_assumed_rank = True
 
             if has_assumed_rank and is_assumed_rank_name(
                 self.analysis, scope, name, self.others
