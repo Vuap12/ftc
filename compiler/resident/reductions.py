@@ -105,7 +105,10 @@ from compiler.frontend.syntax import (
     find_part,
     get_assignment_target,
     get_assignment_value,
+    get_construct_name,
+    get_label,
     get_reference_name,
+    get_source_line,
     is_inside,
     kind_of,
     list_children,
@@ -2632,8 +2635,33 @@ def _sum_in_copies(
     return _Summed(text, declarations)
 
 
+def _has_name_or_label(statement: Base) -> bool:
+    """
+    Tell whether a statement has a construct name or a label, which no copy of
+    it in the same routine may repeat.
+    """
+    return (
+        get_construct_name(statement) is not None
+        or get_label(statement) is not None
+    )
+
+
+def _is_trailing_comment(node: Base) -> bool:
+    """
+    Tell whether a node is a comment that follows a statement on its line.
+
+    A copy of the statement's lines already holds it.
+    """
+    return kind_of(node) == "Comment" and not get_source_line(
+        node
+    ).lstrip().startswith("!")
+
+
 class _SplitBody(NamedTuple):
-    """Assignments under counted loops, with comments for the first copy."""
+    """
+    Assignments under counted loops, with comments on lines of their own for
+    the first copy.
+    """
 
     chain: list[Loop]
     body: list[Base]
@@ -2651,7 +2679,8 @@ class _SplitBody(NamedTuple):
         """Copies must count alike and only accumulations may carry values."""
         names = calls.scopes.names
         return (
-            _loops_count_alike(self.chain, self.statements, calls)
+            not any(_has_name_or_label(loop.statement) for loop in self.chain)
+            and _loops_count_alike(self.chain, self.statements, calls)
             and not _carries_scalars(
                 self.statements, self.computed.difference(accumulating)
             )
@@ -2686,7 +2715,11 @@ def _read_split_body(nest: Base) -> _SplitBody | None:
     if any(item.read_counting() is None for item in chain):
         return None
 
-    body = chain[-1].list_body(comments=True)
+    body = [
+        item
+        for item in chain[-1].list_body(comments=True)
+        if not _is_trailing_comment(item)
+    ]
     statements = [item for item in body if kind_of(item) != "Comment"]
     if any(kind_of(item) != "Assignment_Stmt" for item in statements):
         return None
@@ -2773,6 +2806,7 @@ def _divide_scattered_additions(
     - adds through fewer than two tuples, or through one whose element no value
       of the nest chooses (the proof takes such a nest as it is);
     - assigns an element in another way;
+    - has a construct name or a label that each nest would hold;
     - has loops whose copies would not count alike (``_loops_count_alike``);
     - reads a scalar before the iteration assigns it;
     - reads an array that it adds to anywhere but in the addition;
@@ -2816,7 +2850,11 @@ def _divide_scattered_additions(
         elif not _adds_to(item, target[0]) or read & arrays - {target[0]}:
             return None
 
-    if not split.can_copy(calls, body, arrays):
+    if any(
+        _has_name_or_label(item)
+        for item in body
+        if kind_of(get_assignment_target(item)) == "Name"
+    ) or not split.can_copy(calls, body, arrays):
         return None
 
     return [
@@ -4636,6 +4674,7 @@ def _divide_accumulations(
     - is not a chain of counted loops around assignments alone;
     - accumulates none of the scalars, or does nothing else;
     - names one of them in another way than in its accumulation;
+    - has a construct name or a label that both nests would hold;
     - has loops whose copies would not count alike (``_loops_count_alike``);
     - reads a scalar before the iteration assigns it;
     - writes or counts with a variable that another name may reach, or lies in
@@ -4717,6 +4756,11 @@ def _divide_accumulations(
             name in split.arrays
             for statement in taken
             for name in list_names_in(get_assignment_value(statement))
+        )
+        or any(
+            _has_name_or_label(item)
+            for item in taken
+            if any(item is other for other in others)
         )
         or not split.can_copy(calls, taken, split.arrays)
         or not split.can_copy(calls, others, set(accumulating))

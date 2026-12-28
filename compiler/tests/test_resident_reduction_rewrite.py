@@ -784,6 +784,55 @@ def test_nest_whose_parts_depend_on_each_other_is_not_split(old, new):
     assert "r(i,j,k) = " in text[text.index("bnorm = 0") :]
 
 
+def test_split_copies_each_commented_statement_once():
+    commented = _edit(
+        RESIDUAL,
+        [
+            ("do i = 1, nx", "do i = 1, nx  ! points"),
+            ("t = abs(b(i,j,k))", "t = abs(b(i,j,k))  ! size"),
+            (
+                "          r(i,j,k) = b(i,j,k) - a(i,j,k)",
+                """\
+          ! Update.
+          r(i,j,k) = r(i,j,k) - a(i,j,k)  ! step""",
+            ),
+            ("bnorm = max(bnorm, t)", "bnorm = max(bnorm, t)  ! largest"),
+        ],
+    )
+    text, records = lower_reductions(commented, ["solve::residual"])
+    assert records[0].get("split") == ["bnorm"]
+    assert (
+        """\
+    do k = 1, nz  !$fort private(i, j, k, t)
+      do j = 1, ny
+        do i = 1, nx  ! points
+          t = abs(b(i,j,k))  ! size
+          ! Update.
+          r(i,j,k) = r(i,j,k) - a(i,j,k)  ! step
+        end do
+      end do
+    end do
+"""
+        in text
+    )
+    assert "tag" in records[1]
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        [
+            ("do k = 1, nz", "planes: do k = 1, nz"),
+            ("    end do\n    bnorm", "    end do planes\n    bnorm"),
+        ],
+        [("          t = abs", "       10 t = abs")],
+    ],
+    ids=["construct name", "label"],
+)
+def test_nest_whose_copies_would_repeat_name_or_label_is_not_split(edits):
+    assert not _is_split(_edit(RESIDUAL, edits))
+
+
 # RESIDUAL with r a dummy argument, which no function written elsewhere sees,
 # and an accumulation that calls a function written inside the routine that
 # names nothing but its argument.
