@@ -87,6 +87,7 @@ from git_tools import SetupError, export_commit, find_root, resolve_commit
 # Import the head's compiler only after use_compiler_of selects its export.
 if TYPE_CHECKING:
     from compiler.resident.comparison import Preparation
+    from compiler.resident.yields import EntryKey
 
 DESCRIPTION = Path("benchmarks/elmm/master.toml")
 VARIANT = "dp"
@@ -116,8 +117,10 @@ COPY_PATH = re.compile(
     r"^(resident/(?!entries/)(?:.+/)?)([0-9a-f]{12})(?=_[^/]+$)"
 )
 
-# The path of any module of **Entry nests**, with its hash masked.
+# The paths of the modules that an **Entry** has, with their hash masked: that
+# of its **Entry nests** and its interface.
 NESTS_MODULE = "resident/extracted/fort_inline_*.f90"
+INTERFACE = "resident/entries/*/shared_interface.f90"
 
 # The kind of the files of **Entries** and of their **Entry nests**.
 # It sorts before all other kinds, which are paths or file names.
@@ -536,24 +539,8 @@ def compare_preparations(
     return SAME
 
 
-class EntryName(NamedTuple):
-    """
-    The **Routine key** of an **Entry** and the lines of its **Nests**.
-
-    The compiler's `EntryKey` is the same, but an older head may lack it.
-    """
-
-    routine: str
-    spans: tuple[tuple[int, int], ...]
-
-    def format(self) -> str:
-        """Write the name as `flow::step, lines 10-20, 22-30`."""
-        spans = ", ".join(f"{first}-{last}" for first, last in self.spans)
-        return f"{self.routine}, lines {spans}"
-
-
 class GeneratedFile(NamedTuple):
-    """A generated file without what differs between any two preparations."""
+    """A generated file, with the hashes in its text apart from the text."""
 
     # Relative to the preparation.
     path: str
@@ -561,9 +548,8 @@ class GeneratedFile(NamedTuple):
     # The digest of the text without its root, hashes and IDs.
     digest: str
 
-    # The hashes of the names in the text, in order.
-    # The first is that of the **Entry** or module that the file defines, if
-    # it defines one.
+    # The hashes of the names in the text, by pattern and then in order.
+    # For a module of an **Entry**, the first is that of its own name.
     hashes: tuple[str, ...]
 
 
@@ -591,7 +577,7 @@ class FileGroup(NamedTuple):
     identity: str
 
     # None for files of no **Entry**.
-    entry: EntryName | None
+    entry: EntryKey | None
 
     # By path, with the hash masked.
     files: dict[str, GeneratedFile]
@@ -613,21 +599,29 @@ class FileGroup(NamedTuple):
             (masked, file.digest) for masked, file in self.files.items()
         )
 
-    def get_nests(self) -> str | None:
+    def get_nests_digest(self) -> str | None:
         """Get the digest of the **Entry nests**, if there are any."""
         nests = self.files.get(NESTS_MODULE)
         return nests.digest if nests else None
 
-    def get_code(self) -> tuple[tuple[str, str], ...] | None:
+    def get_code_digests(self) -> tuple[tuple[str, str], ...] | None:
         """Get the digests without the **Entry nests**, if any are left."""
         return (
             tuple(
-                (masked, file.digest)
-                for masked, file in self.files.items()
+                (masked, digest)
+                for masked, digest in self.get_digests()
                 if masked != NESTS_MODULE
             )
             or None
         )
+
+    def get_defined_hashes(self) -> dict[str, str]:
+        """Get the hash in the name of each module that the files define."""
+        return {
+            masked: self.files[masked].hashes[0]
+            for masked in (NESTS_MODULE, INTERFACE)
+            if masked in self.files and self.files[masked].hashes
+        }
 
 
 class GroupPair(NamedTuple):
@@ -642,7 +636,7 @@ class Pairing(NamedTuple):
 
     pairs: list[GroupPair]
 
-    # The groups without a partner, in the order of their lines.
+    # The groups without a partner, in the same order as before.
     removed: Sequence[FileGroup]
     added: Sequence[FileGroup]
 
@@ -663,17 +657,17 @@ def limit_to_routine(read_evidence: ReadEvidence) -> ReadEvidence:
     return read_with_routine
 
 
-# What shows that two groups are the same, strongest first.
+# What two groups can share that shows they are the same, strongest first.
 # A hash covers the whole files of a **Routine** and its **Helpers**, so it can
 # change while the code of an **Entry** stays.
-SHARED_CODE: tuple[ReadEvidence, ...] = (
+EVIDENCE: tuple[ReadEvidence, ...] = (
     lambda group: group.identity,
     FileGroup.get_module_path,
     limit_to_routine(FileGroup.get_digests),
-    limit_to_routine(FileGroup.get_nests),
-    limit_to_routine(FileGroup.get_code),
-    FileGroup.get_nests,
-    FileGroup.get_code,
+    limit_to_routine(FileGroup.get_nests_digest),
+    limit_to_routine(FileGroup.get_code_digests),
+    FileGroup.get_nests_digest,
+    FileGroup.get_code_digests,
 )
 
 
@@ -681,32 +675,30 @@ def pair_in_order(
     before: Sequence[FileGroup], now: Sequence[FileGroup]
 ) -> list[GroupPair]:
     """
-    Pair groups that share evidence, in the order of their lines.
+    Pair groups that share evidence, in the order given.
 
-    Where one side has more of them, those at the same lines come first.
+    Where one side has more of them, **Entries** at the same lines come first.
     """
     pairs: list[GroupPair] = []
     if len(before) != len(now):
-        by_lines = {group.entry: group for group in now}
-        pairs = [
-            GroupPair(group, by_lines.pop(group.entry))
-            for group in before
-            if group.entry in by_lines
-        ]
+        by_lines = {group.entry: group for group in now if group.entry}
+        for group in before:
+            if group.entry and (same := by_lines.pop(group.entry, None)):
+                pairs.append(GroupPair(group, same))
 
-    left = leave_out(pairs, before, now)
+    left = make_pairing(pairs, before, now)
     return pairs + [
         GroupPair(old, new)
         for old, new in zip(left.removed, left.added, strict=False)
     ]
 
 
-def leave_out(
+def make_pairing(
     pairs: list[GroupPair],
     before: Sequence[FileGroup],
     now: Sequence[FileGroup],
 ) -> Pairing:
-    """Leave the groups in `pairs` out of those without a partner."""
+    """Find the groups that `pairs` leave without a partner."""
     paired_before = {pair.before.identity for pair in pairs}
     paired_now = {pair.now.identity for pair in pairs}
     return Pairing(
@@ -722,8 +714,8 @@ def pair_more(
     """
     Pair groups without a partner by one kind of evidence.
 
-    With `equal_counts`, only evidence that equally many groups of both sides
-    share counts.
+    With `equal_counts`, evidence only pairs groups where equally many of each
+    side share it.
     """
     removed: dict[object, list[FileGroup]] = {}
     for group in pairing.removed:
@@ -741,7 +733,7 @@ def pair_more(
         ):
             pairs += pair_in_order(before, now)
 
-    return leave_out(pairs, pairing.removed, pairing.added)
+    return make_pairing(pairs, pairing.removed, pairing.added)
 
 
 def pair_groups(
@@ -755,7 +747,7 @@ def pair_groups(
     """
     pairing = Pairing([], before, now)
     for equal_counts in (True, False):
-        for read_evidence in SHARED_CODE:
+        for read_evidence in EVIDENCE:
             pairing = pair_more(
                 pairing, read_evidence, equal_counts=equal_counts
             )
@@ -764,54 +756,56 @@ def pair_groups(
     return pair_more(pairing, lambda group: group.entry, equal_counts=False)
 
 
-def read_entry_names(preparation: Path) -> dict[str, EntryName]:
+def read_entry_keys(preparation: Path) -> dict[str, EntryKey]:
     """Read which **Entry** each folder in `resident/entries` holds."""
-    names = {}
+    from compiler.resident.yields import EntryKey
+
+    keys = {}
     for package in json.loads((preparation / "packages.json").read_text()):
         for item in package["entries"]:
-            # Earlier compilers wrote the **Routine key** as `procedure`.
-            nests = item["entry_nests"]
-            routine = nests.get("routine") or nests["procedure"]
-            names[Path(item["directory"]).name] = EntryName(
-                routine,
+            # Earlier compilers wrote `region` and `procedure`.
+            # The compiler's own reader takes only the current names.
+            nests = item.get("entry_nests") or item["region"]
+            keys[Path(item["directory"]).name] = EntryKey(
+                nests.get("routine") or nests["procedure"],
                 tuple(
                     (first, last) for first, last in nests["source_loop_spans"]
                 ),
             )
 
-    return names
+    return keys
 
 
-def read_copied_sources(preparation: Path, root: str) -> dict[str, str]:
+def read_copied_sources(preparation: Path, side_root: str) -> dict[str, str]:
     """
     Read which source the copies with each hash are of.
 
     `make_distinct_name` of the compiler hashes the path of the source, which
-    depends on the `root`.
+    depends on the `side_root`.
     """
     record = json.loads((preparation / "prepared.json").read_text())
     return {
         hashlib.sha256(path.encode()).hexdigest()[:12]: path.replace(
-            root, ROOT, 1
+            side_root, ROOT, 1
         )
         for path in (source["original"] for source in record["sources"])
     }
 
 
 def read_group_key(
-    path: str, folders: Mapping[str, str], sources: Mapping[str, str]
+    path: str, entry_hashes: Mapping[str, str], sources: Mapping[str, str]
 ) -> GroupKey:
     """
     Read which group the file at `path` belongs to.
 
-    `folders` gives the hash of an **Entry** by its first digits, and
+    `entry_hashes` gives the hash of an **Entry** by its first digits, and
     `sources` the source by the hash of its copies.
     """
     if match := ENTRY_PATH.match(path):
         return GroupKey(ENTRY_KIND, match[2])
 
     if match := NESTS_PATH.match(path):
-        return GroupKey(ENTRY_KIND, folders.get(match[2], match[2]))
+        return GroupKey(ENTRY_KIND, entry_hashes.get(match[2], match[2]))
 
     if match := COPY_PATH.match(path):
         return GroupKey(
@@ -829,11 +823,11 @@ def mask_path(path: str) -> str:
 
 
 def read_generated_file(
-    file: Path, path: str, root: str, sources: Mapping[str, str]
+    file: Path, path: str, side_root: str, sources: Mapping[str, str]
 ) -> GeneratedFile:
     """Read a file, masking only where the compiler writes a hash or an ID."""
     # The sources of an application may not be UTF-8.
-    text = os.fsdecode(file.read_bytes()).replace(root, ROOT)
+    text = os.fsdecode(file.read_bytes()).replace(side_root, ROOT)
 
     text = GRAPH_ID.sub(r"\1*", text)
     text = CONTRACT_DIGEST.sub(r"\1*", text)
@@ -844,8 +838,11 @@ def read_generated_file(
     hashes: list[str] = []
 
     def mask_name(name: re.Match[str]) -> str:
-        """Keep the hash apart from the text."""
-        hashes.append(sources.get(name[2], name[2]))
+        """Name the source of a copy, and keep any other hash apart."""
+        if name[2] in sources:
+            return f"{name[1]}{sources[name[2]]}"
+
+        hashes.append(name[2])
         return f"{name[1]}*"
 
     for pattern in HASHED_NAMES:
@@ -864,18 +861,18 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
     preparation = side.preparation.resolve()
 
     # The export lies beside the preparation, in the report or in the cache.
-    root = f"{preparation.parent}/"
+    side_root = f"{preparation.parent}/"
 
     try:
-        entries = read_entry_names(preparation)
-        sources = read_copied_sources(preparation, root)
+        entries = read_entry_keys(preparation)
+        sources = read_copied_sources(preparation, side_root)
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise SetupError(
             f"the preparation of {side.describe()} has a packages.json or "
             f"prepared.json that does not name its files: {error!r}"
         ) from None
 
-    folders = {
+    entry_hashes = {
         folder.name[:12]: folder.name
         for folder in sorted(preparation.glob("resident/entries/*/"))
     }
@@ -886,12 +883,12 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
             continue
 
         path = file.relative_to(preparation).as_posix()
-        key = read_group_key(path, folders, sources)
+        key = read_group_key(path, entry_hashes, sources)
         group = groups.setdefault(
             key, FileGroup(key.identity, entries.get(key.identity), {})
         )
         group.files[mask_path(path)] = read_generated_file(
-            file, path, root, sources
+            file, path, side_root, sources
         )
 
     kinds: dict[str, list[FileGroup]] = {}
@@ -899,16 +896,17 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
         kinds.setdefault(key.kind, []).append(group)
 
     for alike in kinds.values():
-        alike.sort(key=lambda group: group.entry or EntryName("", ()))
+        alike.sort(key=lambda group: group.entry or ())
 
     return kinds
 
 
 class HashPairs:
-    """The hashes of the base that stand for the same as hashes of the head."""
+    """Which hash of the base and which of the head stand for the same."""
 
     def __init__(self) -> None:
-        # None for a hash that stands for nothing on the other side.
+        # The hash of the head by that of the base, and the reverse.
+        # None if it stands for nothing on the other side.
         self.now: dict[str, str | None] = {}
         self.before: dict[str, str | None] = {}
 
@@ -925,16 +923,21 @@ class HashPairs:
             for old, new in zip(before, now, strict=True)
         )
 
-    def record_alone(self, pairing: Pairing) -> None:
-        """Record that groups without a partner stand for nothing."""
-        for groups, partners in (
-            (pairing.removed, self.now),
-            (pairing.added, self.before),
-        ):
-            for group in groups:
-                for file in group.files.values():
-                    for name in file.hashes:
-                        partners.setdefault(name, None)
+    def record_definitions(self, pairing: Pairing) -> None:
+        """Record the hashes that the modules of **Entries** define."""
+        for before, now in pairing.pairs:
+            defined = now.get_defined_hashes()
+            for masked, old in before.get_defined_hashes().items():
+                if masked in defined:
+                    self.record([old], [defined[masked]])
+
+        for group in pairing.removed:
+            for old in group.get_defined_hashes().values():
+                self.now.setdefault(old, None)
+
+        for group in pairing.added:
+            for new in group.get_defined_hashes().values():
+                self.before.setdefault(new, None)
 
 
 class FileChanges(NamedTuple):
@@ -959,22 +962,21 @@ def find_file_changes(base: Side, head: Side) -> FileChanges:
     added: list[str] = []
     hashes = HashPairs()
 
-    # `ENTRY_KIND` comes first: its files define the names that others use.
+    # `ENTRY_KIND` comes first, since other files use what it defines.
     for kind in sorted(before.keys() | now.keys()):
         pairing = pair_groups(before.get(kind, ()), now.get(kind, ()))
+        if kind == ENTRY_KIND:
+            hashes.record_definitions(pairing)
+
         for old, new in pairing.pairs:
             for masked in sorted(old.files.keys() & new.files.keys()):
                 compared += 1
                 one, other = old.files[masked], new.files[masked]
-                if one.digest != other.digest:
-                    # A changed file still defines the same **Entry**.
-                    if kind == ENTRY_KIND:
-                        hashes.record(one.hashes[:1], other.hashes[:1])
-                elif hashes.record(one.hashes, other.hashes):
-                    continue
-
-                paths = old.describe(one), new.describe(other)
-                changed.append(" -> ".join(dict.fromkeys(paths)))
+                if one.digest != other.digest or not hashes.record(
+                    one.hashes, other.hashes
+                ):
+                    paths = old.describe(one), new.describe(other)
+                    changed.append(" -> ".join(dict.fromkeys(paths)))
 
             removed += [
                 old.describe(old.files[masked])
@@ -989,9 +991,6 @@ def find_file_changes(base: Side, head: Side) -> FileChanges:
             removed += map(group.describe, group.files.values())
         for group in pairing.added:
             added += map(group.describe, group.files.values())
-
-        if kind == ENTRY_KIND:
-            hashes.record_alone(pairing)
 
     return FileChanges(
         compared, sorted(changed), sorted(removed), sorted(added)

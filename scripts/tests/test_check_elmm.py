@@ -1,7 +1,7 @@
 """
-`scripts/check_elmm.py`: its comparison on records written here, and the whole
-command on small temporary repositories that hold the compiler,
-`benchmarks/cdu` and a tiny application.
+`scripts/check_elmm.py`: its comparisons on records and generated files
+written here, and the whole command on small temporary repositories that hold
+the compiler, `benchmarks/cdu` and a tiny application.
 
 Two tests prepare CDU, to run the command on a real application.
 The other tests that prepare use the tiny application, which takes a fraction
@@ -987,10 +987,21 @@ def write_entries(folder, *entries, files=None):
 ONE = "x = 1;\n"
 TWO = "x = 2;\n"
 
+# How the code of an **Entry** can change, and which of its files do.
+CHANGES = pytest.mark.parametrize(
+    ("nests", "cuda", "changed"),
+    [
+        (FIRST, ONE, []),
+        (FIRST, TWO, ["shared_entry.cu"]),
+        (FIRST + "\n", ONE, ["fort_inline_"]),
+    ],
+    ids=["same", "other-cuda", "other-nests"],
+)
+
 
 def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
-    # The first two Entries have the same nests and code.
-    # All lines move by one, so that one Entry takes the lines of another.
+    # The first two **Entries** have the same nests and code.
+    # All lines move by one, so one **Entry** takes the lines of another.
     base = write_entries(
         tmp_path / "base",
         Written("aaaaaaaaaaa1", 9, FIRST, ONE),
@@ -1016,16 +1027,8 @@ def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
     )
 
 
+@CHANGES
 @pytest.mark.parametrize("shift", [1, 5])
-@pytest.mark.parametrize(
-    ("nests", "cuda", "changed"),
-    [
-        (FIRST, ONE, []),
-        (FIRST, TWO, ["shared_entry.cu"]),
-        (FIRST + "\n", ONE, ["fort_inline_"]),
-    ],
-    ids=["same", "other-cuda", "other-nests"],
-)
 def test_moved_copies_of_repeated_nests_pair_in_order(
     tmp_path, capsys, shift, nests, cuda, changed
 ):
@@ -1099,14 +1102,6 @@ def test_unrelated_nests_outside_entries_are_not_paired(tmp_path, capsys):
     )
 
 
-# How the code of an **Entry** can change, and how many of its files do.
-CHANGES = pytest.mark.parametrize(
-    ("nests", "cuda", "changed"),
-    [(FIRST, ONE, 0), (FIRST, TWO, 1), (FIRST + "\n", ONE, 1)],
-    ids=["same", "other-cuda", "other-nests"],
-)
-
-
 @CHANGES
 @pytest.mark.parametrize(
     ("line", "missing", "kept"),
@@ -1132,10 +1127,11 @@ def test_missing_copy_of_repeated_nests_is_listed(
     compare_files(base, head)
     out = capsys.readouterr().out
     assert (
-        f"3 compared, {changed} changed, 3 only in base, 0 only in head" in out
+        f"3 compared, {len(changed)} changed, 3 only in base, 0 only in head"
+        in out
     )
     assert out.count(missing) == 3
-    assert out.count(kept) == changed
+    assert out.count(kept) == len(changed)
 
 
 @CHANGES
@@ -1153,7 +1149,7 @@ def test_missing_copy_is_that_of_other_routine(
 
     compare_files(base, head)
     out = capsys.readouterr().out
-    assert f"3 compared, {changed} changed, 3 only in base" in out
+    assert f"3 compared, {len(changed)} changed, 3 only in base" in out
     assert out.count("aaaaaaaaaaa1") == 3
 
 
@@ -1170,8 +1166,31 @@ def test_entry_in_other_routine_pairs_by_its_nests_or_code(
     )
 
     compare_files(base, head)
-    assert f"3 compared, {changed} changed, 0 only in base" in (
+    assert f"3 compared, {len(changed)} changed, 0 only in base" in (
         capsys.readouterr().out
+    )
+
+
+def test_repeated_nests_outside_entries_pair_in_order(tmp_path, capsys):
+    def write_modules(folder, digit, count):
+        """Write modules of the same **Entry nests** without an **Entry**."""
+        return write_generated(
+            folder,
+            {
+                f"resident/extracted/fort_inline_{digit * 11}{index}.f90": FIRST
+                for index in range(count)
+            },
+        )
+
+    base = write_modules(tmp_path / "base", "a", 2)
+    head = write_modules(tmp_path / "head", "b", 3)
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 2 compared, 0 changed, 0 only in base, "
+        "1 only in head\n"
+        "Generated files only in head (1):\n"
+        "  resident/extracted/fort_inline_bbbbbbbbbbb2.f90\n"
     )
 
 
@@ -1223,12 +1242,15 @@ def test_nests_that_become_entry_keep_their_module(tmp_path, capsys):
     )
 
 
-def test_entry_of_record_with_old_routine_key_is_named(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("key", "old"), [("routine", "procedure"), ("entry_nests", "region")]
+)
+def test_entry_of_record_with_old_key_is_named(tmp_path, capsys, key, old):
     base = write_generated(
         tmp_path / "base", {f"{STEP}/shared_entry.cu": ONE}, STEP_ENTRY
     )
     packages = base.preparation / "packages.json"
-    packages.write_text(packages.read_text().replace("routine", "procedure"))
+    packages.write_text(packages.read_text().replace(f'"{key}"', f'"{old}"'))
     head = write_generated(
         tmp_path / "head", {f"{STEP}/shared_entry.cu": TWO}, STEP_ENTRY
     )
@@ -1382,6 +1404,79 @@ def test_call_of_changed_entry_with_other_hash_does_not_count(tmp_path, capsys):
     assert "flow.f90" not in out
 
 
+@pytest.mark.parametrize(
+    "mention", ["fort_inline_111111111111", "fort_shared_111111111111"]
+)
+def test_new_mention_of_other_name_changes_one_file(tmp_path, capsys, mention):
+    def write_mention(folder, comment):
+        """Write two **Entries**, the first with `comment` in its CUDA."""
+        files = {"resident/sources/flow.f90": "use fort_shared_111111111111\n"}
+        for directory, digit in ((STEP, "0"), (WALLS, "1")):
+            name = digit * 12
+            files |= {
+                f"{directory}/shared_entry.cu": f"namespace fort_shared_{name}\n",
+                f"{directory}/shared_interface.f90": (
+                    f"module fort_shared_{name}\n"
+                ),
+            }
+        files[f"{STEP}/shared_entry.cu"] = (
+            f"// {comment}\nnamespace fort_shared_000000000000\n"
+        )
+        return write_generated(folder, files, BOTH_ENTRIES)
+
+    # The names differ while their masked texts are the same, or not.
+    head = write_mention(tmp_path / "head", mention)
+    for before in ("no name", mention.replace("1", "0")):
+        base = write_mention(tmp_path / before.replace(" ", "-"), before)
+        compare_files(base, head)
+        assert capsys.readouterr().out.endswith(
+            "Generated files changed (1):\n"
+            f"  {STEP}/shared_entry.cu (m::step, lines 10-20)\n"
+        )
+
+
+def write_mention_of_copy(folder, source, *, entry):
+    """
+    Write a text that names the copy of `source`, one of two of that name.
+
+    With `entry`, the CUDA of an **Entry** names the copy of the first too.
+    """
+    sources = ["export/one/flow.f90", "export/two/flow.f90"]
+    copies = {
+        name: f"{folder}/preparation/resident/configured/"
+        + make_distinct_name(folder / name)
+        for name in sources
+    }
+    files = {"resident/sources/walls.f90": f"! {copies[source]}\n"}
+    if entry:
+        files[f"{STEP}/shared_entry.cu"] = f"// {copies[sources[0]]}\n"
+    return write_generated(folder, files, STEP_ENTRY, sources=sources)
+
+
+def test_mention_of_other_copy_counts_as_changed(tmp_path, capsys):
+    one = write_mention_of_copy(
+        tmp_path / "one", "export/one/flow.f90", entry=False
+    )
+    two = write_mention_of_copy(
+        tmp_path / "two", "export/two/flow.f90", entry=False
+    )
+
+    compare_files(one, two)
+    assert "1 compared, 1 changed" in capsys.readouterr().out
+
+
+def test_mention_of_copy_named_by_lost_entry_does_not_count(tmp_path, capsys):
+    base = write_mention_of_copy(
+        tmp_path / "base", "export/one/flow.f90", entry=True
+    )
+    head = write_mention_of_copy(
+        tmp_path / "head", "export/one/flow.f90", entry=False
+    )
+
+    compare_files(base, head)
+    assert "1 compared, 0 changed, 1 only in base" in capsys.readouterr().out
+
+
 class Repository(GitRepository):
     """
     A repository with the compiler, the descriptions of benchmarks and the
@@ -1530,15 +1625,15 @@ def test_selected_head_with_moved_nests_exits_0_with_moves_listed(
 def test_changed_multiplier_in_cuda_names_file_and_exits_0(
     repository, tmp_path
 ):
-    def write_multiplier(old: str, new: str) -> str:
-        """Commit an emitter that writes `new` where it wrote `old`."""
+    def edit_emitter(old: str, new: str) -> str:
+        """Replace `old` with `new` in the emitter's source, and commit it."""
         repository.replace("compiler/emission/driver.py", old, new)
-        return repository.commit_all(f"Write {new}")
+        return repository.commit_all("Edit the emitter")
 
-    base = write_multiplier(
+    base = edit_emitter(
         "shared.cuda,", 'shared.cuda.replace("(2 *", "(2.000000000001 *"),'
     )
-    write_multiplier("2.000000000001", "2.000000000002")
+    edit_emitter("2.000000000001", "2.000000000002")
 
     report = tmp_path / "report"
     out = check_application(repository, report, base=base)
