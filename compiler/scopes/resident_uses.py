@@ -504,10 +504,9 @@ class _ArrayUses:
         if stand_in is not None:
             reference = stand_in.reference
 
-        scope = find_source_scope(self.analysis, reference, self.routine.scope)
-        access = find_known_access(
-            self.analysis, scope, reference
-        ) or _find_whole_field(self.analysis, scope, reference)
+        access = _find_component_use(
+            self.analysis, self.routine, reference
+        ).access
         if access is None or "element_field" not in access.binding.attributes:
             return access
 
@@ -1175,15 +1174,10 @@ class _ArrayUses:
             stand_in = find_stand_in(self.analysis, self.routine, ref)
             target = stand_in.reference if stand_in is not None else ref
 
-            scope = find_source_scope(self.analysis, target, self.routine.scope)
-            access = find_known_access(self.analysis, scope, target)
-            if access is None:
-                # ``objects%field``: the field of every element, which is the
-                # same array as that of one.
-                access = _find_whole_field(self.analysis, scope, target)
-                if access is not None:
-                    self.moved.add(id(find_leading_name(ref)))
-
+            use = _find_component_use(self.analysis, self.routine, target)
+            if use.whole_field:
+                self.moved.add(id(find_leading_name(ref)))
+            access = use.access
             if (
                 access is not None
                 and access.binding.rank
@@ -1713,11 +1707,7 @@ def list_fields_inside(
             if id(reference) in covered:
                 continue
 
-            scope = find_source_scope(analysis, reference, routine.scope)
-            access = find_known_access(analysis, scope, reference)
-            if access is None:
-                access = _find_whole_field(analysis, scope, reference)
-
+            access = _find_component_use(analysis, routine, reference).access
             if (
                 access is not None
                 and "element_field" in access.binding.attributes
@@ -1834,6 +1824,26 @@ def list_same_fields(
             and not hasattr(binding, "component_object")
         }
     )
+
+
+class _ComponentUse(NamedTuple):
+    """The access and whether it names a field of every element."""
+
+    access: ComponentAccess | None
+    whole_field: bool
+
+
+def _find_component_use(
+    analysis: SourceEffects, routine: Routine, reference: Base
+) -> _ComponentUse:
+    """Resolve a component in its own scope, including a BLOCK import."""
+    scope = find_source_scope(analysis, reference, routine.scope)
+    access = find_known_access(analysis, scope, reference)
+    if access is not None:
+        return _ComponentUse(access, whole_field=False)
+
+    field = _find_whole_field(analysis, scope, reference)
+    return _ComponentUse(field, whole_field=field is not None)
 
 
 def _find_whole_field(

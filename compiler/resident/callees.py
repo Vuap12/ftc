@@ -231,14 +231,26 @@ _LITERAL_CATEGORIES = {
     "Char_Literal_Constant": _Category.CHARACTER,
 }
 
-# Reductions with a scalar result in the absence of DIM.
-_SCALAR_REDUCTIONS = SELECTOR_REDUCTIONS | {
-    "iall",
-    "iany",
-    "iparity",
-    "norm2",
-    "parity",
+# Reductions whose result is a scalar where only their mask is given, no DIM:
+# ``any(a > 0)``.
+_REDUCED_RESULTS = {
+    "all": _Category.LOGICAL,
+    "any": _Category.LOGICAL,
+    "count": _Category.NUMERIC,
+    "parity": _Category.LOGICAL,
 }
+
+# Reductions with a scalar result in the absence of DIM.
+_SCALAR_REDUCTIONS = (
+    SELECTOR_REDUCTIONS
+    | frozenset(_REDUCED_RESULTS)
+    | {
+        "iall",
+        "iany",
+        "iparity",
+        "norm2",
+    }
+)
 
 # Elemental functions that can supply an INTEGER dimension or a LOGICAL mask
 # to a reduction.
@@ -332,14 +344,6 @@ _SCALAR_RESULTS = {
     "same_type_as": _Category.LOGICAL,
     "size": _Category.NUMERIC,
     "storage_size": _Category.NUMERIC,
-}
-
-# Those whose result is a scalar where only their mask is given, no DIM:
-# ``any(a > 0)``.
-_REDUCED_RESULTS = {
-    "all": _Category.LOGICAL,
-    "any": _Category.LOGICAL,
-    "count": _Category.NUMERIC,
 }
 
 # The intrinsic operators, in lower case, by the operands they take.
@@ -1978,7 +1982,7 @@ class OperandRanks(NamedTuple):
         """Distinguish INTEGER and LOGICAL intrinsic results for DIM or MASK."""
         if name in _REDUCED_RESULTS:
             return _REDUCED_RESULTS[name]
-        if name in _LOGICAL_ELEMENTALS or name == "parity":
+        if name in _LOGICAL_ELEMENTALS:
             return _Category.LOGICAL
         if name in {"merge", "transfer", "dot_product"}:
             if name == "merge":
@@ -2020,9 +2024,7 @@ class OperandRanks(NamedTuple):
         if candidate is None:
             return without_dim
 
-        source_dummy = (
-            "mask" if name in _REDUCED_RESULTS or name == "parity" else "array"
-        )
+        source_dummy = "mask" if name in _REDUCED_RESULTS else "array"
         source = _find_rank_argument(actuals, (source_dummy,), source_dummy)
         rank = self.infer_rank(source) if source is not None else _UNKNOWN_RANK
         with_dim = OperandRank(max(0, rank.minimum - 1), rank.exact)
