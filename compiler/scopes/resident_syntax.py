@@ -233,6 +233,16 @@ def make_short_id(text: str) -> str:
     return sha256(text.encode()).hexdigest()[:ID_LENGTH]
 
 
+def read_resource_owner(root: str) -> str:
+    """Read the declaring variable name from a resource such as m::obj%c."""
+    return root.rsplit("::", 1)[-1].split("%", 1)[0]
+
+
+def is_dummy_resource(root: str) -> bool:
+    """Tell whether a dummy argument supplies the resource."""
+    return root.startswith("argument::")
+
+
 def make_module_alias(module: str, entity: str, resource: str) -> str:
     """
     Make a name under which a block can use a variable of a module that has no

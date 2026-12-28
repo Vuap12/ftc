@@ -119,7 +119,9 @@ from compiler.scopes.resident_syntax import (
     collect_other_names,
     collect_pointer_objects,
     find_allocation_test,
+    is_dummy_resource,
     list_subscripts_of,
+    read_resource_owner,
     write_text_of,
 )
 
@@ -1396,7 +1398,7 @@ def may_point_at_kept(
             name.rsplit("%", 1)[-1].lower() in assigned
             or isinstance(binding, Binding)
             and (
-                binding.root.startswith("argument::")
+                is_dummy_resource(binding.root)
                 or binding.root.rsplit("::", 1)[-1].rsplit("%", 1)[-1]
                 in assigned
             )
@@ -1415,7 +1417,7 @@ def is_askable_pointer(binding: Binding, assigned: Collection[str]) -> bool:
     """
     scope = binding.declaring_scope
     return may_point_at_kept(binding, binding.name, assigned) and (
-        (binding.root.startswith("argument::") and binding.intent != "out")
+        (is_dummy_resource(binding.root) and binding.intent != "out")
         or (
             scope is not None
             and binding.root.rsplit("::", 1)[-1]
@@ -1477,13 +1479,13 @@ def find_arrays_to_preserve(
 
         # A USE rename changes the local spelling, while the TARGET
         # statement names the entity in its declaring scope.
-        entity = owner.root.rsplit("::", 1)[-1].split("%", 1)[0]
+        entity = read_resource_owner(owner.root)
         return entity in declared.targets
 
     # A TARGET dummy and the module object passed to it can name the
     # same storage even when the function reads only the module name.
     targets = {root for root in uses.released if is_target(uses.arrays[root])}
-    dummy_targets = {root for root in targets if root.startswith("argument::")}
+    dummy_targets = {root for root in targets if is_dummy_resource(root)}
     needed: set[str] = set()
     seen: set[str] = set()
     pending = [
@@ -1502,9 +1504,7 @@ def find_arrays_to_preserve(
             for root, binding in reads.arrays.items():
                 if is_target(binding):
                     needed.update(
-                        targets
-                        if root.startswith("argument::")
-                        else dummy_targets
+                        targets if is_dummy_resource(root) else dummy_targets
                     )
         for name in reads.calls - seen:
             seen.add(name)

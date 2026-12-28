@@ -143,7 +143,7 @@ _CALLING_STATEMENTS = frozenset(
 
 # The elemental intrinsic functions, which give a scalar where each argument
 # is one: ``max(i, 1)``.
-_ELEMENTAL_INTRINSICS = ELEMENTAL | {
+ELEMENTAL_INTRINSICS = ELEMENTAL | {
     "len_trim",
     "ichar",
     "iachar",
@@ -167,7 +167,7 @@ _REDUCTIONS = frozenset(
 # The intrinsic functions that give the scalar bound of one dimension where
 # they are given it: ``lbound(a, 1)`` and ``lbound(a, dim=1)``, but not
 # ``lbound(a)``.
-_BOUNDS = frozenset({"lbound", "ubound"})
+BOUND_INTRINSICS = frozenset({"lbound", "ubound"})
 
 # The constructs that give associate names, each with the statement that gives
 # them.
@@ -710,6 +710,14 @@ def calls_function(node: Base, at: Base, scopes: Scopes) -> bool:
     return False
 
 
+def may_supply_dim(arguments: Sequence[Base], position: int = 1) -> bool:
+    """Check for DIM by keyword or at its zero-based position."""
+    return any(
+        keyword.name == "dim" if keyword else place == position
+        for place, keyword in enumerate(map(get_keyword_argument, arguments))
+    )
+
+
 @dataclass(frozen=True)
 class Scopes:
     """
@@ -816,7 +824,7 @@ class Scopes:
         scalar subscripts is a scalar, or a routine, which
         ``calls_function`` tells.
         Of the intrinsic functions, those of ``_INQUIRIES``, ``_REDUCTIONS``,
-        ``_BOUNDS`` and ``_ELEMENTAL_INTRINSICS`` give a scalar as their
+        ``BOUND_INTRINSICS`` and ``ELEMENTAL_INTRINSICS`` give a scalar as their
         comments say.
         """
         name = get_reference_name(reference)
@@ -828,13 +836,9 @@ class Scopes:
             return True
         if name in _REDUCTIONS:
             return len(arguments) == 1
-        if name in _BOUNDS:
-            keywords = map(get_keyword_argument, arguments)
-            return any(
-                keyword.name == "dim" if keyword else place == 1
-                for place, keyword in enumerate(keywords)
-            )
-        return name in _ELEMENTAL_INTRINSICS and all(
+        if name in BOUND_INTRINSICS:
+            return may_supply_dim(arguments)
+        return name in ELEMENTAL_INTRINSICS and all(
             self.is_scalar(get_actual_value(argument), at)
             for argument in arguments
         )

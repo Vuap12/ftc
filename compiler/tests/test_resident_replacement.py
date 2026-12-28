@@ -1252,7 +1252,7 @@ def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
     check_access_in_add_to(host, take("l%c"), "r(1)")
 
 
-def prepare_array_assignment(tmp_path, statement):
+def prepare_array_assignment(tmp_path, statement, *, explicit=False):
     """Prepare a scalar object with assignment from a vector of objects."""
     extra = dedent(f"""\
         type(holder) :: values(2)
@@ -1264,6 +1264,14 @@ def prepare_array_assignment(tmp_path, statement):
           integer :: res(2)
           res = [1, 2]
         end function""")
+    if explicit:
+        routine = dedent(f"""\
+            subroutine assign()
+              intrinsic :: lbound, ubound
+              {statement}
+            end subroutine
+            {routine}""")
+        statement = "call assign()"
     return extract_host_code(
         prepare_step(
             tmp_path, statement, array="obj%c", extra=extra, routines=routine
@@ -1281,6 +1289,12 @@ def prepare_array_assignment(tmp_path, statement):
         "values(abs(idx))",
         "values(pack(idx, idx > 0))",
         "values(shape(idx))",
+        "values(pack(idx, idx > 0) + 0)",
+        "values([integer :: 1, 2])",
+        "values(maxloc(idx))",
+        "values(minloc(idx))",
+        "values(findloc(idx, 1))",
+        "values(len_trim(['a ', 'ab']))",
         "values(lbound(idx))",
         "values(ubound(idx, kind=4))",
         "values(reshape(idx, [2]))",
@@ -1304,7 +1318,14 @@ def test_array_expression_selects_defined_assignment(
 
 
 @pytest.mark.parametrize(
-    "index", ["size(idx)", "lbound(idx, dim=1)", "ubound(idx,1)"]
+    "index",
+    [
+        "size(idx)",
+        "lbound(idx, dim=1)",
+        "ubound(idx,1)",
+        "sum(pack(idx, idx > 0)) - 1",
+        "maxloc(idx, dim=1)",
+    ],
 )
 def test_scalar_subscript_keeps_intrinsic_assignment(tmp_path, index):
     statement = f"obj = values({index})"
@@ -1327,3 +1348,11 @@ def test_condition_reads_through_associate_name(tmp_path, array, action):
         )
     )
     check_access_before(host, "(1)>3)", array, take)
+
+
+@pytest.mark.parametrize("index", ["lbound(idx, dim=1)", "ubound(idx, 1)"])
+def test_declared_intrinsic_bound_selects_scalar(tmp_path, index):
+    statement = f"obj = values({index})"
+    host = prepare_array_assignment(tmp_path, statement, explicit=True)
+    caller = host.split("subroutineassign()")[1].split("endsubroutine")[0]
+    check_access_before(caller, statement, "obj%c", take)
