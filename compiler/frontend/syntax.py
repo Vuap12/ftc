@@ -396,6 +396,13 @@ _END = re.compile(
     r"|interface(?:\s+\w+|\s*(?:operator|assignment|read|write)\s*\(.*\))?)?"
 )
 
+# A statement that may end a main program without a PROGRAM statement.
+# It may have a name, since an included file may hold the PROGRAM statement.
+_END_PROGRAM = re.compile(r"end(?:\s*program(?:\s+\w+)?)?")
+
+# An INCLUDE line read as a statement: ``include 'grid.inc'``.
+_INCLUDE = re.compile(r"include\s*['\"]")
+
 # The statements that open a unit with a scope, and give its name.
 _UNITS = [
     re.compile(r"module\s+(\w+)"),
@@ -447,7 +454,7 @@ def _read_declarations(
     ``("flow",)``, and ``inner`` for ``("flow", "step")``.
 
     Empty where the statements that open and end units, routines and blocks
-    do not pair up.
+    do not pair up. An END that may be a whole main program needs no pair.
     """
     # The units, routines and blocks open at a statement, from the outermost:
     # for each one with a scope, the name of the scope.
@@ -461,10 +468,16 @@ def _read_declarations(
             continue
 
         statement = item.line.lower()
+
+        # An INCLUDE line between units opens no main program.
+        if not open_blocks and _INCLUDE.match(statement):
+            continue
+
         if _END.fullmatch(statement):
-            if not open_blocks:
+            if open_blocks:
+                open_blocks.pop()
+            elif not _END_PROGRAM.fullmatch(statement):
                 return {}
-            open_blocks.pop()
             continue
 
         header = _HEADER.match(statement)

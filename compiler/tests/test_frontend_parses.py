@@ -461,6 +461,24 @@ def test_main_program_that_begins_with_interface_block_reads_its_function():
 
 
 @pytest.mark.parametrize(
+    "program",
+    [
+        pytest.param("k = 1\nend\ninclude 'a.inc'\n", id="include after"),
+        pytest.param("include 'a.inc'\nend\n", id="include and end"),
+        pytest.param("end\n", id="end alone"),
+        pytest.param("end program\n", id="end program alone"),
+        pytest.param("end program p\n", id="named end alone"),
+    ],
+)
+def test_module_beside_unnamed_main_program_calls_its_own_function(
+    program: str,
+):
+    module = _write_scaling_module("pure real(8) function scale(x)")
+    assert _list_intrinsics(parse_fortran(program + module)) == ["min"]
+    assert _list_intrinsics(parse_fortran(module + program)) == ["min"]
+
+
+@pytest.mark.parametrize(
     "text", ["J0(x) function value", "J0(x)function value"]
 )
 def test_literal_that_reads_like_header_opens_no_function(text: str):
