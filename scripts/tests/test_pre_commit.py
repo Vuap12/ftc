@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from scripts.tests.git_support import ROOT, Repository
+from scripts.tests.git_support import (
+    COMMENT_WIDTH,
+    LONG_COMMENT,
+    ROOT,
+    WRAP_MESSAGE,
+    Repository,
+)
 
 MODULE = "compiler/tests/example.py"
 
@@ -23,8 +29,8 @@ def create_repository(tmp_path: Path) -> Repository:
     return repo
 
 
-@pytest.mark.parametrize("length", [80, 81])
-def test_comments_and_docstrings_wrap_at_80(
+@pytest.mark.parametrize("length", [COMMENT_WIDTH, COMMENT_WIDTH + 1])
+def test_comments_and_docstrings_wrap_at_limit(
     repository: Repository, length: int
 ):
     def fill(prefix: str) -> str:
@@ -46,12 +52,12 @@ def test_comments_and_docstrings_wrap_at_80(
         + '"""\n',
     )
     result = repository.run_script("scripts/pre-commit")
-    if length == 80:
+    if length == COMMENT_WIDTH:
         assert result.returncode == 0, result.stdout
     else:
         assert result.returncode == 1, result.stdout
         for line in (2, 3, 6, 7):
-            assert f"{MODULE}:{line}: wrap at 80 columns" in result.stdout
+            assert f"{MODULE}:{line}: {WRAP_MESSAGE}" in result.stdout
         assert f"{MODULE}:9:" not in result.stdout
         assert f"{MODULE}:12:" not in result.stdout
 
@@ -77,17 +83,16 @@ def test_each_check_can_fail_hook(
 
 
 def test_moved_violation_fails_hook_until_fix_is_staged(repository: Repository):
-    long_comment = "# " + "x" * 79 + "\n"
-    repository.stage(MODULE, long_comment + "answer = 42\n")
+    repository.stage(MODULE, LONG_COMMENT + "answer = 42\n")
     repository.commit()
-    repository.stage(MODULE, "answer = 42\n" + long_comment)
+    repository.stage(MODULE, "answer = 42\n" + LONG_COMMENT)
     repository.write(MODULE, "answer = 42\n")
 
     result = repository.run_script("scripts/pre-commit")
     assert result.returncode == 1, result.stdout
-    assert f"{MODULE}:2: wrap at 80 columns" in result.stdout
+    assert f"{MODULE}:2: {WRAP_MESSAGE}" in result.stdout
 
     repository.stage(MODULE, "answer = 42\n")
-    repository.write(MODULE, "answer = 42\n" + long_comment)
+    repository.write(MODULE, "answer = 42\n" + LONG_COMMENT)
     result = repository.run_script("scripts/pre-commit")
     assert result.returncode == 0, result.stdout + result.stderr

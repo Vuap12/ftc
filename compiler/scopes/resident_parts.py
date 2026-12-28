@@ -39,8 +39,8 @@ from compiler.scopes.resident_syntax import (
     PLAIN,
     SUBSCRIPTS,
     collect_assigned_scalars,
-    collect_other_names,
     is_whole_axis,
+    list_named_arrays,
     list_subscripts_of,
     normalize_text_of,
     write_text_of,
@@ -314,16 +314,7 @@ def find_fixed_sections(
 
     own = routine.qualified + "::"
     for node in nodes:
-        others = collect_other_names(node)
-        for name in walk(node, Name):
-            binding = (
-                analysis._find_binding(routine.scope, name)
-                if id(name) not in others
-                else None
-            )
-            if binding is None or not binding.rank:
-                continue
-
+        for name, binding in list_named_arrays(analysis, routine, node):
             root, reference = binding.root, get_parent(name)
             if (
                 root not in handed

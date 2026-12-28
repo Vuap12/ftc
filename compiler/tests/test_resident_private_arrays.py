@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
@@ -15,6 +16,7 @@ from compiler.tests.resident_application_support import (
     prepare_sources,
     read_execution_plans,
     require_fortran,
+    run_before_and_after,
     run_fortran_program,
 )
 from compiler.tests.source_paths import RESIDENT
@@ -187,6 +189,97 @@ do j = 1, m  !$fort private(i, j)
     u(i, j) = line("""
         in text
     )
+
+
+MASKED_MAIN = dedent("""\
+    program main
+      use lines
+      implicit none
+      real :: u(0:3, 2)
+      u = reshape([1., -2., 3., -4., -5., 6., -7., 8.], [4, 2])
+      call smooth(u, 3, 2)
+      print '(4f6.1)', u
+    end program
+    """)
+
+
+class MaskedCase(NamedTuple):
+    """Statements that keep their WHERE or FORALL, and what they become."""
+
+    statement: str
+    expanded: str
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        MaskedCase(
+            "  where (u(:, j) > 0) line = u(:, j)",
+            "  where (u(:, j) > 0) line(:, j) = u(:, j)",
+        ),
+        MaskedCase(
+            "  where (u(1:n, j) > 0) line(1:n) = u(1:n, j)",
+            "  where (u(1:n, j) > 0) line(1:n, j) = u(1:n, j)",
+        ),
+        MaskedCase(
+            """\
+  where (u(:, j) > 0)
+    line = u(:, j)
+  elsewhere
+    line = 0
+  end where""",
+            """\
+  where (u(:, j) > 0)
+    line(:, j) = u(:, j)
+  elsewhere
+    line(:, j) = 0
+  end where""",
+        ),
+        MaskedCase(
+            "  if (j > 1) where (u(:, j) > 0) line = u(:, j)",
+            "  if (j > 1) where (u(:, j) > 0) line(:, j) = u(:, j)",
+        ),
+        MaskedCase(
+            "  forall (i = 0:n) line(i) = u(i, j)",
+            "  forall (i = 0:n) line(i, j) = u(i, j)",
+        ),
+        MaskedCase(
+            """\
+  forall (i = 0:0)
+    line(i:n) = u(i:n, j)
+    where (u(:, j) > 0) line = 2 * u(:, j)
+  end forall""",
+            """\
+  forall (i = 0:0)
+    line(i:n, j) = u(i:n, j)
+    where (u(:, j) > 0) line(:, j) = 2 * u(:, j)
+  end forall""",
+        ),
+    ],
+    ids=[
+        "where",
+        "where-section",
+        "where-construct",
+        "where-in-if",
+        "forall",
+        "forall-construct",
+    ],
+)
+def test_where_and_forall_stay_around_expanded_array(
+    tmp_path, case: MaskedCase
+):
+    # The array assignments around the statement still become their loops.
+    body = f"""\
+  line = -1
+{case.statement}
+  u(:, j) = 10 * line"""
+    source = write_line_source(body)
+    text, records = expand_private_arrays(source, ["lines::smooth"])
+    assert records[0].get("expanded")
+    assert case.expanded in text
+    assert "    line(fort_prv1_1, j) = - 1\n" in text
+    before, after = run_before_and_after(tmp_path, source, MASKED_MAIN, text)
+    assert before == after
 
 
 def test_logical_array_is_kept_as_ones_and_zeros():

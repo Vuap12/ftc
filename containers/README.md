@@ -28,7 +28,8 @@ Choose a [description](../benchmarks/README.md#elmm) with `--elmm master` (defau
 ### Run natively
 
 Use Linux with a visible NVIDIA GPU, compatible driver and toolkit, GNU Fortran 15,
-a CUDA-compatible C++ compiler, FFTW (single, double and OpenMP), BLAS and LAPACK.
+a CUDA-compatible C++ compiler, FFTW (single, double and OpenMP), BLAS, LAPACK and OpenSSL.
+`--elmm cut-cells` also needs the [CGAL and Boost headers](../benchmarks/README.md#cgal-for-cut-cells).
 The runner uses `python3` by default. Set `PYTHON` if needed to select Python 3.12+ with `venv` and `pip`.
 It installs missing packages, including CMake 4+ and Ninja, in a private environment and may need network access.
 
@@ -120,6 +121,9 @@ Check `sinfo` and the [cluster guide](https://gitlab.mff.cuni.cz/mff/hpc/cluster
 | `hopper01` | `gpu-ffa-gpulab` | Site default |
 | `bw01` | `gpu-short` | `kdss` |
 | Other | Specify `--partition` | Site default |
+
+`bw01` has Apptainer and Boost 1.75 but no CGAL (checked 22 December 2026).
+Run `--elmm cut-cells` there in an [image with CGAL](#build-and-inspect-an-image).
 
 ```bash
 ./run_on_node.sh hopper01 --dry-run
@@ -257,7 +261,7 @@ SIF_FILE=/work/$USER/fortran.sif ./containers/run-apptainer.sh doctor
 Build on a worker. Set `CONTAINER_BUILD_TMPDIR` for Apptainer staging. Both images use Ubuntu 26.04 LTS
 and CUDA 13.4.3. GPU runs need a Turing or newer GPU and a
 [CUDA 13-compatible driver](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html).
-The images include GNU Fortran, C++, FFTW, OpenBLAS, LAPACK and the Python dependencies.
+The images include GNU Fortran, C++, CGAL, FFTW, OpenBLAS, LAPACK, OpenSSL and the Python dependencies.
 `--arch auto` checks the allocated device. An incompatible target fails before the build.
 Confirm execution from the launch trace.
 

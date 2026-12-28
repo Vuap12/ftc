@@ -359,6 +359,16 @@ def test_each_call_of_one_text_is_written_anew(tmp_path):
     assert "call scale(fort_contig2)" in middle
 
 
+def test_condition_of_rewritten_call_keeps_blanks_of_character_constant(
+    tmp_path,
+):
+    named = WORK.replace(
+        "    call scale(y)\n", "    if (name   == 'a  b') call scale(y)\n"
+    ).replace("contains\n", "  character(4) :: name\ncontains\n", 1)
+    _result, text = prepare_work(tmp_path, "call middle(a)", work=named)
+    assert "    if (name == 'a  b') then\n" in read_routine_text(text, "middle")
+
+
 def test_pointer_is_pointed_at_and_its_temporary_follows_dummy(tmp_path):
     # A pointer may point at a section with a stride.
     # Where it does, a callee that only reads gets a temporary it does not give
