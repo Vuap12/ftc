@@ -361,10 +361,30 @@ class _Block(Enum):
 # statement.
 _MAIN_PROGRAM = "fparser2:main_program"
 
+
+def _write_parentheses_pattern(depth: int) -> str:
+    """
+    Write the pattern of a pair of parentheses that holds other pairs, nested
+    up to ``depth`` pairs in all.
+
+    A parenthesis in a character literal counts as text. The pattern matches a
+    text in one way only, so that a search over many pairs stays fast.
+    """
+    pattern = r"(?!)"
+    for _ in range(depth):
+        pattern = rf"""\((?:[^()'"]|'[^']*'|"[^"]*"|{pattern})*+\)"""
+    return pattern
+
+
+# More than the type spec of a function nests.
+_PARENTHESES = _write_parentheses_pattern(8)
+
 # A FUNCTION or SUBROUTINE statement, after the words and type spec before
 # the keyword: ``pure real(kind(1d0)) function scale(x)`` gives ``scale``.
+# No blank has to follow a parenthesis: ``real(8)function scale(x)``.
 _HEADER = re.compile(
-    r"(?:\w+\s*(?:\*\s*(?:\d+|\(.*\))|\(.*\))?\s+)*"
+    rf"(?:\w+\s*(?:\*\s*(?:\d+|{_PARENTHESES})|{_PARENTHESES})?"
+    r"(?:\s+|(?<=\))))*"
     r"(?:function|subroutine)\s+(\w+)"
 )
 

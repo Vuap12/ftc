@@ -327,6 +327,7 @@ def test_routine_named_like_intrinsic_is_no_intrinsic(
         ("pure real(kind(1.d0)) function scale(x)", ["min", "kind"]),
         ("real*8 function scale(x)", ["min"]),
         ("pure double precision function scale(x)", ["min"]),
+        ("real(8)function scale(x)", ["min"]),
     ],
 )
 def test_function_of_any_header_is_no_intrinsic(
@@ -457,6 +458,15 @@ def test_main_program_that_begins_with_interface_block_reads_its_function():
         end
         """)
     assert _list_intrinsics(parse_fortran(text)) == ["min"]
+
+
+@pytest.mark.parametrize(
+    "text", ["J0(x) function value", "J0(x)function value"]
+)
+def test_literal_that_reads_like_header_opens_no_function(text: str):
+    program = f"program p\nwrite (*, *) '{text}'\nend program\n"
+    module = _write_scaling_module("pure real(8) function scale(x)")
+    assert _list_intrinsics(parse_fortran(program + module)) == ["min"]
 
 
 def test_routine_cut_from_module_reads_module_function():
