@@ -40,16 +40,25 @@ from fparser.two.Fortran2003 import (
     Execution_Part,
     Function_Subprogram,
     Internal_Subprogram_Part,
+    Main_Program0,
     Module_Stmt,
     Name,
     Program,
+    Program_Unit,
     Specification_Part,
     Subroutine_Subprogram,
+    add_comments_includes_directives,
 )
 from fparser.two.Fortran2008.intrinsics_f08 import Intrinsic_Name
 from fparser.two.parser import ParserFactory
 from fparser.two.symbol_table import SYMBOL_TABLES, SymbolTable
-from fparser.two.utils import Base, BlockBase, EndStmtBase, walk
+from fparser.two.utils import (
+    Base,
+    BlockBase,
+    EndStmtBase,
+    NoMatchError,
+    walk,
+)
 
 from compiler.ir.kinds import CHARACTER_KIND, DEFAULT_KIND, DOUBLE_KIND
 
@@ -117,6 +126,45 @@ class Separate_Module_Subprogram(BlockBase):
         )
 
 
+def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
+    """
+    Match all program units of a source, for ``Program``.
+
+    fparser's own rule keeps nothing but the main program where that has no
+    PROGRAM statement. This one keeps the other units, and leaves the comments
+    and INCLUDE lines before such a program to it, since they may declare its
+    variables. Raises ``NoMatchError`` where a unit is no valid Fortran.
+    """
+    content: list[Base] = []
+    unnamed = False
+    leading: list[Base] = []
+    add_comments_includes_directives(leading, reader)
+    try:
+        while True:
+            try:
+                unit = Program_Unit(reader)
+            except NoMatchError:
+                # A source has one main program at most.
+                if unnamed:
+                    raise
+
+                unnamed = True
+                for node in reversed(leading):
+                    cast("Any", node).restore_reader(reader)
+                leading = []
+                unit = Main_Program0(reader)
+
+            # A text of comments alone has no unit.
+            content += [*leading, *([unit] if unit else [])]
+            leading = []
+            add_comments_includes_directives(leading, reader)
+
+            # Stop at the end of the text.
+            cast("Any", reader).put_item(reader.next())
+    except StopIteration:
+        return ([*content, *leading],)
+
+
 @cache
 def load_parser() -> type[Program]:
     """
@@ -131,6 +179,9 @@ def load_parser() -> type[Program]:
         # Only after CONTAINS, where a routine list cannot appear.
         Base.subclasses["Module_Subprogram"].append(Separate_Module_Subprogram)
         Base.subclasses[End_Routine_Stmt.__name__] = []
+
+        # Without a PROGRAM statement, fparser drops the other units.
+        parser.match = staticmethod(_match_units)
         return parser
 
 

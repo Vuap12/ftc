@@ -825,3 +825,82 @@ def test_internal_function_hides_intrinsic_in_separate_body():
         """)
 
     assert _list_intrinsics(parse_fortran(source)) == []
+
+
+def test_units_around_unnamed_main_program_are_kept():
+    text = dedent("""\
+        ! first
+        module m
+        end module
+        ! second
+        use m
+        integer :: k
+        k = 1
+        end
+        subroutine after()
+        end subroutine
+        """)
+    tree = parse_fortran(text)
+    assert [kind_of(unit) for unit in tree.content] == [
+        "Comment",
+        "Module",
+        "Main_Program0",
+        "Subroutine_Subprogram",
+    ]
+    assert "! second" in str(tree)
+
+
+def test_include_line_that_opens_unnamed_main_program_belongs_to_it():
+    text = dedent("""\
+        module m
+        end module
+        include 'declarations.inc'
+        w = 1
+        end
+        """)
+    _module, program = parse_fortran(text).content
+    assert kind_of(program) == "Main_Program0"
+    assert "INCLUDE 'declarations.inc'" in str(program)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        dedent("""\
+            module m
+            end module
+            k = = 1
+            end
+            """),
+        dedent("""\
+            k = 1
+            end
+            module m
+            integer ::
+            end module
+            """),
+        dedent("""\
+            module m
+            integer ::
+            end module
+            k = 1
+            end
+            """),
+        dedent("""\
+            k = 1
+            end
+            k = 2
+            end
+            """),
+    ],
+    ids=["in program", "after program", "before program", "second program"],
+)
+def test_error_around_unnamed_main_program_is_reported(text):
+    with pytest.raises(FortranSyntaxError):
+        parse_fortran(text)
+
+
+@pytest.mark.parametrize("text", ["", "! only\n! comments\n"])
+def test_text_without_program_units_has_only_its_comments(text):
+    tree = parse_fortran(text)
+    assert [str(node) for node in tree.content] == text.splitlines()
