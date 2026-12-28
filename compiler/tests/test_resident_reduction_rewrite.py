@@ -1330,6 +1330,34 @@ def test_masked_accumulation_is_split_from_scalar_needed_afterwards():
     assert "tag" in records[1]
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        """\
+        last = x(i)
+        s = max(s, last)
+        """,
+        """\
+        last = x(i)
+        if (last > 1) s = max(s, last)
+        """,
+        """\
+        last = x(i)
+        if (last > 1) s = max(s, last)
+        other = y(i)
+        """,
+    ],
+    ids=["plain", "masked", "beside another scalar"],
+)
+def test_nest_without_elements_is_not_split_for_rejected_accumulation(body):
+    # The value of last is needed after the nest.
+    source = _write_step(body).replace(
+        "integer :: i\n", "integer :: i\n    real(8), save :: last, other\n"
+    )
+    _, (record,) = lower_reductions(source, ["sweep::step"])
+    assert "last is not local" in record.get("reason", "")
+
+
 def test_condition_that_does_more_than_compute_keeps_nest_whole():
     counting = _edit(
         INNER,

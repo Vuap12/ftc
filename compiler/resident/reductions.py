@@ -616,11 +616,14 @@ def _analyse(
     private: Collection[str],
     lines: Sequence[str],
     last_line: int,
+    left_out: Collection[str] = (),
 ) -> _Nest | str | None:
     """
     Describe ``nest`` when it only accumulates scalars the rewrite can handle;
     otherwise say why not.
 
+    With ``left_out``, describe what it is without the assignments to those
+    scalars.
     None for a nest that accumulates no scalar.
     A sum of reals needs a stated order, or a routine whose sums the description
     leaves in any order (``unordered``).
@@ -628,7 +631,9 @@ def _analyse(
     scan = _scan(nest, names_only=True)
     assigned: dict[str, list[Base]] = {}
     for node in scan.assignments:
-        assigned.setdefault(str(node.items[0]).lower(), []).append(node)
+        name = str(node.items[0]).lower()
+        if name not in left_out:
+            assigned.setdefault(name, []).append(node)
 
     counts = Counter(list_names_in(nest))
     reductions: dict[str, str] = {}
@@ -4668,7 +4673,9 @@ class _RoutineReductions:
             for run in routine.list_runs()
         ]
 
-    def analyse(self, candidate: _Candidate) -> _Analysed:
+    def analyse(
+        self, candidate: _Candidate, left_out: Collection[str] = ()
+    ) -> _Analysed:
         # What is said of the loops that choose an array is said of the nest
         # over each array.
         outer = candidate.nest
@@ -4684,6 +4691,7 @@ class _RoutineReductions:
                 candidate.private,
                 self.lines,
                 self.last_line,
+                left_out,
             )
         return _Analysed(outer, nest, info)
 
@@ -4994,6 +5002,15 @@ class _Division(NamedTuple):
     # Which nest runs first: with ``READS_FIRST``, that of the accumulations.
     order: _Order
 
+    # Whether the rest writes array elements.
+    writes_elements: bool
+
+    def list_left_out(self) -> set[str]:
+        """List the variables that only the rest assigns."""
+        return collect_assigned_names(
+            self.others, target=find_target_base
+        ) - collect_assigned_names(self.accumulating, target=find_target_base)
+
 
 def _divide_accumulations(
     nest: Base,
@@ -5104,6 +5121,7 @@ def _divide_accumulations(
         taken,
         sorted(accumulating),
         order,
+        bool(split.elements),
     )
 
 
@@ -5190,8 +5208,10 @@ def _split_accumulations(
 
     See ``_divide_accumulations`` for the nests split. One that the rewrite
     takes whole stays whole: ``p = abs(x(i))`` before ``s = max(s, p)``, with a
-    private ``p``. ``sources`` are the texts of the project's other sources, for
-    what the names of a module stand for.
+    private ``p``. So does one that writes no elements and whose accumulations
+    the rewrite would not take on their own either.
+    ``sources`` are the texts of the project's other sources, for what the names
+    of a module stand for.
     Returns the new text and a record for each nest split.
     """
     rewrite = Rewrite.begin(text, routines)
@@ -5218,7 +5238,17 @@ def _split_accumulations(
                     candidate.operators,
                     calls,
                 )
-                if division is None:
+                # Scalars alone make no nest for the device, so the split is for
+                # the accumulations: the rewrite must take theirs.
+                if division is None or not (
+                    division.writes_elements
+                    or isinstance(
+                        reductions.analyse(
+                            candidate, division.list_left_out()
+                        ).info,
+                        _Nest,
+                    )
+                ):
                     continue
 
                 rewrite.edits.append(
