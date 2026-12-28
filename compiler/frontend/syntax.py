@@ -258,6 +258,23 @@ class Select_Rank_Case_Stmt(StmtBase):
         rank = match[1].strip()
         return "RANK", "*" if rank == "*" else Int_Expr(rank), name
 
+    def get_guard_key(self) -> str:
+        """Compare guard names and literals without evaluating expressions."""
+        keyword, rank, _ = self.items
+        if rank is None:
+            return keyword
+        if rank == "*":
+            return "*"
+
+        value = unwrap_parentheses(rank)
+        while kind_of(value) == "Level_2_Unary_Expr" and value.items[0] == "+":
+            value = unwrap_parentheses(value.items[1])
+        if kind_of(value) == "Name":
+            return str(value).lower()
+        if kind_of(value) == "Int_Literal_Constant":
+            return value.items[0].lstrip("0") or "0"
+        return str(value)
+
     def get_end_name(self) -> str | None:
         name = self.items[-1]
         return str(name) if name is not None else None
@@ -287,8 +304,7 @@ class Select_Rank_Construct(BlockBase):
             guards: set[str] = set()
             for node in block[0]:
                 if isinstance(node, Select_Rank_Case_Stmt):
-                    keyword, rank, _ = node.items
-                    guard = keyword if rank is None else str(rank)
+                    guard = node.get_guard_key()
                     if guard in guards:
                         raise FortranSyntaxError(
                             reader, "duplicate RANK branch"
@@ -1810,7 +1826,14 @@ ARRAY_ATTRIBUTES = frozenset(
     {"Dimension_Stmt", "Target_Stmt", "Allocatable_Stmt", "Pointer_Stmt"}
 )
 _DUMMY_ATTRIBUTES = frozenset(
-    {"Contiguous_Stmt", "Intent_Stmt", "Optional_Stmt", "Value_Stmt"}
+    {
+        "Asynchronous_Stmt",
+        "Contiguous_Stmt",
+        "Intent_Stmt",
+        "Optional_Stmt",
+        "Value_Stmt",
+        "Volatile_Stmt",
+    }
 )
 
 
@@ -1839,10 +1862,7 @@ def read_attribute_statements(spec: Base | None) -> AttributeStatements:
                 for name, shape in specs.items()
                 if isinstance(shape, Assumed_Rank_Spec)
             )
-        elif kind in _DUMMY_ATTRIBUTES or kind in {
-            "Asynchronous_Stmt",
-            "Volatile_Stmt",
-        }:
+        elif kind in _DUMMY_ATTRIBUTES:
             names = list_entity_names(statement)
         else:
             continue

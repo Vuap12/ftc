@@ -145,12 +145,24 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
     [
         "real :: x(..)",
         "real, dimension(..) :: x",
-        "real :: x(..)\nintent(in) :: x",
-        "optional :: x\nreal :: x(..)",
-        "real :: x(..)\nallocatable :: x",
-        "real :: x(..)\npointer :: x",
-        "real :: x(..)\nasynchronous :: x",
-        "real :: x(..)\nvolatile :: x",
+        dedent("""\
+            real :: x(..)
+            intent(in) :: x"""),
+        dedent("""\
+            optional :: x
+            real :: x(..)"""),
+        dedent("""\
+            real :: x(..)
+            allocatable :: x"""),
+        dedent("""\
+            real :: x(..)
+            pointer :: x"""),
+        dedent("""\
+            real :: x(..)
+            asynchronous :: x"""),
+        dedent("""\
+            real :: x(..)
+            volatile :: x"""),
         dedent("""\
             target x
             real :: x(..)"""),
@@ -287,9 +299,6 @@ def test_separate_module_body_inherits_contiguity_per_dummy():
         ("select rank (x)", "rank ( )"),
         ("select rank (x)", "rank (1, 2)"),
         ("select rank (x)", "continue"),
-        ("select rank (x)", "rank default\n        rank default"),
-        ("select rank (x)", "rank (*)\n        rank (*)"),
-        ("select rank (x)", "rank (1)\n        rank (1)"),
     ],
 )
 def test_malformed_select_rank_fails_parsing(opening, guard):
@@ -298,6 +307,32 @@ def test_malformed_select_rank_fails_parsing(opening, guard):
         real :: x(..)
         {opening}
         {guard}
+        end select
+        end subroutine
+        """)
+    with pytest.raises(FortranSyntaxError):
+        parse_fortran(source)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("default", "default"),
+        ("(*)", "(*)"),
+        ("(1)", "(1)"),
+        ("(k)", "(K)"),
+        ("(1)", "(01)"),
+        ("(1)", "(+1)"),
+    ],
+)
+def test_duplicate_rank_guards_fail_parsing(first, second):
+    source = dedent(f"""\
+        subroutine read_values(x)
+        real :: x(..)
+        integer, parameter :: k = 1
+        select rank (x)
+        rank {first}
+        rank {second}
         end select
         end subroutine
         """)
@@ -385,8 +420,9 @@ def test_lowering_checks_contiguous_shape(
         lower_file(write_module(tmp_path, routine), "fill")
 
 
-def test_section_of_rank_associate_keeps_nest_on_host(tmp_path):
-    source = dedent("""\
+@pytest.mark.parametrize("selector", ["v(:)", "(v)"])
+def test_section_of_rank_associate_keeps_nest_on_host(tmp_path, selector):
+    source = dedent(f"""\
         module m
         implicit none
         contains
@@ -396,7 +432,7 @@ def test_section_of_rank_associate_keeps_nest_on_host(tmp_path):
           integer :: i
           select rank (v => x)
           rank (1)
-            associate (w => v(:))
+            associate (w => {selector})
               do i = 1, 10
                 a(i) = w(i)
               end do
@@ -423,3 +459,31 @@ def test_separate_attribute_on_mixed_ranks_keeps_fixed_rank_check(tmp_path):
     )
     fill = SourceEffects([path]).routines["example::fill"]
     assert "specification effect unavailable: Intent_Stmt" in fill.issues
+
+
+def test_select_type_keeps_rank_rejection(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a, obj)
+          real :: x(..)
+          real, intent(out) :: a(:)
+          class(*) :: obj
+          integer :: i
+          select rank (v => x)
+          rank (1)
+            select type (w => obj)
+            type is(real)
+              do i = 1, size(v)
+                a(i) = v(i)
+              end do
+            end select
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 0
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]

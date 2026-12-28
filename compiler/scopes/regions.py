@@ -825,7 +825,7 @@ class _Selection:
         )[1]
 
 
-def _check_assumed_rank(
+def check_assumed_rank(
     analysis: SourceEffects, routine: Routine, nodes: Sequence[Base]
 ) -> None:
     """Reject Nests that use an assumed-rank dummy or its rank associate."""
@@ -1427,7 +1427,7 @@ def _collect_effects(
     helpers = collect_helper_closure(analysis, routine, loops)
     for helper in helpers.values():
         if helper.execution is not None:
-            _check_assumed_rank(analysis, helper, (helper.execution,))
+            check_assumed_rank(analysis, helper, (helper.execution,))
 
     bodies = [(routine, loop) for loop in loops] + [
         (helper, helper.execution) for helper in helpers.values()
@@ -2409,7 +2409,7 @@ def extract_entry_nests(
     Raises an error where the loops cannot be an entry. The ordinary frontend
     still has to accept the entry that is returned.
     """
-    _check_assumed_rank(analysis, routine, node)
+    check_assumed_rank(analysis, routine, node)
     _check_routine(analysis, routine)
     selection = _select(routine, node, spans)
     loops = selection.loops

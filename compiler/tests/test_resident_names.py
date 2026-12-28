@@ -22,7 +22,7 @@ from compiler.resident.names import (
     Variable,
     read_scope_name,
 )
-from compiler.resident.routines import Declaration, list_routines
+from compiler.resident.routines import Declaration, list_routines, map_units
 from compiler.tests.ir_support import narrow
 from compiler.tests.source_paths import RESIDENT
 
@@ -513,3 +513,28 @@ def test_block_local_shadows_renamed_module_variable_only_inside_block():
         )
         == "host::s"
     )
+
+
+@pytest.mark.parametrize("attribute", ["volatile", "asynchronous"])
+def test_assumed_rank_exposure_reaches_separate_module_body(attribute):
+    source = dedent(f"""\
+        module m
+        interface
+          module subroutine fill(x, y)
+            real, {attribute} :: x(..)
+            real :: y(..)
+            {attribute} :: y
+          end subroutine
+        end interface
+        end module
+        submodule (m) impl
+        contains
+          module procedure fill
+          end procedure
+        end submodule
+        """)
+    tree = parse_fortran(source)
+    (routine,) = list_routines(tree, map_units([tree]))
+    names = Names(routine, Modules.read(source, []))
+    assert names.find_exposure("x") == attribute.upper()
+    assert names.find_exposure("y") == attribute.upper()

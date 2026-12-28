@@ -42,6 +42,7 @@ from compiler.frontend.syntax import (
     list_type_parameters,
     parse_alone,
     read_base_name,
+    unwrap_parentheses,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.integers import fits_integer
@@ -1220,15 +1221,17 @@ class _ConstructScopes:
         except CompilationError:
             child.bindings = {}
             child.hidden = {str(item.name).lower() for item in associations}
+
             # A section such as w => v(:) still depends on the rank
             # associate v, even though no fixed-rank binding follows it.
             if scope.has_assumed_rank():
                 child.assumed_rank.update(
                     str(name).lower()
                     for name, selector in associations
-                    if kind_of(selector) in {"Name", "Part_Ref", "Data_Ref"}
+                    if kind_of(base := unwrap_parentheses(selector))
+                    in {"Name", "Part_Ref", "Data_Ref"}
                     and self.analysis.assumed_rank.resolve(
-                        scope, read_base_name(selector)
+                        scope, read_base_name(base)
                     )
                 )
         return child

@@ -41,6 +41,7 @@ from compiler.scopes.region_context import collect_entry_nests_context
 from compiler.scopes.regions import (
     IncomingScalarReads,
     ListChosenByHelper,
+    check_assumed_rank,
     extract_entry_nests,
     list_do_line_comments,
 )
@@ -777,6 +778,31 @@ class _SelectedRoutine(_RoutineScan):
         super().__init__(setting, qualified)
         self.handed = find_handed_parts(self.facts, self.routine)
 
+    def record_host_statements(
+        self, nodes: Sequence[Base], acknowledged: bool, outer: Outer = ()
+    ) -> None:
+        """Report a rank dependency inside a host SELECT TYPE."""
+        if (
+            len(nodes) == 1
+            and kind_of(nodes[0]) == "Select_Type_Construct"
+            and self.routine.scope.has_assumed_rank()
+            and not acknowledged
+        ):
+            # One Host access covers the construct, so keep it as one
+            # span even where its Nests depend on an assumed-rank array.
+            for node in walk(nodes[0]):
+                if kind_of(node) != DO_CONSTRUCT:
+                    continue
+
+                try:
+                    check_assumed_rank(self.analysis, self.routine, (node,))
+                except CompilationError as error:
+                    group = self._make_candidate(nodes, nodes, outer)
+                    self._record_rejection(group, str(error))
+                    return
+
+        super().record_host_statements(nodes, acknowledged, outer)
+
     def record_nests(
         self, nodes: Sequence[Base], sequence: Sequence[Base], outer: Outer = ()
     ) -> None:
@@ -1165,6 +1191,10 @@ class _SelectedRoutine(_RoutineScan):
         elif isinstance(error, IncomingScalarReads):
             reason = IncomingReadReason(reason)
 
+        self._record_rejection(group, reason)
+
+    def _record_rejection(self, group: _Group, reason: str) -> None:
+        """Record why a span stays on the host and any access it needs."""
         self.found.rejected.append(
             make_rejection(
                 {
@@ -1174,8 +1204,8 @@ class _SelectedRoutine(_RoutineScan):
                     "last_line": group.last,
                     "reason": reason,
                 },
-                outer,
-                self.describe_host_code(nodes),
+                group.outer,
+                self.describe_host_code(group.nodes),
             )
         )
 
