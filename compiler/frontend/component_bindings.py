@@ -39,6 +39,7 @@ from compiler.frontend.syntax import (
     list_declared_names,
     list_type_parameters,
     parse_alone,
+    require_part,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.integers import fits_integer
@@ -1139,19 +1140,23 @@ class _ConstructScopes:
                     self.visit(
                         item, child if entered else scope, (*path, index)
                     )
-        elif isinstance(node, Base) and kind_of(node) == "Associate_Construct":
-            header = next(
-                (
-                    item
-                    for item in list_children(node)
-                    if kind_of(item) == "Associate_Stmt"
-                ),
-                None,
-            )
-            if header is None:
-                return
-
-            child = self.build_association_scope(node, header, scope, path)
+        elif isinstance(node, Base) and kind_of(node) in {
+            "Associate_Construct",
+            "Select_Rank_Construct",
+        }:
+            if kind_of(node) == "Select_Rank_Construct":
+                header = require_part(node, "Select_Rank_Stmt")
+                alias, selector = header.items
+                child = Scope(
+                    scope.module, scope.path, node, scope, kinds=scope.kinds
+                )
+                child.qualified = (
+                    self.routine.qualified + "$rank:" + ".".join(map(str, path))
+                )
+                child.assumed_rank.add(str(alias or selector).lower())
+            else:
+                header = require_part(node, "Associate_Stmt")
+                child = self.build_association_scope(node, header, scope, path)
             for index, item in enumerate(list_children(node)):
                 # Selector expressions execute in the enclosing scope.
                 self.visit(

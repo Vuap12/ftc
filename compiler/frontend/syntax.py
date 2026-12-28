@@ -37,8 +37,12 @@ from fparser.common.readfortran import (
     Line,
 )
 from fparser.two.Fortran2003 import (
+    Dummy_Arg_Name_List,  # pyright: ignore[reportAttributeAccessIssue]
+    End_Select_Stmt,
     Execution_Part,
+    Execution_Part_Construct,
     Function_Subprogram,
+    Int_Expr,
     Internal_Subprogram_Part,
     Main_Program0,
     Module_Stmt,
@@ -49,6 +53,9 @@ from fparser.two.Fortran2003 import (
     Subroutine_Subprogram,
     add_comments_includes_directives,
 )
+from fparser.two.Fortran2003 import (
+    Implicit_Stmt as F2003Implicit,
+)
 from fparser.two.Fortran2008.intrinsics_f08 import Intrinsic_Name
 from fparser.two.parser import ParserFactory
 from fparser.two.symbol_table import SYMBOL_TABLES, SymbolTable
@@ -56,7 +63,9 @@ from fparser.two.utils import (
     Base,
     BlockBase,
     EndStmtBase,
+    FortranSyntaxError,
     NoMatchError,
+    StmtBase,
     walk,
 )
 
@@ -166,6 +175,133 @@ def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
         return ([*content, *leading],)
 
 
+class Select_Rank_Stmt(StmtBase):
+    """Select the rank of a Dummy argument, optionally under another name."""
+
+    @staticmethod
+    def match(string: str):
+        match = re.fullmatch(
+            r"select\s*rank\s*\(\s*(?:(\w+)\s*=>\s*)?(\w+)\s*\)", string, re.I
+        )
+        if match:
+            return Name(match[1]) if match[1] else None, Name(match[2])
+        return None
+
+    def get_start_name(self) -> str | None:
+        return get_construct_name(self)
+
+    def tostr(self) -> str:
+        alias, selector = self.items
+        prefix = f"{alias} => " if alias is not None else ""
+        return f"SELECT RANK ({prefix}{selector})"
+
+
+class Select_Rank_Case_Stmt(StmtBase):
+    """Open one branch, such as RANK (1), RANK (*) or RANK DEFAULT."""
+
+    @staticmethod
+    def match(string: str):
+        match = re.fullmatch(
+            r"rank(?:\s+default\b|\s*\((.+)\))\s*(\w+)?", string, re.I
+        )
+        if match is None:
+            return None
+
+        name = Name(match[2]) if match[2] else None
+        if match[1] is None:
+            return "RANK DEFAULT", None, name
+
+        rank = match[1].strip()
+        return "RANK", "*" if rank == "*" else Int_Expr(rank), name
+
+    def get_end_name(self) -> str | None:
+        name = self.items[-1]
+        return str(name) if name is not None else None
+
+    def tostr(self) -> str:
+        keyword, rank, name = self.items
+        guard = keyword if rank is None else f"{keyword} ({rank})"
+        return guard if name is None else f"{guard} {name}"
+
+
+class Select_Rank_Construct(BlockBase):
+    """Match SELECT RANK and its named or unnamed branches."""
+
+    @staticmethod
+    def match(reader: FortranReaderBase):
+        block = BlockBase.match(
+            Select_Rank_Stmt,
+            [Select_Rank_Case_Stmt, Execution_Part_Construct],
+            End_Select_Stmt,
+            reader,
+            match_names=True,
+            strict_match_names=True,
+            match_name_classes=(Select_Rank_Case_Stmt,),
+        )
+        if block:
+            for node in block[0]:
+                if isinstance(node, (Select_Rank_Case_Stmt, End_Select_Stmt)):
+                    break
+                if kind_of(node) not in {"Comment", "Select_Rank_Stmt"}:
+                    raise FortranSyntaxError(reader, "expected a RANK branch")
+        return block
+
+
+class Declaration_Type_Spec(Base):
+    """Match assumed type on a Dummy argument."""
+
+    @staticmethod
+    def match(string: str):
+        if re.fullmatch(r"type\s*\(\s*\*\s*\)", string, re.I):
+            return "TYPE", "*"
+        return None
+
+    def tostr(self) -> str:
+        return "TYPE(*)"
+
+
+class Assumed_Rank_Spec(Base):
+    """The array spec of an assumed-rank Dummy argument has no axes."""
+
+    @staticmethod
+    def match(string: str):
+        return () if string == ".." else None
+
+    def tostr(self) -> str:
+        return ".."
+
+
+class Implicit_Stmt(F2003Implicit):
+    """Match the Fortran 2018 list after IMPLICIT NONE."""
+
+    @staticmethod
+    def match(string: str):
+        match = re.fullmatch(r"implicit\s+none\s*\(([^()]*)\)", string, re.I)
+        if match is None:
+            return None
+
+        text = match[1].strip().upper()
+        specs = [item.strip() for item in text.split(",")] if text else []
+        if set(specs) - {"TYPE", "EXTERNAL"} or len(specs) != len(set(specs)):
+            return None
+        return (f"NONE ({', '.join(specs)})",)
+
+
+class Contiguous_Stmt(StmtBase):
+    """Give each listed variable the CONTIGUOUS attribute."""
+
+    @staticmethod
+    def match(string: str):
+        if match := re.fullmatch(
+            r"contiguous\b\s*(?:::)?\s*(.+)", string, re.I
+        ):
+            return (Dummy_Arg_Name_List(match[1]),)
+        return None
+
+    def tostr(self) -> str:
+        return f"CONTIGUOUS :: {self.items[0]}"
+
+
 @cache
 def load_parser() -> type[Program]:
     """
@@ -180,6 +316,17 @@ def load_parser() -> type[Program]:
         # Only after CONTAINS, where a routine list cannot appear.
         Base.subclasses["Module_Subprogram"].append(Separate_Module_Subprogram)
         Base.subclasses[End_Routine_Stmt.__name__] = []
+
+        Base.subclasses["Array_Spec"].append(Assumed_Rank_Spec)
+        Base.subclasses["Declaration_Type_Spec"].append(Declaration_Type_Spec)
+        Base.subclasses["Implicit_Stmt"].append(Implicit_Stmt)
+
+        # fparser flattens the grammar into alternatives for each context.
+        for rules in Base.subclasses.values():
+            if any(rule.__name__ == "Value_Stmt" for rule in rules):
+                rules.append(Contiguous_Stmt)
+            if any(rule.__name__ == "Select_Type_Construct" for rule in rules):
+                rules.append(Select_Rank_Construct)
 
         # Without a PROGRAM statement, fparser drops the other units.
         parser.match = staticmethod(_match_units)
@@ -1225,11 +1372,12 @@ def read_implicit_types(statement: Base) -> dict[str, str] | None:
     Read the type that an IMPLICIT statement gives each lower-case letter.
 
     ``{"a": "REAL", "b": "REAL", "i": "INTEGER"}`` for
-    ``implicit real (a-b), integer (i)``; None for IMPLICIT NONE.
+    ``implicit real (a-b), integer (i)``. None when implicit typing is
+    forbidden, an empty mapping when only EXTERNAL is required.
     """
     specs = statement.items[0]
     if isinstance(specs, str):
-        return None
+        return {} if specs == "NONE (EXTERNAL)" else None
 
     types: dict[str, str] = {}
     for spec in list_children(specs):
@@ -1304,6 +1452,16 @@ def list_entity_names(statement: Base) -> list[str]:
         for item in list_children(statement.items[-1])
         if kind_of(item) == "Name"
     ]
+
+
+def collect_contiguous_names(spec: Base | None) -> set[str]:
+    """Collect names given CONTIGUOUS by statements in this scope alone."""
+    return {
+        name
+        for statement in list_children(spec)
+        if kind_of(statement) == "Contiguous_Stmt"
+        for name in list_entity_names(statement)
+    }
 
 
 def list_equivalence_objects(statement: Base) -> list[Base]:

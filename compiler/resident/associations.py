@@ -173,6 +173,7 @@ _BOUNDS = frozenset({"lbound", "ubound"})
 _OPENINGS = {
     "Associate_Construct": "Associate_Stmt",
     "Select_Type_Construct": "Select_Type_Stmt",
+    "Select_Rank_Construct": "Select_Rank_Stmt",
 }
 
 
@@ -362,7 +363,7 @@ def _pair_associations(opening: Base) -> list[tuple[Base, Base]]:
     List the ``(associate name, selector)`` pairs of an ASSOCIATE or a SELECT
     TYPE statement, as ``_list_associations`` does for its construct.
     """
-    if kind_of(opening) == "Select_Type_Stmt":
+    if kind_of(opening) in {"Select_Type_Stmt", "Select_Rank_Stmt"}:
         name, selector = opening.items
         return [(selector if name is None else name, selector)]
     return [

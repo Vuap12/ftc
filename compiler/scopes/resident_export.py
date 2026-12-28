@@ -136,7 +136,13 @@ _CUT = "..."
 # The constructs whose own statements are host code and whose parts are looked
 # at one by one.
 _OPENED_CONSTRUCTS = frozenset(
-    {"If_Construct", "Associate_Construct", "Block_Construct", "Case_Construct"}
+    {
+        "If_Construct",
+        "Associate_Construct",
+        "Block_Construct",
+        "Case_Construct",
+        "Select_Rank_Construct",
+    }
 )
 
 # The spans of the loops that exported code stands in for, outermost first (see

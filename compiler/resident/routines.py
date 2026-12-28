@@ -22,6 +22,7 @@ from compiler.frontend.syntax import (
     DoCounter,
     Module_Routine_Stmt,
     Separate_Module_Subprogram,
+    collect_contiguous_names,
     find_dimension,
     find_do_counter,
     find_entity_shape,
@@ -1059,6 +1060,7 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
     They are the type declarations of a routine or a module, or the component
     definitions of a derived type.
     """
+    contiguous = collect_contiguous_names(find_part(node, "Specification_Part"))
     found: dict[str, Declaration] = {}
     for declaration in (
         *list_type_declarations(node),
@@ -1071,9 +1073,15 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
 
         for entity in declaration.entities:
             bounds = find_entity_shape(entity, dimension)
-            found[read_entity_name(entity)] = Declaration(
+            name = read_entity_name(entity)
+            attributes = stripped
+            if name in contiguous:
+                attributes = (
+                    f"{attributes}, contiguous" if attributes else "contiguous"
+                )
+            found[name] = Declaration(
                 declaration.dtype,
-                stripped,
+                attributes,
                 None if bounds is None else normalize(bounds),
                 find_entity_initializer(entity) is not None,
             )

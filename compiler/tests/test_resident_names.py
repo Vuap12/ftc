@@ -60,9 +60,32 @@ def test_declaration_keeps_bounds_of_each_axis():
     assert scalar.axes == ()
 
 
-def test_assumed_rank_gives_no_axes():
-    # The parser cannot yet read an assumed-rank dummy argument.
-    declared = Declaration("REAL", "", "..", False)
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "real, intent(in) :: x(..)",
+        "real, dimension(..) :: x",
+        "real :: x\ndimension x(..)",
+        "type(*) :: x(..)",
+    ],
+)
+def test_assumed_rank_gives_no_axes(declaration):
+    source = dedent("""\
+        module m
+        contains
+        subroutine read_values(x, s, v, w)
+        {declaration}
+        real :: s, v(:), w(*)
+        end subroutine
+        end module
+        """).format(declaration=declaration)
+    names = _read_names(source, "m::read_values", [])
+    assert names.read_rank("s") == 0
+    assert names.read_rank("v") == 1
+    assert narrow(names.find("w"), Declaration).rank == 1
+    with pytest.raises(Unchanged, match="assumed.rank"):
+        names.read_rank("x")
+    declared = narrow(names.find("x"), Declaration)
     assert declared.rank is None
     assert declared.axes is None
 

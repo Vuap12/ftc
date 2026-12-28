@@ -2193,8 +2193,9 @@ class Names(VisibleNames):
         if axes and axes[-1].upper.strip() == "*":
             raise Unchanged(f"{name} has no declared extent")
 
-        # Names counts written dimensions, including the single ``..``.
-        return len(axes) if axes is not None else 1
+        if axes is None:
+            raise Unchanged(f"{name} has assumed rank")
+        return len(axes)
 
     def is_allocatable(self, name: str) -> bool:
         """

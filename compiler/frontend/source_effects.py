@@ -48,6 +48,7 @@ from compiler.frontend.source_scopes import (
     make_schema_lookup,
 )
 from compiler.frontend.syntax import (
+    collect_contiguous_names,
     find_dimension,
     find_entity_initializer,
     find_entity_shape,
@@ -55,6 +56,7 @@ from compiler.frontend.syntax import (
     find_kind_selector,
     find_part,
     find_result_type_spec,
+    get_array_specs,
     get_intrinsic_type_spec,
     get_module_name,
     get_result_name,
@@ -279,6 +281,7 @@ def _names_no_variable(scope: Scope, name: str) -> bool:
     """
     return (
         name in scope.hidden
+        or name in scope.assumed_rank
         or name in scope.intrinsic_routines
         or name in IEEE_NAMES
         and bool(scope.intrinsic_wildcards)
@@ -433,6 +436,14 @@ class SourceEffects:
             self.modules,
             lambda scope, name: scope.bindings.get(name),
             closed=_names_no_variable,
+        )
+        self.assumed_rank = Lookup(
+            self.resolver,
+            self.modules,
+            lambda scope, name: True if name in scope.assumed_rank else None,
+            closed=lambda scope, name: (
+                name in scope.bindings or name in scope.hidden
+            ),
         )
         self.derived_types = make_schema_lookup(self.resolver, self.modules)
 
@@ -771,15 +782,32 @@ class SourceEffects:
                 scope.externals.update(
                     str(item).lower() for item in list_children(node.items[-1])
                 )
+            elif name == "Dimension_Stmt":
+                shapes = get_array_specs(node)
+                for variable, shape in shapes.items():
+                    if kind_of(shape) == "Assumed_Rank_Spec":
+                        scope.assumed_rank.add(variable)
+                    else:
+                        issues.append(
+                            f"specification effect unavailable: {name}"
+                        )
             elif name == "Type_Declaration_Stmt":
                 self._declare(scope, node, arguments, qualified)
             elif name not in {
                 "Access_Stmt",
+                "Contiguous_Stmt",
                 "Implicit_Part",
                 "Comment",
                 "Derived_Type_Def",
             }:
                 issues.append(f"specification effect unavailable: {name}")
+
+        # DIMENSION can follow or precede the type declaration.
+        for name in scope.assumed_rank:
+            scope.bindings.pop(name, None)
+        for name in collect_contiguous_names(spec):
+            if name in scope.bindings:
+                scope.bindings[name].attributes |= {"contiguous"}
 
         # An interface body can declare a dummy argument just as EXTERNAL can.
         scope.routine_arguments.update(scope.externals.intersection(arguments))
@@ -855,6 +883,10 @@ class SourceEffects:
             variable = read_entity_name(entity)
             initializer = find_entity_initializer(entity)
             shape = find_entity_shape(entity, dimension)
+            if kind_of(shape) == "Assumed_Rank_Spec":
+                scope.assumed_rank.add(variable)
+                continue
+
             dimensions = (
                 tuple(list_children(shape.items[0])) + (shape,)
                 if shape is not None and kind_of(shape) == "Assumed_Size_Spec"
@@ -910,7 +942,11 @@ class SourceEffects:
         self, scope: Scope, name: str
     ) -> list[str] | None:
         """Find the routines a scope itself names, None to consult imports."""
-        if name in scope.bindings or name in scope.hidden:
+        if (
+            name in scope.bindings
+            or name in scope.hidden
+            or name in scope.assumed_rank
+        ):
             return []
 
         if name in scope.routine_arguments:

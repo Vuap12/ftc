@@ -4683,3 +4683,39 @@ def test_interface_keywords_identify_written_argument(arguments, bound):
     summary = summarize_changes([source])["m::step"]
     assert summary.variables == {Variable("m", "a")}
     assert not summary.reasons
+
+
+@pytest.mark.parametrize(
+    ("module_typing", "host_typing", "known"),
+    [
+        ("", "implicit none ()", True),
+        ("", "implicit none (type)", True),
+        ("", "implicit none (external, type)", True),
+        ("", "implicit none (external)", False),
+        ("implicit none", "implicit none (external)", True),
+    ],
+)
+def test_host_implicit_typing_controls_possible_host_writes(
+    module_typing, host_typing, known
+):
+    # The host mentions k as a keyword. Only implicit typing could make
+    # an undeclared name of the host a variable shared with inner.
+    source = dedent(f"""\
+        module m
+        {module_typing}
+        contains
+          subroutine host()
+            {host_typing}
+            call use_value(k=1)
+          contains
+            subroutine inner()
+              implicit integer (k)
+              k = 2
+            end subroutine
+          end subroutine
+          subroutine use_value(k)
+            integer :: k
+          end subroutine
+        end module
+        """)
+    assert summarize_changes([source])["m::host::inner"].is_known() is known

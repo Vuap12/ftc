@@ -1,0 +1,211 @@
+"""Fortran declarations shared by lowering and resident preparation."""
+
+import subprocess
+from pathlib import Path
+from textwrap import dedent
+
+import pytest
+from fparser.two.utils import FortranSyntaxError
+
+from compiler.frontend import lower_file
+from compiler.frontend.source_effects import SourceEffects
+from compiler.frontend.syntax import parse_fortran
+from compiler.tests.frontend_support import write_module
+from compiler.tests.resident_application_support import (
+    prepare_sources,
+    require_fortran,
+)
+
+
+@pytest.mark.parametrize(
+    ("statement", "second"),
+    [
+        ("contiguous :: a", False),
+        ("contiguous a", False),
+        ("contiguous A, b", True),
+    ],
+)
+def test_contiguous_applies_only_to_listed_names(tmp_path, statement, second):
+    path = write_module(
+        tmp_path,
+        dedent(f"""\
+        subroutine fill(a, b)
+        real, intent(inout) :: a(:), b(:)
+        {statement}
+        integer :: i
+        do i = 1, 10
+          a(i) = b(i)
+        end do
+        end subroutine
+        subroutine other(a)
+        real :: a(:)
+        end subroutine
+        """),
+    )
+    routines = SourceEffects([path]).routines
+    fill = routines["example::fill"]
+    assert not fill.issues
+    assert fill.scope.bindings["a"].contiguous
+    assert fill.scope.bindings["b"].contiguous is second
+    assert not routines["example::other"].scope.bindings["a"].contiguous
+    lower_file(path, "fill")
+
+
+@pytest.mark.parametrize(
+    "spec",
+    ["()", "(type)", "(external, type)", "(type, external)", "(external)"],
+)
+def test_lowering_accepts_implicit_none_lists(tmp_path, spec):
+    path = write_module(
+        tmp_path,
+        dedent(f"""\
+        subroutine fill(a)
+        implicit none {spec}
+        real, intent(out) :: a(:)
+        integer :: i
+        do i = 1, 10
+          a(i) = 1
+        end do
+        end subroutine
+        """),
+    )
+    lower_file(path, "fill")
+
+
+@pytest.mark.parametrize(("selector", "array"), [("x", "x"), ("v => x", "v")])
+def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
+    source = dedent(f"""\
+        module m
+        implicit none (type, external)
+        contains
+        subroutine fill(a, n)
+        real, intent(inout) :: a(:)
+        contiguous :: a
+        integer, intent(in) :: n
+        integer :: i
+        do i = 1, n
+          a(i) = a(i) + 1
+        end do
+        end subroutine
+        subroutine update(x)
+        real :: x(..)
+        integer :: i
+        select rank ({selector})
+        rank (1)
+          do i = 1, size({array})
+            {array}(i) = {array}(i) + 1
+          end do
+        rank (*)
+          continue
+        rank default
+          continue
+        end select
+        end subroutine
+        subroutine unused(y, z)
+        type(*) :: y(..), z
+        end subroutine
+        end module
+        """)
+    prepared, texts = prepare_sources(
+        tmp_path, {"m.f90": source}, ("m::fill", "m::update")
+    )
+    assert prepared["selection"]["entries"] == 1
+    (rejected,) = prepared["selection"]["rejected"]
+    assert rejected["routine"] == "m::update"
+    assert "assumed-rank" in rejected["reason"]
+    assert rejected["reason"].endswith(array)
+    assert f"select rank ({selector})" in texts["m.f90"].lower()
+    assert "implicit none (type, external)" in texts["m.f90"].lower()
+
+    runtime = Path(__file__).resolve().parents[1] / "runtime"
+    subprocess.run(
+        [
+            require_fortran(),
+            "-fsyntax-only",
+            "-ffree-line-length-none",
+            runtime / "scoped_memory.f90",
+            runtime / "resident_domain.f90",
+            runtime / "resident_application.f90",
+            Path(prepared["entries"][0]) / "shared_interface.f90",
+            prepared["sources"][0]["resident"],
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    ["real :: x(..)", "real, dimension(..) :: x", "real :: x\ndimension x(..)"],
+)
+def test_assumed_rank_inquiry_keeps_only_dependent_nest_on_host(
+    tmp_path, declaration
+):
+    source = dedent("""\
+        module m
+        contains
+        subroutine fill(x, a, b)
+        {declaration}
+        real, intent(out) :: a(:), b(:)
+        integer :: i
+        do i = 1, 10
+          a(i) = size(x)
+        end do
+        do i = 1, 10
+          b(i) = i
+        end do
+        end subroutine
+        end module
+        """).format(declaration=declaration)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 1
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]
+
+
+def test_named_select_rank_survives_submodule_round_trip():
+    source = dedent("""\
+        submodule (m) impl
+        contains
+        module procedure update
+        choose: select rank (v => x)
+        rank (1) choose
+          v = 1
+        rank default choose
+          continue
+        end select choose
+        end procedure
+        end submodule
+        """)
+    written = str(parse_fortran(source))
+    assert "SELECT RANK (v => x)" in written
+    assert "RANK (1) choose" in written
+    parse_fortran(written)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "contiguous ::",
+        "contiguous :: a,",
+        "contiguous :: a(1)",
+        "implicit none (type, type)",
+        "implicit none (other)",
+        "implicit none (external,)",
+        "real :: x(..,:)",
+        "type(**) :: x",
+        "select rank (=> x)\nend select",
+        "select rank (x)\nrank ()\nend select",
+        "select rank (x)\nrank ( )\nend select",
+        "select rank (x)\nrank (1, 2)\nend select",
+        "select rank (x)\ncontinue\nend select",
+    ],
+)
+def test_malformed_statements_fail_parsing(statement):
+    source = dedent("""\
+        subroutine read_values(x)
+        {statement}
+        end subroutine
+        """).format(statement=statement)
+    with pytest.raises(FortranSyntaxError):
+        parse_fortran(source)

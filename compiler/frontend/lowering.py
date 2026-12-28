@@ -33,6 +33,7 @@ from compiler.frontend.kinds import (
 )
 from compiler.frontend.resolver import Resolver
 from compiler.frontend.syntax import (
+    collect_contiguous_names,
     find_entity_shape,
     find_part,
     find_result_type_spec,
@@ -49,6 +50,7 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_written_in,
     open_file_reader,
+    read_implicit_types,
     require_header,
     run_parser,
     walk_ancestors,
@@ -1143,18 +1145,22 @@ class _Lowerer:
                 for item in child.content:
                     if kind_of(item) == "Comment":
                         continue
-                    if (
-                        kind_of(item) != "Implicit_Stmt"
-                        or str(item).strip().upper() != "IMPLICIT NONE"
+                    if kind_of(item) != "Implicit_Stmt" or read_implicit_types(
+                        item
                     ):
                         raise self.make_error(
                             "only IMPLICIT NONE is supported", item
                         )
-            elif kind != "Comment":
+            elif kind not in {"Comment", "Contiguous_Stmt"}:
                 raise self.make_error(
                     f"unsupported specification statement {kind}: {child}",
                     child,
                 )
+
+        contiguous = collect_contiguous_names(node)
+        for declaration in declarations:
+            if declaration.name in contiguous and not declaration.rank:
+                raise self.make_error("CONTIGUOUS requires an array", node)
         return declarations
 
     def read_declaration(

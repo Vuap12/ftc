@@ -169,6 +169,10 @@ class Scope:
     kinds: KindScope = field(default_factory=KindScope)
     bindings: dict[str, Binding] = field(default_factory=lambda: {})
 
+    # Dummy arguments of unknown rank and their SELECT RANK associates.
+    # Neither has a fixed-rank Binding that an Entry could use.
+    assumed_rank: set[str] = field(default_factory=set)
+
     # The aliases of an ASSOCIATE whose selectors are not followed: inside it
     # they name nothing, neither what the enclosing scopes call so nor a
     # routine.
@@ -202,6 +206,12 @@ class Scope:
     component_types: dict[str, ComponentSchema] = field(
         default_factory=lambda: {}, repr=False, compare=False
     )
+
+    def has_assumed_rank(self) -> bool:
+        """Tell whether this scope or a host names assumed-rank data."""
+        return bool(self.assumed_rank) or (
+            self.parent is not None and self.parent.has_assumed_rank()
+        )
 
     def evaluate_constant(self, node: KindValue) -> int:
         """

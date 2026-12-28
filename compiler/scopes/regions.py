@@ -2381,6 +2381,19 @@ def extract_entry_nests(
     Raises an error where the loops cannot be an entry. The ordinary frontend
     still has to accept the entry that is returned.
     """
+    if (
+        node
+        and find_source_scope(
+            analysis, node[0], routine.scope
+        ).has_assumed_rank()
+    ):
+        for name in _walk_variable_names(node):
+            scope = find_source_scope(analysis, name, routine.scope)
+            if analysis.assumed_rank.resolve(scope, str(name).lower()):
+                raise CompilationError(
+                    f"assumed-rank data requires host execution: {name}"
+                )
+
     _check_routine(analysis, routine)
     selection = _select(routine, node, spans)
     loops = selection.loops

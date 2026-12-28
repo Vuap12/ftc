@@ -83,6 +83,7 @@ _KEPT_NODES = 64
 _LISTING = frozenset(
     {
         "Bind_Stmt",
+        "Contiguous_Stmt",
         "Intent_Stmt",
         "Optional_Stmt",
         "Protected_Stmt",
