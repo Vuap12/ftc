@@ -762,6 +762,7 @@ def read_source_routines(
     units: Mapping[str, Base],
     routines: Sequence[Scopes],
     modules: Modules,
+    lookups: Sequence[VisibleNames],
     outside_code: Iterable[str] = (),
 ) -> SourceRoutines:
     """
@@ -820,16 +821,15 @@ def read_source_routines(
     )
     return _read_derived_types(
         known,
-        list_scope_lookups(units, routines, modules),
+        lookups,
         "class(*)" in "".join(normalize(text) for text in texts),
     )
 
 
 def list_scope_lookups(
-    units: Mapping[str, Base], routines: Iterable[Scopes], modules: Modules
+    units: Mapping[str, Base], routines: Sequence[Scopes], modules: Modules
 ) -> list[VisibleNames]:
     """Look up names in units, routine bodies and BLOCK specifications."""
-    routines = tuple(routines)
     return [
         *(
             Names.look_in_unit(chain, modules)
@@ -1028,6 +1028,24 @@ def _collect_labels(
     return labels
 
 
+def find_passed_dummy(
+    attributes: Sequence[str], dummies: Sequence[str]
+) -> str | None:
+    """Find the dummy supplied by a receiver, or None for NOPASS."""
+    if "nopass" in attributes:
+        return None
+    named = next(
+        (
+            attribute.removeprefix("pass(").removesuffix(")")
+            for attribute in attributes
+            if attribute.startswith("pass(")
+        ),
+        None,
+    )
+
+    return named or next(iter(dummies), None)
+
+
 def _bind(
     callees: Callees, attributes: Sequence[str], routines: SourceRoutines
 ) -> Callees:
@@ -1038,22 +1056,10 @@ def _bind(
     if "nopass" in attributes:
         return callees
 
-    named = next(
-        (
-            attribute.removeprefix("pass(").removesuffix(")")
-            for attribute in attributes
-            if attribute.startswith("pass(")
-        ),
-        None,
-    )
-
-    def find_passed(dummies: Sequence[str]) -> str | None:
-        return named or next(iter(dummies), None)
-
     def bind_object(callee: Callee) -> Callee:
         dummies = routines.dummy_names[callee.routine]
         written = callee.interface_dummies or dummies
-        passed = find_passed(written)
+        passed = find_passed_dummy(attributes, written)
         if passed is not None and callee.interface_dummies is not None:
             passed = dict(zip(written, dummies, strict=False)).get(passed)
         return callee._replace(passed=passed)
@@ -1061,7 +1067,11 @@ def _bind(
     return callees._replace(
         routines=tuple(bind_object(callee) for callee in callees.routines),
         outside=tuple(
-            code._replace(passed=find_passed(list_dummy_names(code.interface)))
+            code._replace(
+                passed=find_passed_dummy(
+                    attributes, list_dummy_names(code.interface)
+                )
+            )
             if code.interface is not None
             else code
             for code in callees.outside
@@ -1069,7 +1079,7 @@ def _bind(
         missing=tuple(
             body._replace(
                 dummies=list_explicit_dummies(
-                    body.dummies, find_passed(body.dummies)
+                    body.dummies, find_passed_dummy(attributes, body.dummies)
                 )
             )
             for body in callees.missing
@@ -2127,6 +2137,11 @@ def read_receiver_type_name(
     else:
         found = scopes.find(path[0], at)
         type_spec = found.type_spec if isinstance(found, Named) else None
+    return read_derived_type_name(type_spec)
+
+
+def read_derived_type_name(type_spec: str | None) -> str | None:
+    """Read the name from a TYPE or CLASS spec, or None for CLASS(*)."""
     typed = (
         None if type_spec is None else _DERIVED.fullmatch(normalize(type_spec))
     )

@@ -162,6 +162,13 @@ def test_registration_follows_only_forwarded_dummy(tmp_path, declaration):
     check_syntax(tmp_path, texts)
 
 
+WORK = dedent("""\
+    subroutine work(x)
+    integer, intent(in) :: x(3)
+    !$fort observe(x)
+    end subroutine""")
+
+
 API = dedent("""\
     module api
     implicit none
@@ -220,12 +227,9 @@ def test_callback_argument_requires_target_through_renamed_import(tmp_path):
         subroutine choose()
         call run(cb=work)
         end subroutine
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
+        {work}
         end module
-        """)
+        """).format(work=WORK)
     _, texts = prepare_sources(
         tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
@@ -330,16 +334,13 @@ def test_pointer_initializer_transmits_binding_through_callback_and_call(
         use api, only: contract => work_i
         procedure(contract), pointer :: selected => work
         contains
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
+        {work}
         subroutine run(y)
         integer, intent(in) :: y(3)
         call selected(a=y)
         end subroutine
         end module
-        """)
+        """).format(work=WORK)
     _, texts = prepare_sources(
         tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
@@ -368,14 +369,8 @@ def test_external_definition_matches_explicit_interface_by_position(
         end subroutine
         end module
         """)
-    body = dedent("""\
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
-        """)
     _, texts = prepare_sources(
-        tmp_path, {"api.f90": module, "work.f90": body}, ("api::run",)
+        tmp_path, {"api.f90": module, "work.f90": WORK}, ("api::run",)
     )
     assert "TARGET :: x(3)" in texts["work.f90"]
     assert "TARGET :: a(3)" in texts["api.f90"]
@@ -408,30 +403,42 @@ def test_external_c_interface_cannot_take_required_target(tmp_path):
         prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
 
 
-@pytest.mark.parametrize("assignment", ["p%run => work", "q => p%run"])
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "p%run => work",
+        "q => p%run",
+        "w%p%run => work",
+        "q => w%p%run",
+        "p = callbacks(42,work)",
+        "p = callbacks(run=work)",
+    ],
+)
 def test_pointer_component_in_block_uses_declared_interface(
     tmp_path, assignment
 ):
-    module = dedent(f"""\
+    module = dedent("""\
         module client
         use api
         type :: callbacks
+        integer :: field=1
         procedure(work_i), nopass, pointer :: run
         end type
+        type :: wrapper
+        type(callbacks) :: p
+        end type
         contains
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
+        {work}
         subroutine choose()
         block
           type(callbacks) :: p
+          type(wrapper) :: w
           procedure(work), pointer :: q
           {assignment}
         end block
         end subroutine
         end module
-        """)
+        """).format(work=WORK, assignment=assignment)
     _, texts = prepare_sources(
         tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
@@ -447,11 +454,8 @@ def test_implicit_call_cannot_follow_bound_external_definition(tmp_path):
         call work([1, 2, 3])
         end subroutine
         end module
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
-        """)
+        {work}
+        """).format(work=WORK)
     with pytest.raises(
         ValueError, match=r"(?i)work\(x\).*TARGET.*explicit interface"
     ):
@@ -463,10 +467,7 @@ def test_block_pointer_matches_unseen_routine_with_explicit_interface(tmp_path):
         module client
         use api
         contains
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
+        {work}
         subroutine choose()
         block
           procedure(work_i), pointer :: p
@@ -480,7 +481,7 @@ def test_block_pointer_matches_unseen_routine_with_explicit_interface(tmp_path):
         end block
         end subroutine
         end module
-        """)
+        """).format(work=WORK)
     _, texts = prepare_sources(
         tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
@@ -522,10 +523,7 @@ def test_generic_call_excludes_incompatible_overload(tmp_path):
         module procedure work, quiet
         end interface
         contains
-        subroutine work(x)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
+        {work}
         subroutine quiet(y)
         real, intent(in) :: y(3)
         end subroutine
@@ -536,9 +534,143 @@ def test_generic_call_excludes_incompatible_overload(tmp_path):
         call run(second)
         end subroutine
         end module
-        """)
+        """).format(work=WORK)
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
     text = texts["m.f90"]
     assert "TARGET :: first(3)" in text
     assert "TARGET :: second" not in text
+    check_syntax(tmp_path, texts)
+
+
+def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
+    module = dedent("""\
+        module m
+        type :: active
+        contains
+        procedure, nopass :: run => work
+        end type
+        type :: passive
+        contains
+        procedure, nopass :: run => quiet
+        end type
+        contains
+        {work}
+        subroutine quiet(y)
+        integer, intent(in) :: y(3)
+        end subroutine
+        subroutine choose(first, second)
+        integer, intent(in) :: first(3), second(3)
+        type(active) :: p
+        type(passive) :: q
+        call p%run(first)
+        call q%run(second)
+        end subroutine
+        end module
+        """).format(work=WORK)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    text = texts["m.f90"]
+    assert "TARGET :: first(3)" in text
+    assert "INTENT(IN) :: second(3)" in text
+    check_syntax(tmp_path, texts)
+
+
+def test_field_registration_keeps_object_array_addressable(tmp_path):
+    module = dedent("""\
+        module m
+        type :: point
+          real :: value
+        end type
+        contains
+        subroutine work(x)
+        type(point), intent(in) :: x(:)
+        !$fort observe(x(:)%value)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    assert "c_loc(x(" in texts["m.f90"]
+    assert "TARGET :: x(:)" in texts["m.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize(
+    "assignment", ["p => work", "if (.true.) p => work", ""]
+)
+def test_pointer_without_explicit_interface_reports_conflict(
+    tmp_path, assignment
+):
+    module = dedent("""\
+        module m
+        contains
+        {work}
+        subroutine choose()
+        procedure(), pointer :: p{initializer}
+        {assignment}
+        end subroutine
+        end module
+        """).format(
+        work=WORK,
+        initializer="" if assignment else " => work",
+        assignment=assignment,
+    )
+    with pytest.raises(
+        ValueError, match=r"(?i)work\(x\).*p => work.*explicit interface"
+    ):
+        prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+
+
+@pytest.mark.parametrize("attribute", ["", ", external"])
+def test_implicit_external_function_reports_conflict(tmp_path, attribute):
+    source = dedent(f"""\
+        module m
+        contains
+        subroutine choose(y)
+        integer, intent(in) :: y(3)
+        integer{attribute} :: work
+        print *, work(y)
+        end subroutine
+        end module
+        integer function work(x)
+        integer, intent(in) :: x(3)
+        !$fort observe(x)
+        work = sum(x)
+        end function
+        """)
+    with pytest.raises(ValueError, match=r"(?i)work\(x\).*explicit interface"):
+        prepare_sources(tmp_path, {"m.f90": source}, ("m::choose",))
+
+
+def test_matching_routines_match_their_callback_interfaces(tmp_path):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine choose()
+        procedure(apply), pointer :: p
+        p => execute
+        call execute(work)
+        end subroutine
+        subroutine execute(callback)
+        interface
+        subroutine callback(b)
+        integer, intent(in) :: b(3)
+        end subroutine
+        end interface
+        end subroutine
+        end module
+        """).format(work=WORK)
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
+    assert "TARGET :: b(3)" in texts["client.f90"]
+    check_syntax(tmp_path, texts)
+
+
+def test_defined_operations_forward_arrays_by_position(tmp_path):
+    _, texts = prepare_sources(
+        tmp_path, [RESIDENT / "target_operations.f90"], ("m::choose",)
+    )
+    assert "TARGET :: y(3), z(3)" in texts["target_operations.f90"]
     check_syntax(tmp_path, texts)

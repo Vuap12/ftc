@@ -102,6 +102,7 @@ from compiler.resident.callees import (
     list_calls,
     list_changed_dummies,
     list_hidden_calls,
+    list_scope_lookups,
     list_value_dummies,
     match_calls,
     read_redefinitions,
@@ -119,6 +120,7 @@ from compiler.resident.names import (
     Names,
     Redefinitions,
     Variable,
+    VisibleNames,
     read_generic_specs,
 )
 from compiler.resident.openmp_directives import read_directive
@@ -704,6 +706,8 @@ class CallModel(NamedTuple):
     modules: Modules
     scopes: dict[str, Scopes]
     routines: SourceRoutines
+    units: Mapping[str, Base]
+    lookups: Sequence[VisibleNames]
 
 
 def read_call_model(
@@ -729,10 +733,15 @@ def read_call_model(
             "Expected one routine of each qualified name, found more of "
             + ", ".join(repeated)
         )
+    lookups = list_scope_lookups(units, named, modules)
     return CallModel(
         modules,
         {scopes.routine.qualified: scopes for scopes in named},
-        read_source_routines(texts, trees, units, named, modules, outside_code),
+        read_source_routines(
+            texts, trees, units, named, modules, lookups, outside_code
+        ),
+        units,
+        lookups,
     )
 
 
@@ -753,9 +762,12 @@ class FunctionSummaries:
     ):
         self.compiles_openmp = compiles_openmp
 
-        self.modules, self._scopes, self.routines = read_call_model(
+        model = read_call_model(
             texts, list(map(parse_fortran, texts)), outside_code
         )
+        self.modules = model.modules
+        self._scopes = model.scopes
+        self.routines = model.routines
         self._specification_calls: dict[str, _Changes] = {}
         self._called: dict[str, frozenset[str]] = {}
         self._accessing_external_state: set[str] = set()
