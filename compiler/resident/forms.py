@@ -254,13 +254,25 @@ def read_form(node: Base, strict: bool = False) -> Form:
 
 def counts_by_one(loop: Loop, scopes: Scopes) -> bool:
     """Tell whether a counted loop has an omitted or constant step of one."""
+    return evaluate_step(loop, scopes) == 1
+
+
+def evaluate_step(loop: Loop, scopes: Scopes) -> int | None:
+    """Return a known loop step, including the default step of one."""
     if loop.counter is None:
-        return False
+        return None
 
-    step = loop.step
-    if step is None:
-        return True
+    return (
+        1
+        if loop.step is None
+        else evaluate_integer_constant(loop.step, loop, scopes)
+    )
 
+
+def evaluate_integer_constant(
+    expression: Base, loop: Loop, scopes: Scopes
+) -> int | None:
+    """Evaluate an integer constant in a loop bound or step, if known."""
     # Resolve each initializer where it was declared.
     # Cancelling terms in a form could hide a run-time name or a call.
     location = SourceLocation(FileLine(scopes.routine.qualified), ())
@@ -282,7 +294,7 @@ def counts_by_one(loop: Loop, scopes: Scopes) -> bool:
         ):
             return None
 
-        kinds = KindScope()
+        kinds = KindScope(integer_literal=True)
         for name in set(list_names_in(expression)):
             origin = (
                 resolver.find_visible_declaration(chain, name)
@@ -297,8 +309,10 @@ def counts_by_one(loop: Loop, scopes: Scopes) -> bool:
             if key in active:
                 return None
 
-            declaring = KindScope(find_part(node, "Specification_Part"))
-            value = declaring.values.get(origin.name)
+            declaring = KindScope(
+                find_part(node, "Specification_Part"), integer_literal=True
+            )
+            value = declaring.find_integer_initializer(origin.name)
             if isinstance(value, Base):
                 outer = (
                     (node,)
@@ -314,14 +328,13 @@ def counts_by_one(loop: Loop, scopes: Scopes) -> bool:
         return kinds.evaluate_constant(expression, location)
 
     try:
-        return (
-            evaluate(
-                step, scopes.routine.list_scopes_at(loop.statement), frozenset()
-            )
-            == 1
+        return evaluate(
+            expression,
+            scopes.routine.list_scopes_at(loop.statement),
+            frozenset(),
         )
     except CompilationError:
-        return False
+        return None
 
 
 @lru_cache(maxsize=_KEPT_FORMS)

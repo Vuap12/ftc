@@ -1746,17 +1746,23 @@ def _read_intrinsic_result(
     category = _SCALAR_RESULTS.get(name)
     if category is None and len(list_actual_arguments(reference)) == 1:
         category = _REDUCED_RESULTS.get(name)
-    if category is None or not _means_intrinsic(name, at, scopes):
+    if category is None or not means_intrinsic(name, at, scopes):
         return None
     return _OperandType(category, 0)
 
 
-def _means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
+def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
     """
     Tell whether ``name`` at ``at`` can only mean the intrinsic routine of
     the name: where no scope names it but by an INTRINSIC statement, and no
     module that no source holds may bring it.
     """
+    if (
+        scopes.is_associate_name(name, at)
+        or name in scopes.names.statement_functions
+    ):
+        return False
+
     lookup = scopes.names.look_at(at)
     found = lookup.find_meaning(name)
     if found is None:

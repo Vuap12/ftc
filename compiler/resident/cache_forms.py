@@ -40,8 +40,17 @@ any order, where nothing but the bounds names the strip:
 
     do i = 1, n
 
-A step that is no positive constant is asked first, since no strip runs with
-a step below one.
+A red-black sweep visits one colour in each strip. With a nonnegative
+dividend, joining preserves that colour even across odd strip widths:
+
+    do i = bi+mod(bi+j+k-1,2), min(bi+strip-1,n), 2
+
+becomes, for strips starting at one,
+
+    do i = 1+mod(1+j+k-1,2), n, 2
+
+A strip width that is no positive constant is checked first, since no strip
+runs with a width below one.
 
 Both leave an array or a loop as it is where one of these things cannot be
 shown, and say so in their records.
@@ -58,6 +67,7 @@ from typing import NamedTuple, NotRequired, TypedDict
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.arguments import map_actual_arguments
 from compiler.frontend.syntax import (
     DoCounter,
     find_do_counter,
@@ -65,8 +75,16 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
     find_statement_of,
+    get_assignment_target,
+    get_construct_name,
+    get_label,
+    get_operator,
     get_parent,
+    get_reference_name,
     kind_of,
+    list_actual_arguments,
+    list_operands,
+    unwrap_parentheses,
     walk_ancestors,
     walk_parent_pairs,
 )
@@ -74,6 +92,7 @@ from compiler.resident.editing import (
     Edit,
     read_comment,
     read_indent,
+    shares_lines,
     wrap_statement,
 )
 from compiler.resident.routines import (
@@ -91,6 +110,7 @@ from compiler.resident.routines import (
 from compiler.scopes.resident_syntax import (
     collect_assigned_names,
     find_target_base,
+    leaves_inner_construct,
 )
 from compiler.scopes.segments import (
     PRIVATE_MARKER,
@@ -99,17 +119,20 @@ from compiler.scopes.segments import (
     write_private_marker,
 )
 
-from .associations import Scopes
+from .associations import Scopes, calls_function
+from .callees import means_intrinsic
 from .forms import (
     Form,
     are_equal,
     counts_by_one,
+    evaluate_integer_constant,
+    evaluate_step,
     is_never_above,
     make_choice,
     parse_expression,
     read_form,
 )
-from .names import Modules, Names, Unchanged, list_subscripts
+from .names import Modules, Named, Names, Unchanged, list_subscripts
 
 # How many scalars deep a subscript is followed to the statements that give them
 # their values.
@@ -972,7 +995,7 @@ class _Strip(NamedTuple):
     A loop over strips: its DO construct, its bounds and the width of a strip.
     """
 
-    node: Base
+    loop: Loop
     variable: str
     lower: Form
     upper: Form
@@ -989,6 +1012,14 @@ class _GuardedNest(NamedTuple):
     condition: str
 
 
+class _Points(NamedTuple):
+    """A points loop, its strip and the bounds to emit after joining."""
+
+    loop: Loop
+    strip: _Strip
+    bounds: str
+
+
 class _StripNest(NamedTuple):
     """
     A nest over strips: its loops over strips and the loops over their points.
@@ -997,12 +1028,127 @@ class _StripNest(NamedTuple):
     strips: list[_Strip]
 
     # The DO constructs of the loops over the points, the outermost first.
-    points: list[Base]
+    points: list[_Points]
 
     # What must hold of the steps for the strips to run, as Fortran, such as
     # `strip >= 1`.
     # Empty where every step is a positive constant.
     condition: str
+
+
+def _read_integer_counter(name: str, loop: Loop, scopes: Scopes) -> str:
+    """Require an integer counter and return its normalized type spec."""
+    found = scopes.find(name, loop.statement)
+    if isinstance(found, Named) and found.type_spec:
+        spec = normalize(found.type_spec)
+        if spec.startswith("integer"):
+            return spec
+
+    raise Unchanged("the colour requires integer counters")
+
+
+def _write_first_strip(first: int, spec: str) -> str:
+    """Write the first value with the kind of the strip counter it replaces."""
+    if spec == "integer":
+        return str(first)
+
+    kind = re.fullmatch(r"integer\((?:kind=)?(\d+)\)", spec)
+    if not kind:
+        raise Unchanged("unknown strip counter kind")
+
+    return f"{first}_{kind[1]}"
+
+
+def _join_parity_start(
+    loop: Loop,
+    strip: _Strip,
+    reference: Base,
+    points: list[_Points],
+    scopes: Scopes,
+) -> str:
+    """Check bi + mod(bi + j + k - 1, 2) and replace bi by its first value."""
+    if (
+        kind_of(reference) != "Intrinsic_Function_Reference"
+        or get_reference_name(reference) != "mod"
+    ):
+        raise Unchanged("the offset must be intrinsic MOD")
+
+    arguments = map_actual_arguments(
+        ("a", "p"), list_actual_arguments(reference)
+    )
+    if not arguments or len(arguments) != 2:
+        raise Unchanged("MOD requires a dividend and divisor")
+
+    dividend, divisor = arguments["a"], arguments["p"]
+    if evaluate_integer_constant(divisor, loop, scopes) != 2:
+        raise Unchanged("MOD must have divisor two")
+
+    # Only enclosing point counters and constants may choose the colour.
+    # Inspect the names before simplifying, so cancellation hides no reads.
+    outer = {_require_counter(point.loop).name: point.strip for point in points}
+    form = read_form(dividend, strict=True)
+    if form.terms.get(strip.variable) != 1:
+        raise Unchanged("the strip must occur once in the dividend")
+
+    first = evaluate_integer_constant(
+        _require_counter(strip.loop).lower, strip.loop, scopes
+    )
+    if first is None:
+        raise Unchanged("the first strip has no known start")
+
+    # Bound each enclosing point at the end that minimizes its contribution.
+    # A negative dividend can start the loop before the strip.
+    minimum = form.constant + first
+    names = {normalize(node): node for node in walk(dividend, Fortran2003.Name)}
+    for name, node in names.items():
+        if name == strip.variable:
+            continue
+
+        factor = form.terms.get(name, 0)
+        if name in outer:
+            _read_integer_counter(name, loop, scopes)
+            enclosing = outer[name].loop
+            counter = _require_counter(enclosing)
+            bound = counter.lower if factor > 0 else counter.upper
+            value = evaluate_integer_constant(bound, enclosing, scopes)
+        else:
+            value = evaluate_integer_constant(node, loop, scopes)
+
+        if value is None:
+            raise Unchanged("the colour has no known lower bound")
+
+        minimum += factor * value
+
+    if minimum < 0:
+        raise Unchanged("the MOD dividend may be negative")
+
+    # Preserve the grouping and kinds of the original arithmetic.
+    # Collecting constants can overflow a literal even when the source never
+    # overflows.
+    spec = _read_integer_counter(strip.variable, loop, scopes)
+    literal = _write_first_strip(first, spec)
+    replacement = f"({literal})" if first < 0 else literal
+    pattern = _build_name_pattern([strip.variable])
+    joined = pattern.sub(replacement, normalize(dividend))
+    return f"{literal}+mod({joined},{normalize(divisor)})"
+
+
+def _can_simplify(statement: Base, scopes: Scopes) -> bool:
+    """
+    Guard against dropping or repeating calls when joining strips.
+    Form sorts arguments of MIN and MAX, so require any apparent intrinsic
+    to have its intrinsic meaning.
+    """
+    for node in walk(statement):
+        # Normalization removes spaces and folds case even inside quotes.
+        if kind_of(node) == "Char_Literal_Constant":
+            return False
+        if kind_of(node) == "Intrinsic_Function_Reference":
+            if not means_intrinsic(get_reference_name(node), statement, scopes):
+                return False
+        elif calls_function(node, statement, scopes):
+            return False
+    return True
 
 
 def _find_strips(
@@ -1015,6 +1161,10 @@ def _find_strips(
     the loop ``do bi = 1, n, strip``, the loop
     ``do i = bi, min(bi + strip - 1, n)`` over the points of a strip, and the
     condition ``strip >= 1``.
+
+    A points loop may also visit one colour, as in
+    ``do i = bi+mod(bi+j+k-1,2), min(bi+strip-1,n), 2``. Its upper bound
+    still counts from ``bi``, even when the first point is ``bi+1``.
 
     None where ``top`` starts no such nest. Raises ``Unchanged`` for a loop
     that does not count.
@@ -1030,9 +1180,12 @@ def _find_strips(
         if counter.step is None or len(inner) != 1 or kind_of(inner[0]) != LOOP:
             break
 
+        if not _can_simplify(loop.statement, scopes):
+            return None
+
         strips.append(
             _Strip(
-                node,
+                loop,
                 counter.name,
                 read_form(counter.lower),
                 read_form(counter.upper),
@@ -1041,10 +1194,13 @@ def _find_strips(
         )
         node = inner[0]
 
-    if not strips:
+    # An array reference can have the same spelling as the clipping MIN.
+    if not strips or not means_intrinsic(
+        "min", strips[0].loop.statement, scopes
+    ):
         return None
 
-    points: list[Base] = []
+    points: list[_Points] = []
     open_strips = {strip.variable: strip for strip in strips}
     while open_strips:
         if kind_of(node) != LOOP:
@@ -1052,43 +1208,70 @@ def _find_strips(
 
         loop = Loop(node)
         counter = _require_counter(loop)
-        begin = read_form(counter.lower)
+        if not _can_simplify(loop.statement, scopes):
+            return None
+        step = evaluate_step(loop, scopes)
+        start = unwrap_parentheses(counter.lower)
+        offset = None
         if (
-            not counts_by_one(loop, scopes)
-            or len(begin.terms) != 1
-            or begin.constant
-            or next(iter(begin.terms)) not in open_strips
-            or begin.terms[next(iter(begin.terms))] != 1
+            step == 2
+            and kind_of(start) == "Level_2_Expr"
+            and get_operator(start) == "+"
         ):
+            start, offset = map(unwrap_parentheses, list_operands(start))
+            if kind_of(offset) == "Name":
+                start, offset = offset, start
+            if kind_of(start) != "Name":
+                return None
+        elif step != 1:
             return None
 
-        strip = open_strips.pop(next(iter(begin.terms)))
+        begin = read_form(start)
+        strip = open_strips.pop(begin.write_expression(), None)
+        if strip is None:
+            return None
 
-        # The last point of the strip: min(strip + step - 1, the last point of
-        # all).
+        lower = strip.lower.write_expression()
+        if offset is not None:
+            lower = _join_parity_start(loop, strip, offset, points, scopes)
+
+        # Clip at the end of the strip even if its first point is skipped.
         end = begin.add(strip.step).add(Form(constant=1), -1)
         if not are_equal(
             read_form(counter.upper), make_choice("min", [end, strip.upper])
         ):
             return None
 
-        points.append(node)
+        bounds = f"{lower}, {strip.upper.write_expression()}"
+        points.append(
+            _Points(loop, strip, bounds + (", 2" if step == 2 else ""))
+        )
         inner = loop.list_body()
         if open_strips and len(inner) != 1:
             return None
 
         node = inner[0] if inner else node
 
-    conditions = [
-        f"{strip.step.write_expression()} >= 1"
-        for strip in strips
-        if strip.step.terms or strip.step.constant < 1
-    ]
-    return _StripNest(strips, points, " .and. ".join(conditions))
+    # An EXIT from a points loop must stop at this strip.
+    # An EXIT inside a nested loop can still leave just that loop.
+    innermost = points[-1].loop.node
+    if any(
+        not leaves_inner_construct(statement, innermost)
+        for statement in walk(innermost, Fortran2003.Exit_Stmt)
+    ):
+        return None
+
+    conditions = []
+    for strip in strips:
+        width = evaluate_step(strip.loop, scopes)
+        if width is None or width < 1:
+            conditions.append(f"{strip.step.write_expression()} >= 1")
+
+    return _StripNest(strips, points, " .and. ".join(dict.fromkeys(conditions)))
 
 
 def _list_unread_assignments(
-    top: Base, execution: Base, private: set[str], names: Names
+    top: Base, execution: Base, private: set[str], scopes: Scopes
 ) -> list[Base]:
     """
     List the statements of a nest that give a scalar a value nothing reads.
@@ -1103,22 +1286,26 @@ def _list_unread_assignments(
         if kind_of(name) == "Name"
         and not (
             kind_of(find_statement_of(name)) == "Assignment_Stmt"
-            and find_statement_of(name).items[0] is name
+            and get_assignment_target(find_statement_of(name)) is name
         )
     }
     return [
         item
-        for item in walk(top)
-        if kind_of(item) == "Assignment_Stmt"
-        and kind_of(item.items[0]) == "Name"
-        and str(item.items[0]).lower() in private - read
-        and names.is_own_scalar(str(item.items[0]).lower())
-        and all(
-            names.is_array(str(part.items[0]))
-            for part in walk(item.items[2])
-            if kind_of(part) == "Part_Ref"
-        )
+        for item in walk(top, Fortran2003.Assignment_Stmt)
+        if kind_of(target := get_assignment_target(item)) == "Name"
+        and (name := normalize(target)) in private - read
+        and scopes.names.is_own_scalar(name)
+        and _can_simplify(item, scopes)
     ]
+
+
+def _can_replace_statement(statement: Base, lines: Sequence[str]) -> bool:
+    """Keep branch targets, construct names and adjacent statements intact."""
+    if get_label(statement) is not None or get_construct_name(statement):
+        return False
+
+    first, last = read_line_span(statement)
+    return not shares_lines(lines[first - 1 : last])
 
 
 def _collect_name_ids(statement: Base) -> set[int]:
@@ -1137,12 +1324,14 @@ def _join(
     changes: list[Edit] = []
     records: list[StripRecord] = []
 
+    scopes = Scopes(scope, names)
+
     # Joined nests that stand next to each other under one condition share its
     # IF construct.
     opened: _GuardedNest | None = None
     for top in walk(execution, Fortran2003.Block_Nonlabel_Do_Construct):
         try:
-            found = _find_strips(top, lines, Scopes(scope, names))
+            found = _find_strips(top, lines, scopes)
             if found is None:
                 continue
 
@@ -1163,8 +1352,22 @@ def _join(
 
             opening = read_line_span(Loop(top).statement)[1]
             unread = _list_unread_assignments(
-                top, execution, read_private_names(lines[opening - 1]), names
+                top, execution, read_private_names(lines[opening - 1]), scopes
             )
+
+            # A branch to a points END DO could skip later strips even
+            # when the target itself survives the rewrite.
+            boundaries = [
+                statement
+                for item in (*strips, *points)
+                for statement in (item.loop.statement, item.loop.end)
+            ]
+            if not all(
+                _can_replace_statement(statement, lines)
+                for statement in (*boundaries, *unread)
+            ):
+                continue
+
             gone = {
                 id(name) for statement in unread for name in walk(statement)
             }
@@ -1172,13 +1375,10 @@ def _join(
             # Nothing but the bounds of the loops over the points may name a
             # strip.
             bounds = set().union(
-                *(_collect_name_ids(Loop(node).statement) for node in points)
+                *(_collect_name_ids(point.loop.statement) for point in points)
             )
             own = set().union(
-                *(
-                    _collect_name_ids(Loop(strip.node).statement)
-                    for strip in strips
-                )
+                *(_collect_name_ids(strip.loop.statement) for strip in strips)
             )
             if any(
                 kind_of(name) == "Name"
@@ -1221,8 +1421,8 @@ def _join(
         # The first pair becomes the IF construct that asks the condition.
         for place, strip in enumerate(strips):
             start, end = (
-                read_line_span(Loop(strip.node).statement),
-                read_line_span(Loop(strip.node).end),
+                read_line_span(strip.loop.statement),
+                read_line_span(strip.loop.end),
             )
             guarded = condition and place == 0
             changes.append(
@@ -1246,13 +1446,8 @@ def _join(
 
         # Each loop over the points of a strip runs over the points of all
         # strips.
-        for place, node in enumerate(points):
-            loop = Loop(node)
-            counter = _require_counter(loop)
-            lower = read_form(counter.lower)
-            strip = next(
-                item for item in strips if lower.terms.get(item.variable) == 1
-            )
+        for place, point in enumerate(points):
+            counter = _require_counter(point.loop)
             marker = (
                 "  " + write_private_marker(private, len(points))
                 if place == 0
@@ -1260,10 +1455,8 @@ def _join(
             )
             changes.append(
                 Edit(
-                    *read_line_span(Loop(node).statement),
-                    [
-                        f"{indent}do {counter.name} = {strip.lower.write_expression()}, {strip.upper.write_expression()}{marker}\n"
-                    ],
+                    *read_line_span(point.loop.statement),
+                    [f"{indent}do {counter.name} = {point.bounds}{marker}\n"],
                 )
             )
 
@@ -1303,6 +1496,11 @@ def join_strips(
             v(i) = 2 * u(i)
           end do
         end if
+
+    For a red-black sweep the same strips turn
+    ``do i = bi+mod(bi+j+k-1,2), min(bi+strip-1,n), 2`` into
+    ``do i = 1+mod(1+j+k-1,2), n, 2`` when the enclosing points ``j`` and
+    ``k`` start at one. A possibly negative dividend keeps the strips.
     """
     rewrite = Rewrite.begin(text, routines, PRIVATE_MARKER)
     if rewrite is None:

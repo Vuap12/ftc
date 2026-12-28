@@ -1044,10 +1044,6 @@ class Scopes:
 
         return self._follow(path, at)
 
-    def is_associate_name(self, name: str, at: Base) -> bool:
-        """Tell whether ASSOCIATE or SELECT TYPE gives ``name`` at ``at``."""
-        return isinstance(self._find_construct_naming(name, at), _Associated)
-
     def find_start(self, path: Sequence[str], at: Base) -> DeclaredStart | None:
         """
         Find the variable that a path of names at ``at`` starts from and its
@@ -1088,6 +1084,10 @@ class Scopes:
             path = [*selected, *path[1:]]
             at = found.construct
         return _Start(path[0], at, found, path[1:])
+
+    def is_associate_name(self, name: str, at: Base) -> bool:
+        """Does ASSOCIATE or SELECT TYPE give ``name`` its meaning here?"""
+        return isinstance(self._find_construct_naming(name, at), _Associated)
 
     def find(self, name: str, at: Base) -> _Associated | Named | None:
         """
