@@ -163,7 +163,8 @@ def export_sweeps(tmp_path, *, sharing=(), unused=False):
     Export the entries of SWEEPS: one that splits into its two nests, and a
     later one.
 
-    The nests at the lines ``sharing`` share the directory of the later entry.
+    The nests at the lines ``sharing`` get the ``source_identity`` of the later
+    entry, which names the directory, so they share it.
     An ``unused`` later entry stands for part of the first nest, which
     compiles.
     """
@@ -198,13 +199,25 @@ def list_kept_lines(build):
     ]
 
 
+def list_directories(build):
+    """List the directories of entries that hold files."""
+    return {
+        Path(path).parts[0]
+        for path in build.files
+        if path != "device-entries.json"
+    }
+
+
 def test_entry_split_into_nests_keeps_source_order(tmp_path):
     build = compile_serial_and_pooled(tmp_path, export_sweeps(tmp_path))
     assert list_kept_lines(build) == [FIRST_NEST, LAST_NEST]
     assert [item["first_line"] for item in build.record["rejected"]] == [
         SECOND_NEST
     ]
-    assert len(build.files) == 9
+    assert list_directories(build) == {
+        item["entry_nests"]["source_identity"][:16]
+        for item in build.record["entries"]
+    }
 
 
 def assert_shared_directory_holds_last(build):
@@ -226,7 +239,9 @@ def test_later_of_entries_sharing_directory_leaves_its_files(tmp_path):
 
     # The jobs differ, so neither takes the result of the other.
     for entries in ([shared, last], [last, shared], [last, shared, last]):
-        folder = tmp_path / "-".join(item["routine"][8:] for item in entries)
+        folder = tmp_path / "-".join(
+            item["routine"].removeprefix("sweeps::") for item in entries
+        )
         folder.mkdir()
         build = compile_serial_and_pooled(
             folder, {**exported, "entries": entries}
@@ -251,7 +266,8 @@ def test_unused_later_entry_leaves_no_files_for_nest_that_fails(tmp_path):
     exported = export_sweeps(tmp_path, sharing=(SECOND_NEST,), unused=True)
     build = compile_serial_and_pooled(tmp_path, exported)
     assert list_kept_lines(build) == [FIRST_NEST]
-    assert len(build.files) == 5
+    (kept,) = build.record["entries"]
+    assert list_directories(build) == {Path(kept["directory"]).name}
 
 
 def test_in_process_compilation_writes_entry_as_command_line_writes_it(

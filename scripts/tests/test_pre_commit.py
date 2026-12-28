@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 
 from scripts.tests.git_support import (
-    LIMIT,
+    COMMENT_WIDTH,
     LONG_COMMENT,
     ROOT,
-    WRAP,
+    WRAP_MESSAGE,
     Repository,
 )
 
@@ -29,7 +29,7 @@ def create_repository(tmp_path: Path) -> Repository:
     return repo
 
 
-@pytest.mark.parametrize("length", [LIMIT, LIMIT + 1])
+@pytest.mark.parametrize("length", [COMMENT_WIDTH, COMMENT_WIDTH + 1])
 def test_comments_and_docstrings_wrap_at_limit(
     repository: Repository, length: int
 ):
@@ -52,12 +52,12 @@ def test_comments_and_docstrings_wrap_at_limit(
         + '"""\n',
     )
     result = repository.run_script("scripts/pre-commit")
-    if length == LIMIT:
+    if length == COMMENT_WIDTH:
         assert result.returncode == 0, result.stdout
     else:
         assert result.returncode == 1, result.stdout
         for line in (2, 3, 6, 7):
-            assert f"{MODULE}:{line}: {WRAP}" in result.stdout
+            assert f"{MODULE}:{line}: {WRAP_MESSAGE}" in result.stdout
         assert f"{MODULE}:9:" not in result.stdout
         assert f"{MODULE}:12:" not in result.stdout
 
@@ -90,7 +90,7 @@ def test_moved_violation_fails_hook_until_fix_is_staged(repository: Repository):
 
     result = repository.run_script("scripts/pre-commit")
     assert result.returncode == 1, result.stdout
-    assert f"{MODULE}:2: {WRAP}" in result.stdout
+    assert f"{MODULE}:2: {WRAP_MESSAGE}" in result.stdout
 
     repository.stage(MODULE, "answer = 42\n")
     repository.write(MODULE, "answer = 42\n" + LONG_COMMENT)

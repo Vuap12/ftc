@@ -180,9 +180,9 @@ class _Attempts:
     Without a pool an entry is compiled when its result is asked for. With one,
     each entry that may be asked for is compiled as soon as it is known.
 
-    The output is the same either way. The files of an attempt go when its
-    result turns out not to be needed, or when another job is asked for first
-    that writes the same directory: the attempt is then made anew in its turn.
+    The output is the same either way. An attempt whose result is not needed in
+    the end loses its files. So does one whose directory another job has to
+    write first: it is compiled again when its own turn comes.
     """
 
     # The attempts that the pool was given, by the directory that each writes.
@@ -232,10 +232,12 @@ class _Attempts:
 
     def _drop(self, directory: Path) -> None:
         """
-        End the attempt that writes a directory, and remove the directory where
-        no result in it was asked for.
+        Forget the attempt that writes a directory. Where its result was not
+        asked for, end it and remove the directory.
         """
         future = self.started.pop(directory).future
+
+        # Whoever asked for the result has waited for the attempt to end.
         if directory in self.used:
             return
 
@@ -462,9 +464,12 @@ def _compile_pending(
     def prepare(entries: Iterable[EntryNests]) -> list[_Pending]:
         """Make the jobs of entries, and start those that the pool can take."""
         prepared = [
-            _Pending(item, _make_job(item, directory, host_threads))
-            for item in entries
+            _Pending(
+                entry_nests, _make_job(entry_nests, directory, host_threads)
+            )
+            for entry_nests in entries
         ]
+
         for item in prepared:
             attempts.start(item.job)
         return prepared

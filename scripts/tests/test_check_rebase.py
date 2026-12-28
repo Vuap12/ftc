@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from scripts.tests.git_support import LONG_COMMENT, ROOT, WRAP, read_environment
+from scripts.tests.git_support import (
+    LONG_COMMENT,
+    ROOT,
+    WRAP_MESSAGE,
+    read_environment,
+)
 from scripts.tests.git_support import Repository as GitRepository
 
 SCRIPT = ROOT / "scripts" / "check_rebase.py"
@@ -366,7 +371,7 @@ def test_each_names_commit_failing_standards_in_export(repository: Repository):
     assert result.returncode == 1
     assert bad_commit[:7] in result.stdout
     assert "Introduce long comment" in result.stdout
-    assert WRAP in result.stdout
+    assert WRAP_MESSAGE in result.stdout
     assert still_bad[:7] in result.stdout
     assert good_tip[:7] not in result.stdout
     assert repository.run_git("show", ":compiler/code.py") == "x = 2"
@@ -401,7 +406,7 @@ def test_each_checks_moved_violation_and_changed_glossary(
     assert [
         line for line in lines if line.startswith(("compiler/", "pre-commit: "))
     ] == [
-        f"compiler/example.py:2: {WRAP}",
+        f"compiler/example.py:2: {WRAP_MESSAGE}",
         "pre-commit: coding standards check failed.",
         'compiler/unchanged.py:1: use Title line instead of "banner"',
         "pre-commit: coding standards check failed.",

@@ -16,10 +16,10 @@ import pytest
 
 from scripts import check_standards
 from scripts.tests.git_support import (
-    LIMIT,
+    COMMENT_WIDTH,
     LONG_COMMENT,
     ROOT,
-    WRAP,
+    WRAP_MESSAGE,
     read_environment,
     write_comment,
 )
@@ -96,25 +96,25 @@ def test_all_reads_working_folder(repository: Repository):
     # The staged check reads the index, not the working folder.
     result = repository.run_check()
     assert result.returncode == 1, result.stderr
-    assert result.stdout == f"compiler/fixed.py:1: {WRAP}\n"
+    assert result.stdout == f"compiler/fixed.py:1: {WRAP_MESSAGE}\n"
 
     # `--all` ignores STANDARDS_BASE.
     result = repository.run_check("--all", base=base)
 
     assert result.returncode == 1, result.stderr
     assert result.stdout.splitlines() == [
-        f"compiler/edited.py:2: {WRAP}",
-        f"compiler/new/untracked.py:1: {WRAP}",
-        f"compiler/tests/old.py:1: {WRAP}",
+        f"compiler/edited.py:2: {WRAP_MESSAGE}",
+        f"compiler/new/untracked.py:1: {WRAP_MESSAGE}",
+        f"compiler/tests/old.py:1: {WRAP_MESSAGE}",
     ]
 
 
-@pytest.mark.parametrize("limit", [LIMIT, 60, 100])
+@pytest.mark.parametrize("limit", [COMMENT_WIDTH, 60, 100])
 def test_boundary_and_message_follow_max_doc_length(
     repository: Repository, limit: int
 ):
     settings = (ROOT / "pyproject.toml").read_text()
-    setting = f"max-doc-length = {LIMIT}\n"
+    setting = f"max-doc-length = {COMMENT_WIDTH}\n"
     assert settings.count(setting) == 1
     repository.write(
         "pyproject.toml",
@@ -201,7 +201,7 @@ def test_unparsable_module_exits_2(
             result.stdout
         )
     else:
-        assert result.stdout == f"compiler/long.py:1: {WRAP}\n"
+        assert result.stdout == f"compiler/long.py:1: {WRAP_MESSAGE}\n"
 
 
 def test_repaired_module_reports_its_findings(repository: Repository):
@@ -212,7 +212,7 @@ def test_repaired_module_reports_its_findings(repository: Repository):
     result = repository.run_check()
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == f"compiler/fixed.py:1: {WRAP}\n"
+    assert result.stdout == f"compiler/fixed.py:1: {WRAP_MESSAGE}\n"
     assert result.stderr == ""
 
 
@@ -244,7 +244,7 @@ def test_check_from_subfolder_reads_whole_repository(
     result = repository.run_check(*arguments, folder="compiler/tests")
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == f"compiler/tests/long.py:1: {WRAP}\n"
+    assert result.stdout == f"compiler/tests/long.py:1: {WRAP_MESSAGE}\n"
 
 
 @pytest.mark.parametrize("arguments", [[], ["--all"]])
@@ -257,7 +257,7 @@ def test_module_not_utf8_exits_2(repository: Repository, arguments: list[str]):
     assert result.returncode == 2, result.stderr
     assert "compiler/latin.py" in result.stderr
     assert "Traceback" not in result.stderr
-    assert result.stdout == f"compiler/long.py:1: {WRAP}\n"
+    assert result.stdout == f"compiler/long.py:1: {WRAP_MESSAGE}\n"
 
 
 @pytest.mark.parametrize("arguments", [[], ["--all"]])
@@ -287,7 +287,7 @@ def test_staged_module_reports_findings_it_already_had(repository: Repository):
         assert result.returncode == 1, result.stderr
         assert result.stdout.splitlines() == [
             "compiler/tests/example.py:5: use get_designator(call)",
-            f"compiler/tests/example.py:6: {WRAP}",
+            f"compiler/tests/example.py:6: {WRAP_MESSAGE}",
         ]
 
 
@@ -310,7 +310,7 @@ def test_reports_moved_and_duplicate_findings(
     for result in (staged, ci, committed):
         assert result.returncode == 1, result.stderr
         assert result.stdout.splitlines() == [
-            f"{path}:{line}: {WRAP}" for line in lines
+            f"{path}:{line}: {WRAP_MESSAGE}" for line in lines
         ]
 
 
@@ -343,7 +343,7 @@ def test_commit_checks_revision_without_reading_index_or_working_folder(
     result = repository.run_check("--base", base, "--commit", topic)
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == f"compiler/code.py:1: {WRAP}\n"
+    assert result.stdout == f"compiler/code.py:1: {WRAP_MESSAGE}\n"
     assert repository.run_git("diff", "--cached") == cached_before
     assert (repository.folder / "compiler/code.py").read_text() == (
         working_before
@@ -378,7 +378,7 @@ def test_renamed_module_reports_its_findings(repository: Repository):
 
     for result in (staged, committed):
         assert result.returncode == 1, result.stderr
-        assert result.stdout == f"compiler/new.py:1: {WRAP}\n"
+        assert result.stdout == f"compiler/new.py:1: {WRAP_MESSAGE}\n"
 
 
 def test_commit_summarizes_and_skips_links(repository: Repository):
@@ -448,7 +448,7 @@ def test_base_flag_checks_staged_and_overrides_env(repository: Repository):
     result = repository.run_check("--base", clean_base, base=with_violation)
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == f"compiler/code.py:1: {WRAP}\n"
+    assert result.stdout == f"compiler/code.py:1: {WRAP_MESSAGE}\n"
 
 
 def test_commit_uses_standards_base_env(repository: Repository):
@@ -459,7 +459,7 @@ def test_commit_uses_standards_base_env(repository: Repository):
     result = repository.run_check("--commit", topic, base=base)
 
     assert result.returncode == 1, result.stderr
-    assert result.stdout == f"compiler/code.py:1: {WRAP}\n"
+    assert result.stdout == f"compiler/code.py:1: {WRAP_MESSAGE}\n"
 
 
 @pytest.mark.parametrize(
@@ -720,7 +720,7 @@ def test_reports_articles_in_test_names(
     assert result.stdout.splitlines() == [
         "compiler/tests/test_first.py:1: drop articles from test name",
         "containers/tests/test_last.py:3: drop articles from test name",
-        f"scripts/tests/test_middle.py:1: {WRAP}",
+        f"scripts/tests/test_middle.py:1: {WRAP_MESSAGE}",
         "scripts/tests/test_middle.py:2: drop articles from test name",
     ]
 
@@ -730,7 +730,7 @@ def test_scripts_follow_only_width_rule(repository: Repository):
     repository.stage(path, "answer = 42\n")
     base = repository.commit()
 
-    docstring = '"""'.ljust(LIMIT - 2, "x") + '"""\n'
+    docstring = '"""'.ljust(COMMENT_WIDTH - 2, "x") + '"""\n'
     repository.stage(path, docstring + LONG_COMMENT + POSITIONAL_READ + FORTRAN)
     staged = repository.run_check()
     topic = repository.commit()
@@ -740,8 +740,8 @@ def test_scripts_follow_only_width_rule(repository: Repository):
     for result in (staged, committed):
         assert result.returncode == 1, result.stderr
         assert result.stdout.splitlines() == [
-            f"{path}:1: {WRAP}",
-            f"{path}:2: {WRAP}",
+            f"{path}:1: {WRAP_MESSAGE}",
+            f"{path}:2: {WRAP_MESSAGE}",
         ]
 
 

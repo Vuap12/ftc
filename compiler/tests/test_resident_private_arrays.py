@@ -214,12 +214,12 @@ class MaskedCase(NamedTuple):
     "case",
     [
         MaskedCase(
-            "  where (u(:, j) > 0) line = u(:, j)\n",
-            "  where (u(:, j) > 0) line(:, j) = u(:, j)\n",
+            "  where (u(:, j) > 0) line = u(:, j)",
+            "  where (u(:, j) > 0) line(:, j) = u(:, j)",
         ),
         MaskedCase(
-            "  where (u(1:n, j) > 0) line(1:n) = u(1:n, j)\n",
-            "  where (u(1:n, j) > 0) line(1:n, j) = u(1:n, j)\n",
+            "  where (u(1:n, j) > 0) line(1:n) = u(1:n, j)",
+            "  where (u(1:n, j) > 0) line(1:n, j) = u(1:n, j)",
         ),
         MaskedCase(
             """\
@@ -227,37 +227,33 @@ class MaskedCase(NamedTuple):
     line = u(:, j)
   elsewhere
     line = 0
-  end where
-""",
+  end where""",
             """\
   where (u(:, j) > 0)
     line(:, j) = u(:, j)
   elsewhere
     line(:, j) = 0
-  end where
-""",
+  end where""",
         ),
         MaskedCase(
-            "  if (j > 1) where (u(:, j) > 0) line = u(:, j)\n",
-            "  if (j > 1) where (u(:, j) > 0) line(:, j) = u(:, j)\n",
+            "  if (j > 1) where (u(:, j) > 0) line = u(:, j)",
+            "  if (j > 1) where (u(:, j) > 0) line(:, j) = u(:, j)",
         ),
         MaskedCase(
-            "  forall (i = 0:n) line(i) = u(i, j)\n",
-            "  forall (i = 0:n) line(i, j) = u(i, j)\n",
+            "  forall (i = 0:n) line(i) = u(i, j)",
+            "  forall (i = 0:n) line(i, j) = u(i, j)",
         ),
         MaskedCase(
             """\
   forall (i = 0:0)
     line(i:n) = u(i:n, j)
     where (u(:, j) > 0) line = 2 * u(:, j)
-  end forall
-""",
+  end forall""",
             """\
   forall (i = 0:0)
     line(i:n, j) = u(i:n, j)
     where (u(:, j) > 0) line(:, j) = 2 * u(:, j)
-  end forall
-""",
+  end forall""",
         ),
     ],
     ids=[
@@ -273,9 +269,11 @@ def test_where_and_forall_stay_around_expanded_array(
     tmp_path, case: MaskedCase
 ):
     # The array assignments around the statement still become their loops.
-    source = write_line_source(
-        "  line = -1\n" + case.statement + "  u(:, j) = 10 * line"
-    )
+    body = f"""\
+  line = -1
+{case.statement}
+  u(:, j) = 10 * line"""
+    source = write_line_source(body)
     text, records = expand_private_arrays(source, ["lines::smooth"])
     assert records[0].get("expanded")
     assert case.expanded in text

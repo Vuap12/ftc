@@ -206,7 +206,10 @@ def normalize(node: Base | str) -> str:
 
 
 def collapse_blanks(node: Base | str) -> str:
-    """Write a node's text as the export of entries does (``write_text_of``)."""
+    """
+    Write a node's text on one line, with single spaces outside character
+    constants, as ``write_text_of`` does for the export of entries.
+    """
     return write_text_of(node)
 
 
