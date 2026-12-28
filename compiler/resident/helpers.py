@@ -1897,12 +1897,15 @@ def _replace_element_pointer(
         ) -> str:
             return pattern.sub(lambda found: element + found.group(1), code)
 
-        return Edit(
+        return Edit.replace_with_origins(
             first,
             stop,
             [
-                change_outside_literals(line, replace_pointer)
-                for line in lines[last:stop]
+                (
+                    number,
+                    change_outside_literals(lines[number - 1], replace_pointer),
+                )
+                for number in range(last + 1, stop + 1)
             ],
         )
     return None
@@ -2034,34 +2037,44 @@ def _rewrite_select_case(scope: Routine, lines: Sequence[str]) -> Edit | None:
                     terms.append(f"{selector} == ({value})")
             return " .or. ".join(terms)
 
-        def emit_body(items: Iterable[Base]) -> list[str]:
+        def emit_body(items: Iterable[Base]) -> list[tuple[int, str]]:
             # Lines are written whole and once: the second statement of a line,
             # or the comment after a statement, is written with it.
-            emitted: list[str] = []
+            emitted: list[tuple[int, str]] = []
             written = 0
             for item in items:
                 start, stop = read_line_span(item)
-                if stop > written:
-                    emitted += lines[max(start, written + 1) - 1 : stop]
-                    written = stop
+                for number in range(max(start, written + 1), stop + 1):
+                    emitted.append((number, lines[number - 1]))
+                    written = number
             return emitted
 
         first, last = read_line_span(construct)
         indent = read_indent(lines[first - 1])
-        output: list[str] = []
+
+        # Each line with the line it comes from: the default moves to the end.
+        # The IF comes from the SELECT CASE statement, whose selector it reads.
+        output: list[tuple[int, str]] = []
         for position, (case, body) in enumerate(cases):
+            origin, branch = (
+                (first, "if")
+                if position == 0
+                else (read_line_span(case)[0], "else if")
+            )
             output.append(
-                f"{indent}{'if' if position == 0 else 'else if'} ({write_condition(case)}) then\n"
+                (origin, f"{indent}{branch} ({write_condition(case)}) then\n")
             )
             output += emit_body(body)
 
         if default is not None:
-            body = emit_body(default[1])
-            output += ([f"{indent}else\n"] if cases else []) + body
+            case, body = default
+            if cases:
+                output.append((read_line_span(case)[0], f"{indent}else\n"))
+            output += emit_body(body)
 
         if cases:
-            output.append(f"{indent}end if\n")
-        return Edit(first, last, output)
+            output.append((last, f"{indent}end if\n"))
+        return Edit.replace_with_origins(first, last, output)
     return None
 
 
@@ -2331,6 +2344,23 @@ def _rewrite(step: _Step) -> _Rewrite | None:
     return None
 
 
+def _apply_step(lines: list[str], edits: Sequence[Edit]) -> str:
+    """
+    Apply the edits of a step to ``lines``, in place, and return the new text.
+
+    They are traced only where each says where its lines come from. Traced
+    without that, the lines that a step adds inside a loop, such as an END IF,
+    would all come from the loop's first line (see ``_Origins``): comparing
+    the texts gives them lines nearby.
+    """
+    if all(edit.origins is not None for edit in edits):
+        return "".join(apply_edits(lines, edits))
+
+    for edit in sorted(edits, reverse=True):
+        lines[edit.first - 1 : edit.last] = edit.lines
+    return "".join(lines)
+
+
 class _RecordKey(NamedTuple):
     """One rewrite, or one of several calls with the same outcome."""
 
@@ -2456,15 +2486,17 @@ def prepare_helpers(
 
             for edit in sorted(made.edits, reverse=True):
                 added = len(edit.lines) - (edit.last - edit.first + 1)
-                lines[edit.first - 1 : edit.last] = edit.lines
                 moves.append(_Move(edit.first, edit.last, added))
                 last += added
-            text, node = "".join(lines), None
+            text, node = _apply_step(lines, made.edits), None
             given.follow(text)
         else:
             raise ValueError(
                 f"The routines that {qualified} calls take more than {_ROUNDS} rewrites"
             )
+
+    # Steps that are not traced may stand between those that are.
+    given.note_whole_change()
     return text, records
 
 

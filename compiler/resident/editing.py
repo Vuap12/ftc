@@ -193,6 +193,28 @@ class Edit(NamedTuple):
     # after a nest, not to the one after them.
     belongs_before: bool = False
 
+    # The line that each of ``lines`` comes from, for its **Original line**.
+    # None where ``apply_edits`` finds it out (see ``_Origins``).
+    origins: tuple[int, ...] | None = None
+
+    @classmethod
+    def replace_with_origins(
+        cls, first: int, last: int, written: Iterable[tuple[int, str]]
+    ) -> Edit:
+        """
+        Make the edit that replaces lines ``first`` to ``last`` by those of
+        ``written``, each given with the line it comes from.
+
+        With ``[(9, "b = 2\\n"), (8, "a = 1\\n")]`` the two lines change places.
+        """
+        placed = list(written)
+        return cls(
+            first,
+            last,
+            [line for _origin, line in placed],
+            origins=tuple(origin for origin, _line in placed),
+        )
+
     @classmethod
     def insert_before(cls, line: int, lines: list[str]) -> Edit:
         """Make the edit that puts ``lines`` in before a line."""
@@ -229,7 +251,8 @@ class _Origins:
     the place of one line. Any other line comes from the first line the edit
     replaces, the statement or construct that it was written for; a line put
     in comes from the line it is put in before, or after
-    (``Edit.belongs_before``).
+    (``Edit.belongs_before``). An edit with ``origins`` says itself where its
+    lines come from.
 
     An item of the lines given or written may hold several lines of the text:
     lines are counted in the text, from one.
@@ -259,6 +282,12 @@ class _Origins:
 
     def list_origins(self, edit: Edit) -> list[list[int]]:
         """List where the lines of each item that ``edit`` writes come from."""
+        if edit.origins is not None:
+            return [
+                [self.starts[origin - 1]] * len(item.splitlines())
+                for origin, item in zip(edit.origins, edit.lines, strict=True)
+            ]
+
         written = "".join(edit.lines).splitlines()
         origins: list[int | None] = [None] * len(written)
         first = self.starts[edit.first - 1]

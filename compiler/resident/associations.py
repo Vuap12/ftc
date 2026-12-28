@@ -261,9 +261,8 @@ def expand_associations(
 
         first, last = read_line_span(written)
         replacement = _write_out(written, lines)
-        text = "".join(
-            apply_edits(lines, [Edit(first, last, list(replacement.values()))])
-        )
+        edit = Edit.replace_with_origins(first, last, replacement.items())
+        text = "".join(apply_edits(lines, [edit]))
 
         # Keep the original line of each body statement and branch target.
         given[first - 1 : last] = [given[number - 1] for number in replacement]
@@ -339,9 +338,8 @@ def write_out_association(
     return (
         None
         if construct is None
-        else Edit(
-            *read_line_span(construct),
-            list(_write_out(construct, lines).values()),
+        else Edit.replace_with_origins(
+            *read_line_span(construct), _write_out(construct, lines).items()
         )
     )
 

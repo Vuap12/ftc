@@ -10,7 +10,8 @@ A pass changes a text with edits (see ``editing.apply_edits``). While
 ``trace_changes`` traces them, each says which line of the text it was given
 each line it writes comes from, and ``follow_line_map`` follows a map through
 them; a change made otherwise is followed by comparing the lines of the two
-texts (``carry_line_map``).
+texts (``carry_line_map``). A pass that makes changes of both kinds in turn
+follows each itself and notes them as one (``GivenLines.note_whole_change``).
 """
 
 from __future__ import annotations
@@ -174,6 +175,7 @@ class GivenLines:
     """
 
     def __init__(self, text: str) -> None:
+        self.given_text = text
         self.text = text
         self.given_lines = tuple(range(1, len(text.splitlines()) + 1))
 
@@ -184,6 +186,13 @@ class GivenLines:
                 self.text, self.given_lines, text
             )
             self.text = text
+
+    def note_whole_change(self) -> None:
+        """
+        Note all that the pass changed so far as one change, whose lines come
+        from ``given_lines``.
+        """
+        note_change(self.given_text, self.text, self.given_lines)
 
     def write_given_line[Record: Mapping[str, Any]](
         self, record: Record
