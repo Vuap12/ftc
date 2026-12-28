@@ -2196,6 +2196,9 @@ class _Edit(NamedTuple):
     # None for other statements.
     action: str | None
 
+    # A branch to this statement must run its Host access first.
+    access_label: int | None = None
+
 
 def _has_statements(block: str) -> bool:
     """
@@ -2252,6 +2255,7 @@ def _collect_edits(
                     block,
                     None,
                     statement.get("action"),
+                    statement.get("access_label"),
                 )
             )
 
@@ -2281,6 +2285,7 @@ def _collect_edits(
                         block or ORIGINAL + "\n",
                         rejected,
                         rejected.get("action"),
+                        rejected.get("access_label") if block else None,
                     )
                 )
 
@@ -2291,7 +2296,7 @@ def _collect_edits(
 _LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
 
 # A label at the start of a statement.
-_LABEL = re.compile(r"\s*\d")
+_LABEL = re.compile(r"\s*\d+")
 
 
 def _is_alone(lines: Sequence[str]) -> bool:
@@ -2355,13 +2360,26 @@ def splice_resident_entries(
         ):
             raise ValueError("Overlapping resident source replacements")
 
-        for first, last, code, rejected, action in reversed(replacements):
+        for edit in reversed(replacements):
+            first, last = edit.first_line, edit.last_line
+            rejected, action, code = edit.rejected, edit.action, edit.code
             original = "".join(lines[first - 1 : last])
             custom = (
                 native(rejected, original)
                 if rejected is not None and native is not None
                 else None
             )
+
+            # Move only the first label, leaving DO termination labels
+            # and any other targets inside the statements in place.
+            if custom is None and edit.access_label is not None:
+                code = f"{edit.access_label} continue\n" + code
+                if first <= last:
+                    original = _LABEL.sub("", original, count=1)
+                else:
+                    # An opening statement follows the insertion.
+                    lines[first - 1] = _LABEL.sub("", lines[first - 1], count=1)
+
             if action is not None:
                 code = code.replace(ACTION, "      " + action)
             lines[first - 1 : last] = [

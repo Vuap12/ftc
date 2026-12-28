@@ -291,7 +291,8 @@ def test_rank_access_precedes_block_declarations(tmp_path, bound):
           integer :: i
           select rank(v => x)
           rank (1)
-            block
+            go to 30
+        30  block
               real :: t({bound})
               do i = 1, 10
                 y(i) = v(i)
@@ -304,7 +305,7 @@ def test_rank_access_precedes_block_declarations(tmp_path, bound):
     prepared, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     check_host_only_rank_nest(tmp_path, prepared)
     before, _ = texts["m.f90"].lower().split("real :: t(")
-    assert "call resident%publish()" in before
+    assert before.index("30 continue") < before.index("call resident%publish()")
 
 
 @pytest.mark.parametrize(("selector", "array"), [("x", "x"), ("v => x", "v")])
@@ -992,7 +993,7 @@ def test_rank_loop_that_launches_entry_and_reads_result_leaves_epoch(tmp_path):
 
 
 def test_rank_associate_recovers_values_written_by_entry(tmp_path):
-    prepared, _ = prepare_sources(
+    prepared, texts = prepare_sources(
         tmp_path,
         (ASSUMED_RANK / FORWARD.module,),
         FORWARD.routines,
@@ -1000,6 +1001,11 @@ def test_rank_associate_recovers_values_written_by_entry(tmp_path):
     assert prepared["selection"]["entries"] == 1
     (rejected,) = prepared["selection"]["rejected"]
     assert rejected["publish"]
+    _, after = texts[FORWARD.module].lower().split("go to 20")
+    before, loop = after.split("do i = 1, size(v)")
+    assert before.index("20 ") < before.index("call resident%publish()")
+    assert "v(i) = v(i) + 1" in loop
+    check_prepared_fortran(tmp_path, prepared)
 
 
 @pytest.mark.cuda

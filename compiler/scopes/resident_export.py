@@ -28,10 +28,12 @@ from fparser.two.utils import Base, walk
 from compiler.frontend.component_bindings import ComponentAccess
 from compiler.frontend.source_effects import Binding, PartRecord
 from compiler.frontend.syntax import (
+    get_first_line,
     get_label,
     kind_of,
     list_children,
     list_source_lines,
+    walk_nodes,
 )
 from compiler.ir import CompilationError
 from compiler.resident.editing import shares_lines
@@ -591,6 +593,19 @@ class _RoutineScan:
                 nodes, conditional_access=not needs_rank_publication
             ),
         }
+
+        # A jump to the first statement must enter before Host access.
+        # A DO construct carries its label on the opening statement.
+        if needs_rank_publication or not self.facts.rank_dependent.isdisjoint(
+            uses.calls
+        ):
+            first = self.spans(nodes[0])[0]
+            for item in walk_nodes(nodes[0]):
+                if get_first_line(item) == first:
+                    if (label := get_label(item)) is not None:
+                        found["access_label"] = label
+                    break
+
         if not needs_rank_publication and (
             runs := self._write_runs_condition(nodes)
         ):
@@ -665,9 +680,11 @@ class _RoutineScan:
             last = max(self.spans(node)[1] for node in nodes)
             text = " ".join(write_text_of(node) for node in nodes)
 
-            # A branch to a label skips code inserted before that label.
+            # A branch to a label left in place skips Host access.
             if used.get("reentrant") and any(
-                get_label(node) is not None for node in nodes
+                (label := get_label(node)) is not None
+                and label != used.get("access_label")
+                for node in nodes
             ):
                 raise ValueError(
                     f"{self.routine.qualified}:{first}: label can bypass Host access "
