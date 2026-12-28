@@ -25,7 +25,6 @@ from compiler.frontend.syntax import (
     get_array_specs,
     get_item_span,
     get_parent,
-    get_routine_name,
     kind_of,
     list_constant_names,
     list_entity_names,
@@ -34,7 +33,6 @@ from compiler.frontend.syntax import (
     list_written_in,
     parse_fortran,
     read_base_name,
-    require_header,
     walk_ancestors,
 )
 from compiler.resident.editing import Edit, apply_edits, read_indent
@@ -592,33 +590,6 @@ _ATTRIBUTE_STATEMENTS = {
 _EXCLUDING_TARGET = {"equivalence", "parameter", "pointer", "target"}
 
 
-def _describes_external(body: Base) -> bool:
-    """
-    Tell whether an interface body describes an external routine, which is
-    defined without its attributes in sight.
-
-    An abstract interface describes dummy routines, pointers to routines
-    and deferred bindings. So does an interface named like a dummy argument
-    of the enclosing routine.
-    """
-    block = get_parent(body)
-    if str(block.content[0]).lower().startswith("abstract"):
-        return False
-
-    header = require_header(body)
-    host = next(
-        (
-            node
-            for node in walk_ancestors(block)
-            if kind_of(node) in _ROUTINES | _BODIES
-        ),
-        None,
-    )
-    return host is None or get_routine_name(header) not in list_dummy_names(
-        host
-    )
-
-
 def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
     """
     Read the attributes that statements other than type declarations give each
@@ -674,13 +645,10 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
         return set()
 
     dummies: Collection[str] = ()
-    is_external = describes_external = False
+    is_external = False
     if kind_of(scope) in _ROUTINES | _BODIES:
         dummies = list_dummy_names(scope)
         is_external = kind_of(get_parent(scope)) == "Program"
-        describes_external = kind_of(scope) in _BODIES and _describes_external(
-            scope
-        )
 
     def needs_target(name: str, attributes: Collection[str]) -> bool:
         """Tell whether an array needs TARGET, given its other attributes."""
@@ -692,9 +660,7 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
             # With TARGET on a dummy argument of an external routine, every
             # call would need an explicit interface.
             # An ALLOCATABLE one needs it anyway.
-            return not describes_external and (
-                allocatable or ("intent" in attributes and not is_external)
-            )
+            return allocatable or ("intent" in attributes and not is_external)
         return own and (
             allocatable or kind_of(owner) in {"Module", "Main_Program"}
         )
@@ -758,14 +724,16 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     are bound, those declared at module or main-program level and the
     allocatable arrays of routines. Components of derived types, named
     constants (PARAMETER), pointers and variables in an EQUIVALENCE are left
-    alone, and so are the dummy arguments of an external routine, which its
-    callers know without an interface or from a body that describes it.
+    alone. So are the dummy arguments of an external routine that are not
+    ALLOCATABLE, since its callers may have no explicit interface.
 
     Each variable is judged alone, by its type declaration and the other
     statements of its scope: ``intent(in) :: a`` says what an inline INTENT(IN)
     does. For a dummy argument nothing else counts, whichever source it stands
     in: an interface and the routines that conform to it must agree, and they
-    share the INTENT.
+    share the INTENT. An interface body does not show whether its routine is
+    external, so it follows the rule for the other routines. GNU Fortran
+    accepts TARGET there where the external routine has none.
 
     A changed declaration is written anew, without its indentation:
     ``real, intent(inout) :: u(n)`` becomes

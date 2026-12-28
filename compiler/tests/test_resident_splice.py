@@ -425,9 +425,8 @@ def test_dummy_array_gets_target_from_its_declaration_in_whichever_source(
     assert solver.count("REAL(KIND = 8), INTENT(INOUT), TARGET :: a(:)") == 3
     assert "REAL(KIND = 8), ALLOCATABLE, TARGET :: residual(:)" in solver
 
-    # A body that describes an external routine is that routine's, which is
-    # defined without the attribute.
-    assert "      real(8), intent(inout) :: a(n)\n" in solver
+    # The body of a C routine follows the same rule.
+    assert "REAL(KIND = 8), INTENT(INOUT), TARGET :: a(n)\n" in solver
 
     assert walls.count("REAL(KIND = 8), INTENT(INOUT), TARGET :: a(:)") == 3
     assert "  real(8), allocatable :: heights(:)\n" in walls
@@ -603,6 +602,96 @@ def test_callback_agrees_with_interface_that_declares_it_differently(
     assert names == ["a", "a"]
     assert make_arrays_addressable(changed) == changed
     check_syntax(tmp_path, {"m.f90": changed})
+
+
+def write_callback_module(interface, name, binding="", passed="work"):
+    """
+    Write a module that hands the routine ``passed`` to a dummy routine with
+    the interface ``name``, which ``interface`` describes.
+    """
+    return dedent("""\
+        module m
+        implicit none
+        {interface}
+        contains
+        subroutine apply(callback)
+        procedure({name}) :: callback
+        end subroutine
+        subroutine work(a){binding}
+        integer, intent(in) :: a(:)
+        end subroutine
+        subroutine run()
+        call apply({passed})
+        end subroutine
+        end module
+        """).format(
+        interface=interface, name=name, binding=binding, passed=passed
+    )
+
+
+def write_interface(name, binding="", opening="interface"):
+    """Write an interface block that describes one routine."""
+    return dedent(f"""\
+        {opening}
+        subroutine {name}(a){binding}
+        integer, intent(in) :: a(:)
+        end subroutine
+        end interface""")
+
+
+# Sources whose interface bodies must agree with another declaration of ``a``.
+DESCRIBED_ROUTINES = {
+    "separate module procedure": dedent("""\
+        module m
+        interface
+        module subroutine work(a)
+        integer, intent(in) :: a(:)
+        end subroutine
+        end interface
+        end module
+        submodule (m) details
+        contains
+        module subroutine work(a)
+        integer, intent(in) :: a(:)
+        end subroutine
+        end submodule
+        """),
+    "callback": write_callback_module(write_interface("work_i"), "work_i"),
+    "BIND(C) callback": write_callback_module(
+        write_interface("work_i", " bind(C)"), "work_i", " bind(C)"
+    ),
+    "external routine as callback": write_callback_module(
+        write_interface("work_i", opening="abstract interface")
+        + "\n"
+        + write_interface("outside"),
+        "work_i",
+        passed="outside",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "text", DESCRIBED_ROUTINES.values(), ids=DESCRIBED_ROUTINES
+)
+def test_interface_body_agrees_with_routine_it_describes(tmp_path, text):
+    changed = make_arrays_addressable(text)
+    assert changed == text.replace(
+        "integer, intent(in) :: a(:)", "INTEGER, INTENT(IN), TARGET :: a(:)"
+    )
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+def test_definition_of_external_routine_keeps_its_interface_implicit():
+    text = dedent("""\
+        subroutine outside(a, w)
+        integer, intent(in) :: a(3)
+        integer, allocatable :: w(:)
+        end subroutine
+        """)
+    assert make_arrays_addressable(text) == text.replace(
+        "integer, allocatable :: w(:)", "INTEGER, ALLOCATABLE, TARGET :: w(:)"
+    )
 
 
 @pytest.mark.parametrize(
