@@ -801,14 +801,14 @@ def test_equal_reductions_in_one_expression_stay():
     assert lower_section_operations(source, ["work::step"]) == (source, [])
 
 
-def write_column_source(statement):
+def write_column_source(statement, *, imports=""):
     """Write a loop over the columns of two integer arrays."""
     return dedent("""\
         module columns
         implicit none
         contains
         subroutine step(a, b, n)
-          integer, intent(in) :: n, b(n,n)
+        {imports}  integer, intent(in) :: n, b(n,n)
           integer, intent(inout) :: a(n,n)
           integer :: i, j
           do j = 1, n
@@ -816,7 +816,9 @@ def write_column_source(statement):
           end do
         end subroutine
         end module
-        """).format(body=indent(statement, "    "))
+        """).format(
+        imports=indent(imports, "  "), body=indent(statement, "    ")
+    )
 
 
 COLUMN_PRODUCT = "a(1:n, j) = b(1:n, j) * sum(b(:, j))"
@@ -895,11 +897,23 @@ def test_section_assignment_with_reduction_becomes_one_entry(
     [
         (
             "a(a(1, j):n, j) = b(:, j) + sum(a(:, j))",
-            "it reads scalar elements of a while assigning to it",
+            "it reads a in its own subscripts",
+        ),
+        (
+            "a(sum(a(1:2, j)):n, j) = b(:, j) + sum(b(:, j))",
+            "it reads a in its own subscripts",
         ),
         (
             "a(2:n, j) = sum(b(:, j)) + a(1:n-1, j)",
             "it reads other elements of a than it assigns",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + b(1:missing(), j)",
+            "missing is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + 1_fort_aop1",
+            "fort_aop1 is not declared in the project's sources with all its attributes",
         ),
         (
             "a(1:n, j) = b(1:n+0_missing, j) * sum(b(:, j))",
@@ -978,11 +992,8 @@ def test_column_reduction_preserves_names_imported_from_another_file(tmp_path):
           integer, parameter :: fort_aop1 = 4, fort_aop3_1 = 7
         end module
         """)
-    source = write_column_source(COLUMN_PRODUCT + " + 1_fort_aop1").replace(
-        "  integer, intent(in)",
-        """\
-  use kinds
-  integer, intent(in)""",
+    source = write_column_source(
+        COLUMN_PRODUCT + " + 1_fort_aop1", imports="use kinds\n"
     )
     text, records = lower_section_operations(source, ["columns::step"], [kinds])
     assert records == [
