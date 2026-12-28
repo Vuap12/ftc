@@ -524,7 +524,7 @@ class _ArrayUses:
         return self._list_object_arrays(name)
 
     def _list_object_arrays(self, name: Base) -> list[Binding]:
-        """Resolve a whole object, including a passed-object receiver."""
+        """Resolve a whole object, including a type-bound call receiver."""
         scope = self.routine.scope
         if kind_of(name) == "Data_Ref":
             access = self.find_access(name)
@@ -812,13 +812,9 @@ class _ArrayUses:
 
         self.defined_assignment_targets.add(id(target))
 
-        # Both operands are explicit even for a type-bound assignment
-        # with PASS.
         found = found._replace(
             routines=tuple(
-                item._replace(passed=None)
-                for item, match in matches.items()
-                if match is not False
+                item for item, match in matches.items() if match is not False
             )
         )
         return CallSite(

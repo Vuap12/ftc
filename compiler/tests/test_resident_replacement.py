@@ -136,7 +136,9 @@ def test_replacement_when_allocated_releases(tmp_path, array, action, guard):
     check_access_before(host, statement, array, release)
 
 
-@pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
+@pytest.mark.parametrize(
+    ("array", "action"), [*REPLACEMENTS, ("out%in%c", "out%in = other")]
+)
 @pytest.mark.parametrize("suffix", ["", "; print *, n"])
 def test_replacement_releases_inside_if(tmp_path, array, action, suffix):
     statement = f"if (n > 3) {action}{suffix}"
@@ -194,7 +196,7 @@ def test_replacement_in_host_loop_takes_if_loop_runs(
 
 def test_deallocate_with_status_releases(tmp_path):
     host = extract_host_code(prepare_step(tmp_path, "deallocate(a, stat=ierr)"))
-    assert host.index(release("a")) < host.index("deallocate(a,stat=ierr)")
+    check_access_before(host, "deallocate(a,stat=ierr)", "a", release)
 
 
 @pytest.mark.parametrize("objects", ["a, b", "b, a"])
@@ -325,8 +327,7 @@ def test_assignment_reads_old_values(
         routines=routines,
     )
     host = extract_host_code(text)
-    assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=")
+    check_access_before(host, "obj=", "obj%c", take)
     if conditional:
         assert host.index("if(n>3)then") < host.index(take("obj%c"))
 
@@ -345,7 +346,7 @@ def test_assignment_without_value_read_releases(tmp_path, rhs, routines):
     host = extract_host_code(
         prepare_step(tmp_path, f"obj = {rhs}", array="obj%c", routines=routines)
     )
-    assert host.index(release("obj%c")) < host.index("obj=")
+    check_access_before(host, "obj=", "obj%c", release)
 
 
 @pytest.mark.parametrize(
@@ -387,17 +388,6 @@ def test_nested_object_access(tmp_path, statement, access):
     check_access_before(host, statement, "out%in%c", access)
 
 
-def test_nested_object_releases_inside_if(tmp_path):
-    host = extract_host_code(
-        prepare_step(tmp_path, "if (n > 3) out%in = other", array="out%in%c")
-    )
-    assert (
-        host.index("if(n>3)then")
-        < host.index(release("out%in%c"))
-        < host.index("out%in=other")
-    )
-
-
 def test_read_into_nested_object_takes_constant_size_array(tmp_path):
     host = extract_host_code(
         prepare_step(
@@ -407,8 +397,7 @@ def test_read_into_nested_object_takes_constant_size_array(tmp_path):
             component="real(8) :: c(10)",
         )
     )
-    assert host.index(take("out%in%c")) < host.index("read(10,*)out%in")
-    assert release("out%in%c") not in host
+    check_access_before(host, "read(10, *) out%in", "out%in%c", take)
 
 
 def test_nested_object_replaced_between_entries(tmp_path):
@@ -482,13 +471,16 @@ def write_add_to(left, right, value="r%c"):
         end subroutine""")
 
 
-def write_assignment_bindings(arrow=" => ", passed=None):
+def write_assignment_bindings(
+    arrow=" => ", passed=None, *, default="", access=""
+):
     """Expose add_to through a type-bound generic assignment."""
     attribute = f", pass({passed})" if passed else ""
     return dedent(f"""\
         contains
+        {default}
         procedure{attribute} :: add_to
-        generic :: assignment(=){arrow}add_to""")
+        generic{access} :: assignment(=){arrow}add_to""")
 
 
 class Assignment(NamedTuple):
@@ -598,9 +590,7 @@ def test_unrelated_defined_assignment_keeps_intrinsic_replacement(
                 {SCALE}"""),
         )
     )
-    assert host.index(access("obj%c")) < host.index("obj=")
-    if access == take:
-        assert release("obj%c") not in host
+    check_access_before(host, f"obj = {rhs}", "obj%c", access)
 
 
 @pytest.mark.parametrize("rhs", ["link%ptr", "made()"])
@@ -631,8 +621,7 @@ def test_read_through_pointer_component_takes_old_values(
             routines=routines,
         )
     )
-    assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=")
+    check_access_before(host, "obj=", "obj%c", take)
 
 
 @pytest.mark.parametrize(
@@ -678,7 +667,7 @@ def test_assignment_from_array_overload_leaves_scalar_replacement(
             routines=assign,
         )
     )
-    assert host.index(release("obj%c")) < host.index("obj=other")
+    check_access_before(host, "obj=other", "obj%c", release)
 
 
 @pytest.mark.parametrize(
@@ -704,8 +693,7 @@ def test_function_reads_module_component_in_bound(
     host = extract_host_code(
         prepare_step(tmp_path, statement, array="obj%c", routines=made)
     )
-    assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=made(")
+    check_access_before(host, "obj=made(", "obj%c", take)
 
 
 @pytest.mark.parametrize("extent", ["other + 1", "getcount(other, 1)"])
@@ -734,8 +722,7 @@ def test_bound_calls_operator_reading_old_values(tmp_path, extent):
             routines=routines,
         )
     )
-    assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=made(")
+    check_access_before(host, "obj=made(", "obj%c", take)
 
 
 @pytest.mark.parametrize("separate", [False, True])
@@ -801,8 +788,7 @@ def test_shadowed_allocation_test_does_not_guarantee_release(tmp_path):
             tmp_path, "if (allocated(a)) deallocate(a)", routines=routine
         )
     )
-    assert release("a") not in host
-    assert host.index(take("a")) < host.index("if(allocated(a))deallocate(a)")
+    check_access_before(host, "if(allocated(a))deallocate(a)", "a", take)
 
 
 @pytest.mark.parametrize(
@@ -864,8 +850,7 @@ def test_dummy_target_can_alias_module_object(
         )
     )
     _, body = host.split("subroutinerepl(x)")
-    assert release(array) not in body
-    assert body.index(take(array)) < body.index(statement.replace(" ", ""))
+    check_access_before(body, statement, array, take)
 
 
 @pytest.mark.parametrize("passed", ["l", "r"])
@@ -884,8 +869,7 @@ def test_outer_assignment_calls_component_assignment(tmp_path, passed):
             routines=routine,
         )
     )
-    assert release("out%in%c") not in host
-    assert host.index(take("out%in%c")) < host.index("out=other_out")
+    check_access_before(host, "out=other_out", "out%in%c", take)
     assert host.index(take("l%c")) < host.index("l%c=l%c+r%c")
 
 
@@ -907,15 +891,14 @@ def test_result_length_reads_old_values(tmp_path, length, prefix):
             routines=routines,
         )
     )
-    assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=holder(")
+    check_access_before(host, "obj=holder(", "obj%c", take)
 
 
 @pytest.mark.parametrize("target", ["obj", "out%in"])
 @pytest.mark.parametrize(
     "component", ["real(8), allocatable :: c(:)", "real(8) :: c(10)"]
 )
-def test_assignment_reads_passed_object(tmp_path, target, component):
+def test_assignment_reads_through_receiver(tmp_path, target, component):
     statement = f"{target} = {target}%scaled()"
     bindings = dedent("""\
         contains
@@ -930,10 +913,7 @@ def test_assignment_reads_passed_object(tmp_path, target, component):
             routines=write_scale("class(holder)"),
         )
     )
-    assert release(f"{target}%c") not in host
-    assert host.index(take(f"{target}%c")) < host.index(
-        statement.replace(" ", "")
-    )
+    check_access_before(host, statement, f"{target}%c", take)
 
 
 @pytest.mark.parametrize("rhs", ["other", "ext_other"])
@@ -965,8 +945,7 @@ def test_shadowed_inquiry_reads_component(tmp_path):
     host = extract_host_code(
         prepare_step(tmp_path, statement, array="obj%c", routines=routine)
     )
-    assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=holder(")
+    check_access_before(host, "obj=holder(", "obj%c", take)
 
 
 def prepare_imported_step(
@@ -978,11 +957,12 @@ def prepare_imported_step(
     interface="",
     routines="",
     modules="",
+    bindings="",
 ):
     """Update an imported array before the host statement."""
     source = dedent(f"""\
         module data
-          {write_declarations()}
+          {write_declarations(bindings=bindings)}
           {interface}
           {routines}
         end module
@@ -1078,3 +1058,47 @@ def test_assignment_uses_visible_interfaces(tmp_path, use, visibility, access):
         assert "resident%" not in host
     else:
         check_access_before(host, statement, "obj%c", access)
+
+
+@pytest.mark.parametrize(
+    ("default", "access", "public"),
+    [
+        ("", "", True),
+        ("", ", private", False),
+        ("private", "", False),
+        ("private", ", public", True),
+    ],
+)
+@pytest.mark.parametrize(
+    "imports", ["use data", "use data, only: obj, other", ""]
+)
+def test_assignment_uses_accessible_bindings(
+    tmp_path, default, access, public, imports
+):
+    statement = "obj = other"
+    bindings = write_assignment_bindings(default=default, access=access)
+    routine = write_add_to("class(holder)", "type(holder)")
+    if imports:
+        caller = prepare_imported_step(
+            tmp_path,
+            imports,
+            "obj%c",
+            statement,
+            bindings=bindings,
+            routines=f"contains\n{routine}",
+        )
+    else:
+        host = extract_host_code(
+            prepare_step(
+                tmp_path,
+                statement,
+                array="obj%c",
+                bindings=bindings,
+                routines=routine,
+            )
+        )
+        caller = host.split("subroutineadd_to(l,r)")[0]
+    if public or not imports:
+        assert "resident%" not in caller
+    else:
+        check_access_before(caller, statement, "obj%c", release)

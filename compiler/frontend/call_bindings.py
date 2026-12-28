@@ -531,7 +531,7 @@ class _OriginalTypes:
 
             schema, component = found
             if component is None:
-                dtype, width = found.dtype, None
+                dtype, width = found.read_dtype(), None
                 continue
             if schema.hides(component, scope):
                 raise CompilationError(

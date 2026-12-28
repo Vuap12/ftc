@@ -1534,18 +1534,22 @@ class GenericBinding(NamedTuple):
     # The lower-case names of the bindings it stands for: ``["add"]``.
     bindings: list[str]
 
+    # The explicit access, or None to use the type's default.
+    access: str | None
+
 
 def read_generic_binding(binding: Base) -> GenericBinding:
     """Read a ``Generic_Binding`` of a derived type."""
-    names = binding.items[2]
+    access, spec, names = binding.items
     return GenericBinding(
-        str(binding.items[1]),
+        str(spec),
         [
             str(item).lower()
             for item in (
                 list_children(names) if kind_of(names) != "Name" else [names]
             )
         ],
+        str(access).lower() if access else None,
     )
 
 

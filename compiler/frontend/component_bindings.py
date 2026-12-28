@@ -219,8 +219,7 @@ class ComponentDeclaration(NamedTuple):
     schema: ComponentSchema
     component: Component | None
 
-    @property
-    def dtype(self) -> str:
+    def read_dtype(self) -> str:
         """The selected type as a lower-case declaration."""
         if self.component is None:
             return f"type({self.schema.name})"
@@ -520,7 +519,7 @@ def find_member(
 
     component = found.component
     return Member(
-        found.dtype,
+        found.read_dtype(),
         component.flags if component else frozenset(),
         len(component.axes) if component else 0,
         found.schema.scope,
@@ -591,7 +590,7 @@ def _bind_field(
         binding = replace(
             parent,
             name=str(node).lower(),
-            dtype=found.dtype,
+            dtype=found.read_dtype(),
             declaring_scope=found.schema.scope,
         )
         binding.component_object = getattr(parent, "component_object", parent)

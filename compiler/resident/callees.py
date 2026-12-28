@@ -752,9 +752,12 @@ class SourceRoutines(NamedTuple):
     # generic bindings in the sources.
     operators: Mapping[str, Callees] = {}
 
-    # Assignment interfaces by declaring scope, and type-bound assignments
-    # under None: the latter travel with the object.
-    assignments: Mapping[int | None, Callees] = {}
+    # Assignment interfaces by declaring scope, subject to USE association.
+    assignments: Mapping[int, Callees] = {}
+
+    # Private assignment bindings by declaring scope. Public ones travel
+    # with the object and are listed under None.
+    type_assignments: Mapping[int | None, Callees] = {}
 
     # Whether a polymorphic object may have a type with a FINAL binding that
     # no scope around it shows: one that extends another, or any where a
@@ -849,6 +852,18 @@ def read_source_routines(
     )
 
 
+def _as_operation(found: Iterable[Callees]) -> Callees:
+    """Pass the operands of an operation by position, even for PASS."""
+    return join_callees(
+        callees._replace(
+            routines=tuple(
+                Callee(callee.routine) for callee in callees.routines
+            )
+        )
+        for callees in found
+    )
+
+
 def _read_derived_types(
     known: SourceRoutines, lookups: Sequence[VisibleNames], unlimited: bool
 ) -> SourceRoutines:
@@ -861,7 +876,9 @@ def _read_derived_types(
     bound: dict[str, list[Callees]] = {}
     generic: dict[str, set[str]] = {}
     operators: dict[str, list[Callees]] = {}
-    assignments: dict[int | None, list[Callees]] = {}
+    assignments: dict[int, list[Callees]] = {}
+    type_assignments: dict[int | None, list[Callees]] = {}
+    inherited: list[tuple[int | None, str]] = []
     pointer_components: set[str] = set()
     pointer_targets: set[str] = set()
 
@@ -872,15 +889,21 @@ def _read_derived_types(
     finalizes = False
 
     for lookup in lookups:
-        part = find_part(lookup.list_scopes()[0], "Specification_Part")
+        owner = lookup.list_scopes()[0]
+        part = find_part(owner, "Specification_Part")
         for item in walk(part) if part is not None else ():
             kind = kind_of(item)
             if kind == "Derived_Type_Def":
                 header = require_part(item, "Derived_Type_Stmt")
                 (name,) = list_declared_names(header)
                 parents[name] = get_extended_type(header)
+                specific_bindings: dict[str, Callees] = {}
+                assignment_bindings: list[tuple[int | None, str]] = []
+                default = "public"
                 for binding in walk(item):
-                    if kind_of(binding) == "Final_Binding":
+                    if kind_of(binding) == "Binding_Private_Stmt":
+                        default = "private"
+                    elif kind_of(binding) == "Final_Binding":
                         finalizes = True
                     elif kind_of(binding) == "Specific_Binding":
                         specific = read_specific_binding(binding)
@@ -894,6 +917,7 @@ def _read_derived_types(
                             specific.attributes,
                             known,
                         )
+                        specific_bindings[specific.name] = found
                         bound.setdefault(specific.name, []).append(found)
                         overrides.setdefault(name, set()).update(
                             callee.routine for callee in found.routines
@@ -903,11 +927,26 @@ def _read_derived_types(
                         for spec in read_generic_specs(listed.spec) or {
                             listed.spec.lower()
                         }:
+                            if spec == _ASSIGNMENT:
+                                private = (
+                                    listed.access or default
+                                ) == "private"
+                                assignment_bindings.extend(
+                                    (id(owner) if private else None, each)
+                                    for each in listed.bindings
+                                )
                             generic.setdefault(spec, set()).update(
                                 listed.bindings
                             )
                     elif kind_of(binding) == "Proc_Component_Def_Stmt":
                         pointer_components.update(list_declared_names(binding))
+                for scope, target in assignment_bindings:
+                    if target in specific_bindings:
+                        type_assignments.setdefault(scope, []).append(
+                            specific_bindings[target]
+                        )
+                    else:
+                        inherited.append((scope, target))
             elif kind == "Proc_Decl":
                 target = get_initial_target(item)
                 if kind_of(target) == "Name":
@@ -928,25 +967,17 @@ def _read_derived_types(
                     )
                     operators.setdefault(spec, []).append(targets)
                     if spec == _ASSIGNMENT:
-                        owner = lookup.list_scopes()[0]
                         assignments.setdefault(id(owner), []).append(targets)
 
     bindings = {name: join_callees(found) for name, found in bound.items()}
+    # For inherited and deferred bindings, keep all possible implementations.
+    for scope, target in inherited:
+        if target in bindings:
+            type_assignments.setdefault(scope, []).append(bindings[target])
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
         if read_generic_specs(name):
-            # The operands of an operation go to the routine by position.
-            targets = join_callees(
-                callees._replace(
-                    routines=tuple(
-                        Callee(callee.routine) for callee in callees.routines
-                    )
-                )
-                for callees in found
-            )
-            operators.setdefault(name, []).append(targets)
-            if name == _ASSIGNMENT:
-                assignments.setdefault(None, []).append(targets)
+            operators.setdefault(name, []).append(_as_operation(found))
         else:
             bindings[name] = join_callees(
                 [bindings.get(name, Callees()), *found]
@@ -969,6 +1000,9 @@ def _read_derived_types(
         },
         assignments={
             key: join_callees(group) for key, group in assignments.items()
+        },
+        type_assignments={
+            key: _as_operation(group) for key, group in type_assignments.items()
         },
         defines_final=finalizes,
         # A polymorphic object of a type without FINAL may be of an
@@ -1105,8 +1139,10 @@ class Call(NamedTuple):
 
     callees: Callees
 
-    # Its **Actual arguments**: none for an operation, whose operands go to
-    # its routines by position.
+    # Its **Actual arguments**.
+    # An operation starts with none.
+    # Once the export identifies a defined assignment it supplies both
+    # operands by position, including the receiver of a type-bound call.
     actuals: Sequence[Base]
 
     # The object that a type-bound call passes (see ``Callee.passed``).
@@ -1483,7 +1519,12 @@ def _resolve_visible_assignments(
     resolver = visible.modules.resolver
     pending = list(visible.list_scopes())
     seen: set[int] = set()
-    targets = [routines.assignments.get(None, Callees())]
+    targets = [routines.type_assignments.get(None, Callees())]
+    targets.extend(
+        routines.type_assignments[id(owner)]
+        for owner in pending
+        if id(owner) in routines.type_assignments
+    )
     while pending:
         owner = pending.pop()
         if id(owner) in seen:
