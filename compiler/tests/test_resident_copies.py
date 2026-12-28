@@ -556,7 +556,7 @@ def test_where_no_temporary_can_stand_in_stay_ends_where_test_fails(
               end do
             end function
             subroutine either(v, o)
-              real(8), intent(inout) :: v(-1:, -1:)
+              real(8), intent(inout), target :: v(-1:, -1:)
               real(8), optional, intent(inout) :: o(-1:, -1:)
               real(8) :: s
               s = total_of(v)
@@ -610,19 +610,21 @@ def test_where_no_temporary_can_stand_in_stay_ends_where_test_fails(
     dump_compiled_tree(result, tmp_path, "work.f90")
 
 
+@pytest.mark.parametrize("target", [", target", ""])
 def test_statement_with_two_references_that_hand_copies_is_not_tested(
     tmp_path,
+    target,
 ):
     # Each reference would be written anew in a branch of its own: the statement
     # stays, and the stay ends before it once.
     more = indent(
-        dedent("""\
+        dedent(f"""\
             real(8) function total_of(x)
               real(8), contiguous, intent(in) :: x(:, :)
               total_of = sum(x)
             end function
             subroutine two(v, w)
-              real(8), intent(inout) :: v(-1:, -1:), w(-1:, -1:)
+              real(8), intent(inout){target} :: v(-1:, -1:), w(-1:, -1:)
               real(8) :: s
               s = total_of(v) + total_of(w)
             end subroutine"""),
@@ -634,9 +636,17 @@ def test_statement_with_two_references_that_hand_copies_is_not_tested(
         more=more,
         routines=("work::total_of", "work::two"),
     )
-    assert [row["untested"] for row in result["copies"]] == [
-        "the statement cannot be written in a branch of its own"
-    ] * 2
+    reasons = [row["untested"] for row in result["copies"]]
+    if target:
+        assert (
+            reasons
+            == ["the statement cannot be written in a branch of its own"] * 2
+        )
+    else:
+        assert reasons == [
+            "v is neither a pointer nor a target",
+            "w is neither a pointer nor a target",
+        ]
     two = read_routine_text(text, "two")
     assert two.count("call resident%end_epoch()") == 1
     assert "is_contiguous" not in two

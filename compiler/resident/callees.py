@@ -2064,7 +2064,8 @@ def _resolve_binding(
 
     if (
         receiver is not None
-        and _read_type_name(receiver, at, scopes) in routines.closed_types
+        and read_receiver_type_name(receiver, at, scopes)
+        in routines.closed_types
     ):
         # A type of the sources without the binding has a component of the
         # name.
@@ -2080,7 +2081,9 @@ def _resolve_binding(
     return found
 
 
-def _read_type_name(reference: Base, at: Base, scopes: Scopes) -> str | None:
+def read_receiver_type_name(
+    reference: Base, at: Base, scopes: Scopes
+) -> str | None:
     """
     Read the lower-case name of the derived type that the declaration of what
     a reference at ``at`` designates gives it: ``grid`` for ``class(grid)``.

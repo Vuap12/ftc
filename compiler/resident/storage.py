@@ -834,7 +834,9 @@ def _read_variables(
     return found
 
 
-def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
+def _collect_bindable_names(
+    scope: Base, *, own: bool, required: Collection[str] | None
+) -> set[str]:
     """
     Collect the lower-case names of the variables declared in a scope that
     need TARGET.
@@ -866,10 +868,14 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
 
         allocatable = "allocatable" in attributes
         if name in dummies:
-            # With TARGET on a dummy argument of an external routine, every
-            # call would need an explicit interface.
-            # An ALLOCATABLE one needs it anyway.
-            return allocatable or ("intent" in attributes and not is_external)
+            if required is not None and name not in required:
+                return False
+            # Without project information an external definition can have
+            # callers with no explicit interface.
+            return allocatable or (
+                "intent" in attributes
+                and (required is not None or not is_external)
+            )
 
         # An interface body has no arrays of its own.
         # Its function result can bear the routine's name, which takes no
@@ -885,6 +891,12 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
         for name, variable in _read_variables(scope, dummies).items()
         if needs_target(name, variable)
     }
+
+
+def collect_dummy_targets(scope: Base) -> set[str]:
+    """Collect dummy arrays eligible for a new TARGET in a project."""
+    dummies = _collect_dummy_names(scope)
+    return dummies & _collect_bindable_names(scope, own=False, required=dummies)
 
 
 def _write_targets(
@@ -940,8 +952,10 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
 
 def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     """
-    Add TARGET to the arrays a residency domain can bind, so their C addresses
-    are stable.
+    Add TARGET conservatively to one source without project binding information.
+
+    Project preparation instead calls ``write_targets`` with the dummy arguments
+    that bindings and matching interfaces require across all sources.
 
     Covers REAL, INTEGER and LOGICAL arrays and arrays of derived type: dummy
     arrays with INTENT or ALLOCATABLE and, where the source's ``own`` arrays
@@ -973,7 +987,13 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     left alone is split, in source order. An array without a type
     declaration gets a ``TARGET :: a`` statement. Returns the new text.
     """
-    tree = parse_fortran(text)
+    return write_targets(text, parse_fortran(text), own=own, required=None)
+
+
+def write_targets(
+    text: str, tree: Base, *, own: bool, required: Mapping[int, set[str]] | None
+) -> str:
+    """Add TARGET for required dummy arguments and eligible own arrays."""
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
 
@@ -982,7 +1002,13 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     parts = walk(tree, Fortran2003.Specification_Part)
     scopes = {id(scope): scope for scope in map(get_parent, parts)}
     for scope in scopes.values():
-        bindable = _collect_bindable_names(scope, own=own)
+        bindable = _collect_bindable_names(
+            scope,
+            own=own,
+            required=None
+            if required is None
+            else required.get(id(scope), set()),
+        )
         for declaration in _list_declarations(scope):
             chosen = bindable & {
                 read_entity_name(entity) for entity in declaration.entities
