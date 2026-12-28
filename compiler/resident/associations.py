@@ -44,10 +44,11 @@ selected ones call get the same rewrite of every construct, in a loop or not
 In the body of an inner ASSOCIATE construct, its associate names hide the
 outer ones of the same name: such a name there stands for the inner
 construct's variable and stays. A construct stays as it is where another
-scope inside it hides one of its associate names: a SELECT TYPE, SELECT RANK or
-BLOCK construct, or an index of a DO CONCURRENT, FORALL or implied DO in an
+scope inside it hides one of its associate names: a SELECT TYPE or BLOCK
+construct, or an index of a DO CONCURRENT, FORALL or implied DO in an
 array constructor. It stays too where an inner scope hides a name that a
-selector reads, and uses that selector's associate name.
+selector reads, and uses that selector's associate name. ASSOCIATE constructs
+inside or around SELECT RANK stay in place to preserve rank associations.
 
 A construct is written out by whole lines. It stays as it is where another
 statement shares a line with its ASSOCIATE or END ASSOCIATE statement, or
@@ -111,7 +112,6 @@ from compiler.resident.editing import (
     Edit,
     apply_edits,
     change_outside_literals,
-    mask_source,
     shares_lines,
 )
 from compiler.resident.names import (
@@ -375,6 +375,12 @@ def _find_reason_to_keep(
     ``lines`` those of its source. Returns None where the construct's
     associate names may be written out.
     """
+    # Substitution works on physical lines.
+    # Missing a continued name or replacing only part of it could bind
+    # a different array and hide an assumed-rank dependency.
+    if is_inside(construct, {"Select_Rank_Construct"}, scopes.routine.node):
+        return "the association is inside SELECT RANK"
+
     associations = _list_construct_associations(construct)
     subscripted: set[str] = set()
     bases: set[str] = set()
@@ -394,10 +400,11 @@ def _find_reason_to_keep(
         bases.add(read_base_name(selector))
 
     # The statements of an included file are not read here.
-    if any(
-        kind_of(node) == "Include_Stmt" for node in walk(_list_body(construct))
-    ):
-        return "the construct includes a file"
+    for node in walk(_list_body(construct)):
+        if kind_of(node) == "Include_Stmt":
+            return "the construct includes a file"
+        if kind_of(node) == "Select_Rank_Construct":
+            return "the association contains SELECT RANK"
 
     # What a statement changes through an associate name, it changes in the
     # variable the selector starts from.
@@ -468,9 +475,6 @@ def _find_reason_to_keep(
     # A use of an associate name that it hides is a use of the inner one.
     aliases = {str(item.name).lower() for item in associations}
     for inner in _list_inner_scopes(construct, scopes):
-        if _shadows_select_syntax(inner.node, aliases, lines):
-            return "an associate name occurs in the SELECT syntax"
-
         used = set(list_names_in(inner.region))
         for name, selector in associations:
             hidden = inner.names & set(list_names_in(selector))
@@ -487,45 +491,6 @@ def _find_reason_to_keep(
         return "another statement shares a line with an ASSOCIATE or END ASSOCIATE statement"
 
     return None
-
-
-def _shadows_select_syntax(
-    construct: Base, aliases: set[str], lines: Sequence[str]
-) -> bool:
-    """
-    Would writing out an associate name change SELECT RANK or SELECT TYPE?
-
-    The selector can use an alias, but text substitution cannot tell an
-    alias from a keyword or type name in a guard such as TYPE IS (real).
-    """
-    if kind_of(construct) not in {
-        "Select_Rank_Construct",
-        "Select_Type_Construct",
-    }:
-        return False
-
-    # Match the physical lines that substitution sees, including
-    # joined keywords such as ENDSELECT and fragments such as ra& / &nk.
-    header = get_association_header(construct)
-    for statement in construct.content:
-        if statement is not header and kind_of(statement) not in {
-            "Select_Rank_Case_Stmt",
-            "Type_Guard_Stmt",
-            "End_Select_Stmt",
-        }:
-            continue
-
-        first, last = read_line_span(statement)
-        code = mask_source("".join(lines[first - 1 : last]))
-
-        # A selector on one line has no split identifier to protect.
-        if statement is header and first == last:
-            code = code.partition("(")[0]
-
-        if not aliases.isdisjoint(re.findall(r"\w+", code.lower())):
-            return True
-
-    return False
 
 
 def _may_repoint(construct: Base, scopes: Scopes) -> bool:
@@ -625,6 +590,8 @@ def _list_inner_scopes(
                 [node],
             )
         elif kind in {"Forall_Header", "Ac_Implied_Do"}:
+            # Substitution must also guard the bounds, as replacing
+            # n by j in forall(j=1:n) would give the invalid j=1:j.
             index_scope = read_index_scope(node)
             yield _InnerScope(
                 index_scope.construct,

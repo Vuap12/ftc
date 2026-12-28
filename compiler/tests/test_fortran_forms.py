@@ -338,7 +338,7 @@ def test_labeled_do_records_rank_dependency(tmp_path, selector, array):
     check_rank_source(tmp_path, source)
 
 
-@pytest.mark.parametrize("alias", ["rank", "select", "default"])
+@pytest.mark.parametrize("alias", ["rank", "select", "default", "do"])
 def test_outer_associate_keeps_rank_keywords(tmp_path, alias):
     source = dedent(f"""\
         module m
@@ -409,6 +409,32 @@ def test_outer_associate_keeps_type_guard_inside_rank_branch(tmp_path, alias):
               end select
             end select
           end associate
+        end subroutine
+        end module
+        """)
+    check_rank_source(tmp_path, source)
+
+
+@pytest.mark.parametrize("outer", [True, False])
+def test_continued_rank_alias_never_binds_outer_array(tmp_path, outer):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a, tmpname, aname)
+          real :: x(..), a(:), tmpname(:), aname(:)
+          integer :: i
+          {"associate (tmp => a)" if outer else ""}
+          select rank ({"tmpname" if outer else "v"} => x)
+          rank (1)
+            {"" if outer else "associate (tmpname => v)"}
+            do i = 1, 10
+              {"tmp" if outer else "a"}(i) = tmp&
+              &name(i)
+            end do
+            {"" if outer else "end associate"}
+          end select
+          {"end associate" if outer else ""}
         end subroutine
         end module
         """)
