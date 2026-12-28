@@ -2245,7 +2245,11 @@ def prepare(
         )
 
         found = collect_preparation(
-            result["yields"], entries, prepared["selection"], prepared["audit"]
+            result["yields"],
+            entries,
+            packages,
+            prepared["selection"],
+            prepared["audit"],
         )
         comparison = print_comparison(
             f"the one in {earlier}",
@@ -2257,10 +2261,7 @@ def prepare(
         if (
             not comparison.better
             and not comparison.gather_costs
-            and (
-                before.entry_sequential is None
-                or before.entries == found.entries
-            )
+            and not comparison.entries_changed
         ):
             print(
                 f"The preparation yields what the one in {earlier} does",
