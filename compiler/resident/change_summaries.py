@@ -63,15 +63,13 @@ from compiler.frontend.openmp import (
     list_tokens,
     read_parts,
 )
-from compiler.frontend.resolver import SHAPING, Declared, Resolver
+from compiler.frontend.resolver import Declared, Resolver
 from compiler.frontend.syntax import (
     KEYWORD_ARGUMENTS,
     find_parent_begun_by,
     find_parent_of_kind,
     find_part,
     get_actual_value,
-    get_array_specs,
-    get_header_prefix,
     get_namelist_group,
     get_parent,
     get_pointer_target,
@@ -122,6 +120,7 @@ from compiler.resident.names import (
     Names,
     Redefinitions,
     Variable,
+    list_entry_specifications,
     read_generic_specs,
 )
 from compiler.resident.openmp_directives import read_directive
@@ -799,7 +798,7 @@ class FunctionSummaries:
         if qualified not in self._specification_calls:
             scopes = self._scopes[qualified]
             calls = _Changes()
-            for part in _list_specifications(scopes.routine.node):
+            for part in list_entry_specifications(scopes.routine.node):
                 _add_calls(part, [part], scopes, self.routines, calls)
             self._specification_calls[qualified] = calls
         return self._specification_calls[qualified]
@@ -850,7 +849,7 @@ class FunctionSummaries:
             scopes = self._scopes[routine]
             if any(
                 may_access_exposed_storage(part, scopes)
-                for part in _list_specifications(scopes.routine.node)
+                for part in list_entry_specifications(scopes.routine.node)
             ):
                 return True
 
@@ -1297,25 +1296,6 @@ def _collect_own_changes(
                 )
             )
     return direct
-
-
-def _list_specifications(node: Base) -> Iterator[Base]:
-    """Yield parts that can evaluate bounds or lengths on routine entry."""
-    header = find_part(node, "Function_Stmt")
-    if header is not None:
-        prefix = get_header_prefix(header)
-        if prefix is not None:
-            yield prefix
-
-    for statement in list_children(find_part(node, "Specification_Part")):
-        kind = kind_of(statement)
-        if kind == "Type_Declaration_Stmt":
-            yield statement
-        elif kind in SHAPING:
-            # fparser's walk skips the list of DIMENSION bounds.
-            for shape in get_array_specs(statement).values():
-                if shape is not None:
-                    yield shape
 
 
 def may_access_exposed_storage(part: Base, scopes: Scopes) -> bool:

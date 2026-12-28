@@ -26,7 +26,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import cache
-from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast, overload
 
 from fparser.common.readfortran import (
     Comment,
@@ -491,7 +491,21 @@ class _KeepingIncludeLines(FortranReaderBase):
         if ignore_comments is None:
             ignore_comments = self._ignore_comments
         try:
-            return self._next(ignore_comments)
+            item = self._next(ignore_comments)
+
+            # fparser skips one character after => in a generic binding.
+            # Supply a space so it keeps the first letter of the name.
+            if (
+                isinstance(item, Line)
+                and "=>" in item.line
+                and re.match(
+                    r"(?i)generic\s*(?:,\s*(?:public|private)\s*)?::", item.line
+                )
+            ):
+                spaced = re.sub(r"=>(?=\w)", "=> ", item.line, count=1)
+                if spaced != item.line:
+                    return item.copy(spaced)
+            return item
         except StopIteration:
             raise
         except Exception as error:
@@ -605,10 +619,30 @@ class _Block(Enum):
 # statement.
 _MAIN_PROGRAM = "fparser2:main_program"
 
+
+def _write_parentheses_pattern(depth: int) -> str:
+    """
+    Write the pattern of a pair of parentheses that holds other pairs, nested
+    up to ``depth`` pairs in all.
+
+    A parenthesis in a character literal counts as text. The pattern matches a
+    text in one way only, so that a search over many pairs stays fast.
+    """
+    pattern = r"(?!)"
+    for _ in range(depth):
+        pattern = rf"""\((?:[^()'"]|'[^']*'|"[^"]*"|{pattern})*+\)"""
+    return pattern
+
+
+# More than the type spec of a function nests.
+_PARENTHESES = _write_parentheses_pattern(8)
+
 # A FUNCTION or SUBROUTINE statement, after the words and type spec before
 # the keyword: ``pure real(kind(1d0)) function scale(x)`` gives ``scale``.
+# No blank has to follow a parenthesis: ``real(8)function scale(x)``.
 _HEADER = re.compile(
-    r"(?:\w+\s*(?:\*\s*(?:\d+|\(.*\))|\(.*\))?\s+)*"
+    rf"(?:\w+\s*(?:\*\s*(?:\d+|{_PARENTHESES})|{_PARENTHESES})?"
+    r"(?:\s+|(?<=\))))*"
     r"(?:function|subroutine)\s+(\w+)"
 )
 
@@ -619,6 +653,13 @@ _END = re.compile(
     r"|block\s*data|block|type)(?:\s+\w+)?"
     r"|interface(?:\s+\w+|\s*(?:operator|assignment|read|write)\s*\(.*\))?)?"
 )
+
+# A statement that may end a main program without a PROGRAM statement.
+# It may have a name, since an included file may hold the PROGRAM statement.
+_END_PROGRAM = re.compile(r"end(?:\s*program(?:\s+\w+)?)?")
+
+# An INCLUDE line read as a statement: ``include 'grid.inc'``.
+_INCLUDE = re.compile(r"include\s*['\"]")
 
 # The statements that open a unit with a scope, and give its name.
 _UNITS = [
@@ -671,7 +712,7 @@ def _read_declarations(
     ``("flow",)``, and ``inner`` for ``("flow", "step")``.
 
     Empty where the statements that open and end units, routines and blocks
-    do not pair up.
+    do not pair up. An END that may be a whole main program needs no pair.
     """
     # The units, routines and blocks open at a statement, from the outermost:
     # for each one with a scope, the name of the scope.
@@ -685,10 +726,17 @@ def _read_declarations(
             continue
 
         statement = item.line.lower()
+
+        # An INCLUDE line outside every unit does not tell whether a main
+        # program begins.
+        if not open_blocks and _INCLUDE.match(statement):
+            continue
+
         if _END.fullmatch(statement):
-            if not open_blocks:
+            if open_blocks:
+                open_blocks.pop()
+            elif not _END_PROGRAM.fullmatch(statement):
                 return {}
-            open_blocks.pop()
             continue
 
         header = _HEADER.match(statement)
@@ -915,18 +963,30 @@ def list_children(node: NodeOrSequence | None) -> Sequence[Any]:
     return getattr(node, "content", getattr(node, "items", ())) or ()
 
 
-def walk_nodes(node: NodeOrSequence) -> Iterator[Base]:
+@overload
+def walk_nodes(node: NodeOrSequence) -> Iterator[Base]: ...
+
+
+@overload
+def walk_nodes[T: Base](
+    node: NodeOrSequence, types: type[T] | tuple[type[T], ...]
+) -> Iterator[T]: ...
+
+
+def walk_nodes(
+    node: NodeOrSequence, types: type[Base] | tuple[type[Base], ...] = Base
+) -> Iterator[Base]:
     """
     Yield syntax nodes in tree order, including nodes in nested lists.
 
     fparser's walk skips lists such as the bounds and step of an array
     constructor's implied DO.
     """
-    if isinstance(node, Base):
+    if isinstance(node, types):
         yield node
     for child in list_children(node):
         if isinstance(child, (Base, tuple, list)):
-            yield from walk_nodes(child)
+            yield from walk_nodes(child, types)
 
 
 def find_part(node: NodeOrSequence | None, name: str) -> Base | None:
@@ -955,9 +1015,15 @@ def get_assignment_target(statement: Base) -> Base:
     return statement.items[0]
 
 
-def list_constructor_values(node: Base) -> Sequence[Base]:
-    """Read the values of an array constructor, such as x and y in [x, y]."""
+def list_constructor_values(
+    node: Base, *, ignore_conversion: bool = False
+) -> Sequence[Base]:
+    """Read the values in [x, y]. Keep a type conversion intact by default."""
     listed = node.items[1]
+    if ignore_conversion and kind_of(listed) == "Ac_Spec":
+        listed = listed.items[1]
+        if listed is None:
+            return ()
     return (
         list_children(listed)
         if kind_of(listed) == "Ac_Value_List"
@@ -1344,7 +1410,7 @@ def get_access_spec(statement: Base) -> str:
 
 def list_access_names(statement: Base) -> list[str] | None:
     """
-    List the lower-case names that a PUBLIC or PRIVATE statement names.
+    Read names and generic specs in a PUBLIC or PRIVATE statement.
 
     ``["a", "b"]`` for ``private :: a, b``; None for a bare ``private``.
     """
@@ -1353,7 +1419,9 @@ def list_access_names(statement: Base) -> list[str] | None:
         return None
 
     return [
-        str(item).lower() for item in walk(named) if kind_of(item) == "Name"
+        str(item).lower()
+        for item in walk(named)
+        if kind_of(item) in {"Name", "Generic_Spec"}
     ]
 
 
@@ -1573,6 +1641,13 @@ def find_entity_shape(entity: Base, dimension: Base | None) -> Base | None:
     if own is not None or dimension is None:
         return own
     return dimension.items[1]
+
+
+def list_shape_axes(shape: Base | None) -> tuple[Base, ...]:
+    """Read each dimension, including the final * of an assumed-size array."""
+    if shape is not None and kind_of(shape) == "Assumed_Size_Spec":
+        return tuple(list_children(shape.items[0])) + (shape,)
+    return tuple(list_children(shape))
 
 
 def list_entity_names(statement: Base) -> list[str]:
@@ -1795,18 +1870,22 @@ class GenericBinding(NamedTuple):
     # The lower-case names of the bindings it stands for: ``["add"]``.
     bindings: list[str]
 
+    # The explicit access, or None to use the type's default.
+    access: str | None
+
 
 def read_generic_binding(binding: Base) -> GenericBinding:
     """Read a ``Generic_Binding`` of a derived type."""
-    names = binding.items[2]
+    access, spec, names = binding.items
     return GenericBinding(
-        str(binding.items[1]),
+        str(spec),
         [
             str(item).lower()
             for item in (
                 list_children(names) if kind_of(names) != "Name" else [names]
             )
         ],
+        str(access).lower() if access else None,
     )
 
 
@@ -2025,6 +2104,16 @@ def require_header(node: Base) -> Base:
             f"A {kind_of(node)} without its SUBROUTINE or FUNCTION statement"
         )
     return header
+
+
+def get_end_name(unit: Base) -> str | None:
+    """
+    Get the name that the END of a program unit gives, as it is written.
+
+    It is ``Flow`` for ``end module Flow``, and None for a bare ``end``.
+    """
+    name = unit.content[-1].items[1]
+    return None if name is None else str(name)
 
 
 def get_routine_name(statement: Base, *, lower: bool = True) -> str:

@@ -7,7 +7,7 @@ and a USE statement may rename one.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -79,6 +79,9 @@ class SourceType:
 
     # The specific bindings that each generic name lists here.
     generics: dict[str, list[str]] = field(default_factory=dict)
+
+    # Generic bindings accessible only in the declaring scope.
+    private_generics: set[str] = field(default_factory=set)
 
     def get_module(self) -> Base:
         """Get the module, or other outermost scope, that holds it."""
@@ -259,18 +262,25 @@ def _read_source_type(definition: Base, lookup: VisibleNames) -> SourceType:
     found = SourceType(read_derived_type(definition), lookup)
     bindings = list_children(find_part(definition, "Type_Bound_Procedure_Part"))
     private = any(kind_of(item) == "Binding_Private_Stmt" for item in bindings)
+
+    def is_private(attributes: Collection[str]) -> bool:
+        """Explicit access takes precedence over the binding default."""
+        return "private" in attributes or (
+            private and "public" not in attributes
+        )
+
     for item in bindings:
         if kind_of(item) == "Specific_Binding":
             syntax = read_specific_binding(item)
             found.specifics[syntax.name] = TypeBinding(
                 found,
                 syntax,
-                "private" in syntax.attributes
-                or (private and "public" not in syntax.attributes),
+                is_private(syntax.attributes),
             )
         elif kind_of(item) == "Generic_Binding":
             generic = read_generic_binding(item)
-            found.generics.setdefault(generic.spec.lower(), []).extend(
-                generic.bindings
-            )
+            name = generic.spec.lower()
+            found.generics.setdefault(name, []).extend(generic.bindings)
+            if is_private([generic.access] if generic.access else []):
+                found.private_generics.add(name)
     return found

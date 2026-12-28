@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 from fparser.two.Fortran2003 import (
     Assignment_Stmt,
@@ -24,7 +24,12 @@ from fparser.two.Fortran2003 import (
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import pair_actuals
-from compiler.frontend.call_bindings import has_separate_shape
+from compiler.frontend.call_bindings import (
+    OriginalActualType,
+    find_operand_type,
+    has_separate_shape,
+    matches_assignment,
+)
 from compiler.frontend.changed_references import (
     ChangeKind,
     list_changed_references,
@@ -38,6 +43,7 @@ from compiler.frontend.component_bindings import (
     find_source_scope,
     holds_unlisted_array,
     list_array_components,
+    may_call_component_assignment,
 )
 from compiler.frontend.resolver import Unknown
 from compiler.frontend.source_effects import (
@@ -50,14 +56,23 @@ from compiler.frontend.syntax import (
     collect_other_names,
     find_parent_begun_by,
     find_parent_of_kind,
+    find_parent_past,
     find_part,
+    get_assignment_target,
+    get_assignment_value,
     get_namelist_group,
+    get_result_name,
     get_specifier,
     is_variable_name,
     kind_of,
     list_actual_arguments,
+    list_children,
     list_names_given_values,
+    list_operands,
+    list_prefix_specs,
     list_reference_parts,
+    require_header,
+    unwrap_parentheses,
     unwrap_substring,
     walk_nodes,
 )
@@ -66,8 +81,10 @@ from compiler.resident.callees import (
     INTRINSIC,
     INTRINSIC_ROUTINES,
     Callee,
+    OperandRanks,
+    means_intrinsic,
 )
-from compiler.resident.names import Variable
+from compiler.resident.names import Variable, list_entry_specifications
 from compiler.scopes.associate_names import (
     find_leading_name,
     find_stand_in,
@@ -76,6 +93,7 @@ from compiler.scopes.numerical import find_known_access
 from compiler.scopes.resident_calls import (
     bind_actuals,
     calls_pure_scalar_function,
+    find_expression_call,
     find_routine,
     list_call_sites,
     may_change_actual,
@@ -98,12 +116,17 @@ from compiler.scopes.resident_syntax import (
     LEAVING,
     OPAQUE,
     REENTRANT,
+    SPECIFICATION_EXPRESSIONS,
+    SUBSCRIPTS,
     UNRESOLVED,
     collect_allocation_shapes,
     collect_assigned_names,
     collect_inquired_arguments,
     collect_pointer_objects,
+    find_allocation_test,
+    is_dummy_resource,
     list_subscripts_of,
+    read_resource_owner,
     write_text_of,
 )
 
@@ -151,7 +174,11 @@ def _is_section_in_place(
 
 
 def build_statement_form(
-    nodes: Sequence[Base], *, conditional_access: bool
+    facts: ExportFacts,
+    routine: Routine,
+    nodes: Sequence[Base],
+    *,
+    conditional_access: bool,
 ) -> StatementForm:
     """
     Build the record of the shape of host statements.
@@ -188,13 +215,47 @@ def build_statement_form(
     }
     if conditional_access and form["kind"] == "If_Stmt":
         condition, action = nodes[0].items[0], nodes[0].items[1]
+
+        # USE and ASSOCIATE can give one array several names.
+        # Include the selector and action spellings of a condition's alias.
+        names: set[str] = set()
+        for name in walk_nodes(condition, Name):
+            names.add(str(name).lower())
+            stand_in = find_stand_in(facts.analysis, routine, name)
+            if stand_in is not None:
+                names.add(str(find_leading_name(stand_in.reference)).lower())
+
+        scope = find_source_scope(facts.analysis, condition, routine.scope)
+        roots = {
+            binding.root
+            for name in names
+            if (binding := facts.analysis._find_binding(scope, name))
+            is not None
+        }
+        if roots:
+            for name in walk_nodes(action, Name):
+                binding = facts.analysis._find_binding(scope, name)
+                if binding is not None and binding.root in roots:
+                    names.add(str(name).lower())
         form.update(
             condition=write_text_of(condition),
             action=write_text_of(action),
-            condition_names=sorted(
-                {str(name).lower() for name in walk(condition, Name)}
-            ),
+            condition_names=sorted(names),
         )
+
+        argument = find_allocation_test(condition)
+        if argument is not None and means_intrinsic(
+            "allocated",
+            condition,
+            facts.get_routine_scopes(routine),
+        ):
+            if kind_of(argument) == "Data_Ref":
+                access = find_known_access(facts.analysis, scope, argument)
+                tested = access.binding if access is not None else None
+            else:
+                tested = facts.analysis._find_binding(scope, argument)
+            if tested is not None:
+                form["allocation_test"] = tested.root
     return form
 
 
@@ -208,7 +269,7 @@ def collect_structure_fields(
     such as ``flux`` in ``points(k)%flux``.
     """
     fields: dict[str, ComponentAccess] = {}
-    for reference in walk(node, Data_Ref):
+    for reference in walk_nodes(node, Data_Ref):
         access = find_known_access(analysis, scope, reference)
         if access is not None and "element_field" in access.binding.attributes:
             fields[access.binding.root] = access
@@ -301,7 +362,8 @@ class ArrayUses(NamedTuple):
     # handed to a routine.
     elsewhere: set[str]
 
-    # The arrays the statements may change, and those they release.
+    # What the statements may change or release, even conditionally.
+    # Callers need both facts regardless of the local Host access.
     written: set[str]
     released: set[str]
 
@@ -338,6 +400,10 @@ class ArrayUses(NamedTuple):
     # A reference to an assumed-rank Dummy of the enclosing Routine.
     captures_assumed_rank: bool = False
 
+    # Expressions evaluated before replacement and objects that can
+    # survive failure of a multi-object DEALLOCATE with STAT.
+    before_release: tuple[Base, ...] = ()
+
 
 class _ArrayUses:
     """
@@ -345,7 +411,15 @@ class _ArrayUses:
     statement.
     """
 
-    def __init__(self, facts: ExportFacts, routine: Routine) -> None:
+    def __init__(
+        self,
+        facts: ExportFacts,
+        routine: Routine,
+        *,
+        checking_reads: bool = False,
+    ) -> None:
+        self.checking_reads = checking_reads
+        self.before_release: list[Base] = []
         self.facts, self.analysis, self.routine = facts, facts.analysis, routine
         self.arrays: dict[str, Binding] = {}
         self.calls: set[str] = set()
@@ -378,6 +452,12 @@ class _ArrayUses:
         # The names that are no use of the array they name, by identity.
         self.moved: set[int] = set()
 
+        # Array components by whole object reference in this scan.
+        self.held_arrays: dict[int, list[Binding]] = {}
+
+        # Targets of defined assignments handled as calls.
+        self.defined_assignment_targets: set[int] = set()
+
     def find_binding(self, name: Base) -> Binding | None:
         """
         Find what a name of the routine stands for.
@@ -402,7 +482,8 @@ class _ArrayUses:
             access = self.find_access(reference)
             return access.binding if access is not None else None
 
-        binding = self.analysis._find_binding(self.routine.scope, reference)
+        scope = find_source_scope(self.analysis, reference, self.routine.scope)
+        binding = self.analysis._find_binding(scope, reference)
         return (
             rename_binding_as_written(binding, reference)
             if binding is not None
@@ -416,7 +497,7 @@ class _ArrayUses:
 
         The access cannot name what they reach.
         """
-        for reference in walk(node, (Name, Data_Ref)):
+        for reference in walk_nodes(node, (Name, Data_Ref)):
             if id(reference) in self.others:
                 continue
 
@@ -441,9 +522,9 @@ class _ArrayUses:
         if stand_in is not None:
             reference = stand_in.reference
 
-        access = find_known_access(
-            self.analysis, self.routine.scope, reference
-        ) or _find_whole_field(self.analysis, self.routine, reference)
+        access = _find_component_use(
+            self.analysis, self.routine, reference
+        ).access
         if access is None or "element_field" not in access.binding.attributes:
             return access
 
@@ -465,18 +546,40 @@ class _ArrayUses:
         type-bound routine is called through, ``average`` above (see
         ``note_handed_object``).
         """
-        scope = self.routine.scope
-        binding = (
-            self.find_binding(name) if id(name) not in self.others else None
-        )
         if (
-            binding is None
-            or binding.rank
-            or DERIVED_TYPE.fullmatch(str(binding.dtype).lower()) is None
+            id(name) in self.others
             or find_parent_begun_by(name, "Data_Ref") is not None
             or find_parent_of_kind(name, "Procedure_Designator") is not None
         ):
             return []
+        arrays = self.held_arrays.get(id(name))
+        if arrays is None:
+            arrays = self._list_object_arrays(name)
+            if arrays:
+                self.held_arrays[id(name)] = arrays
+        return arrays
+
+    def _list_object_arrays(self, name: Base) -> list[Binding]:
+        """Resolve a whole object, including a type-bound call receiver."""
+        scope = find_source_scope(self.analysis, name, self.routine.scope)
+        if kind_of(name) == "Data_Ref":
+            access = self.find_access(name)
+            binding = access.binding if access is not None else None
+        elif kind_of(name) == "Name":
+            binding = self.find_binding(name)
+        else:
+            return []
+        if (
+            binding is None
+            or binding.rank
+            or DERIVED_TYPE.fullmatch(str(binding.dtype).lower()) is None
+        ):
+            return []
+        if (
+            kind_of(name) == "Name"
+            and find_stand_in(self.analysis, self.routine, name) is None
+        ):
+            binding = rename_binding_as_written(binding, name)
         return list_array_components(self.analysis, scope, binding, scope)
 
     def collect_named_arrays(self, node: Base) -> set[str]:
@@ -486,7 +589,7 @@ class _ArrayUses:
         """
         found = (
             self.find_binding(name)
-            for name in walk(node, Name)
+            for name in walk_nodes(node, Name)
             if id(name) not in self.others
         )
         return {
@@ -495,7 +598,7 @@ class _ArrayUses:
             if binding is not None and _is_array_or_pointer(binding)
         } | {
             binding.root
-            for name in walk(node, Name)
+            for name in walk_nodes(node, (Name, Data_Ref))
             for binding in self.list_held_arrays(name)
         }
 
@@ -540,6 +643,9 @@ class _ArrayUses:
 
             if may_change_actual(self.facts, callee, dummy):
                 self._note_written_argument(value)
+            if kind_of(value) == "Data_Ref" and self.list_held_arrays(value):
+                self.passed.add(id(value))
+                continue
             if kind_of(value) == "Name":
                 # An associate name hands over all of an array only where it
                 # stands for all of it.
@@ -644,6 +750,7 @@ class _ArrayUses:
         for name in ("stat", "errmsg"):
             if name in given:
                 self._note_written_argument(given[name])
+                self.before_release.append(given[name])
 
         self.moved.add(id(given["from"]))
         self.released.update(
@@ -666,8 +773,116 @@ class _ArrayUses:
             and self._find_held_array(node) is not None
         )
 
+    def _find_operand_type(self, value: Base) -> OriginalActualType | None:
+        """Resolve a function result before matching assignment operands."""
+        value = unwrap_parentheses(value)
+        site = find_expression_call(self.facts, self.routine, value)
+        if site is not None:
+            targets = site.list_source_targets()
+            if len(targets) != 1:
+                return None
+            function = find_routine(self.analysis, targets[0])
+            if (
+                function is None
+                or kind_of(function.scope.node) != "Function_Subprogram"
+            ):
+                return None
+            header = require_header(function.scope.node)
+            binding = function.scope.bindings.get(get_result_name(header))
+            if binding is None:
+                return None
+            result = find_operand_type(self.analysis, function.scope, binding)
+            if result is None or "elemental" not in list_prefix_specs(header):
+                return result
+
+            # An elemental function declares a scalar result even for a
+            # call on an array.
+            arguments = site.list_argument_values(include_receiver=True)
+            rank = self._get_operand_ranks().infer_elemental_rank(arguments)
+            return replace(result, rank=rank.minimum) if rank.exact else None
+
+        scope = find_source_scope(self.analysis, value, self.routine.scope)
+        return find_operand_type(self.analysis, scope, value)
+
+    def _get_operand_ranks(self) -> OperandRanks:
+        return OperandRanks(
+            self.facts.get_routine_scopes(self.routine),
+            self._find_operand_type,
+        )
+
+    def _resolve_assignment(self, site: CallSite) -> CallSite | None:
+        """Return the possible call, or None for intrinsic assignment alone."""
+        target = get_assignment_target(site.node)
+        if not self.list_held_arrays(target):
+            return site
+
+        found = site.call.callees
+        operands = list_operands(site.node)
+        left, right = (self._find_operand_type(value) for value in operands)
+        routines = {
+            item: find_routine(self.analysis, item.routine)
+            for item in found.routines
+        }
+
+        def matches(
+            item: Callee, rhs: OriginalActualType | None
+        ) -> bool | None:
+            """Check both operands against one assignment Routine."""
+            return matches_assignment(
+                self.analysis, routines[item], (left, rhs), item.assignment
+            )
+
+        applicable = {item: matches(item, right) for item in routines}
+
+        defined = True in applicable.values()
+        uncertain = None in applicable.values()
+        if uncertain and not defined:
+            # Intrinsic assignment to a scalar object needs a scalar of
+            # the same type.
+            # If an overload takes that pair too, only defined assignment
+            # is possible even for an unknown result.
+            value = unwrap_parentheses(get_assignment_value(site.node))
+            defined = self._get_operand_ranks().excludes_scalar_object(
+                value
+            ) or any(matches(item, left) for item in routines)
+
+        if not defined:
+            # Intrinsic assignment of an enclosing object can still call
+            # a component's type-bound assignment.
+            if (
+                uncertain
+                or found.reason
+                or found.outside
+                or (
+                    left is not None
+                    and left.schema is not None
+                    and may_call_component_assignment(
+                        self.analysis, left.schema
+                    )
+                )
+            ):
+                self.before_release.append(target)
+                return site
+            return None
+
+        self.defined_assignment_targets.add(id(target))
+
+        found = found._replace(
+            routines=tuple(
+                item for item, match in applicable.items() if match is not False
+            )
+        )
+        return CallSite(
+            site.node, site.call._replace(actuals=operands, callees=found)
+        )
+
     def _note_call(self, site: CallSite) -> None:
         """Note the effects of every possible target, including unknown ones."""
+        if kind_of(site.node) == "Assignment_Stmt":
+            assignment = self._resolve_assignment(site)
+            if assignment is None:
+                return
+            site = assignment
         call = site.call
         found = call.callees
         if (
@@ -719,21 +934,7 @@ class _ArrayUses:
 
         The call hands them to the routine. Returns their resources.
         """
-        binding = (
-            self.analysis._find_binding(self.routine.scope, name)
-            if kind_of(name) == "Name"
-            else None
-        )
-        if (
-            binding is None
-            or binding.rank
-            or DERIVED_TYPE.fullmatch(str(binding.dtype).lower()) is None
-        ):
-            return set()
-
-        held = list_array_components(
-            self.analysis, self.routine.scope, binding, self.routine.scope
-        )
+        held = self._list_object_arrays(name)
         for array in held:
             self.arrays.setdefault(array.root, array)
         return {array.root for array in held}
@@ -767,6 +968,10 @@ class _ArrayUses:
             if member is None:
                 return False
 
+            # A structure constructor can associate a pointer component
+            # without a pointer assignment anywhere in the sources.
+            if self.checking_reads and "pointer" in member.flags:
+                return True
             name = str(find_leading_name(part))
             if may_point_at_kept(member, name, self.facts.assigned_pointers):
                 return True
@@ -793,7 +998,7 @@ class _ArrayUses:
 
     def _note_pointers_in(self, node: Base) -> None:
         """Note the pointers that ``node`` names (see ``_note_pointer``)."""
-        for name in walk(node, Name):
+        for name in walk_nodes(node, Name):
             binding = (
                 self.find_binding(name) if id(name) not in self.others else None
             )
@@ -810,8 +1015,26 @@ class _ArrayUses:
             if kind is ChangeKind.STORE:
                 # The unit of a WRITE is a number, which is read, or an
                 # internal file: no entry keeps characters.
-                if not _is_unit(reference):
-                    self._note_store(unwrap_substring(reference))
+                if id(reference) in self.defined_assignment_targets or _is_unit(
+                    reference
+                ):
+                    continue
+                self._note_store(unwrap_substring(reference))
+                option = find_parent_of_kind(reference, "Dealloc_Opt")
+                if option is not None:
+                    self.before_release.append(reference)
+
+                    # With STAT, failure on another object can leave this
+                    # allocation in use after the statement.
+                    if get_specifier(option).keyword == "STAT":
+                        statement = find_parent_past(
+                            option, {"Dealloc_Opt_List"}
+                        )
+                        objects = list_children(
+                            find_part(statement, "Allocate_Object_List")
+                        )
+                        if len(objects) > 1:
+                            self.before_release.extend(objects)
             elif kind is ChangeKind.DEALLOCATE:
                 self._note_deallocation(reference)
             elif kind is ChangeKind.ALLOCATE:
@@ -833,6 +1056,10 @@ class _ArrayUses:
             self.find_component_array(reference)
             | self.collect_named_arrays(name)
         )
+        if kind_of(reference) == "Data_Ref":
+            self.written.update(
+                binding.root for binding in self.list_held_arrays(reference)
+            )
         self._note_pointers_in(name)
 
     def _note_deallocation(self, reference: Base) -> None:
@@ -849,6 +1076,9 @@ class _ArrayUses:
         ends the stay. To take ``pts`` would not cover the memory of
         ``pts(k)%ip``: the domain would keep its copy of what is freed.
         """
+        self.before_release.extend(
+            item for item in walk(reference) if kind_of(item) == SUBSCRIPTS
+        )
         self.written.update(self.find_component_array(reference))
         self.released.update(
             self.collect_named_arrays(find_leading_name(reference))
@@ -872,7 +1102,7 @@ class _ArrayUses:
 
         What is reached may not be known (see ``_list_group_arrays``).
         """
-        scopes = self.facts.get_call_model().scopes[self.routine.qualified]
+        scopes = self.facts.get_routine_scopes(self.routine)
         for statement in walk(node, (Read_Stmt, Write_Stmt)):
             group = get_namelist_group(statement)
             if group is None:
@@ -960,24 +1190,21 @@ class _ArrayUses:
         ``inquired`` are the nodes that only ask about an array or allocate it,
         by identity.
         """
-        for ref in walk(node, Data_Ref):
+        for ref in walk_nodes(node, Data_Ref):
             if id(ref) in inquired or id(ref) in self.moved:
                 continue
+
+            if self.checking_reads and self.is_through_pointer_component(ref):
+                self.calls.add(OPAQUE)
 
             # A reference through an associate name, as the selector writes it.
             stand_in = find_stand_in(self.analysis, self.routine, ref)
             target = stand_in.reference if stand_in is not None else ref
 
-            access = find_known_access(
-                self.analysis, self.routine.scope, target
-            )
-            if access is None:
-                # ``objects%field``: the field of every element, which is the
-                # same array as that of one.
-                access = _find_whole_field(self.analysis, self.routine, target)
-                if access is not None:
-                    self.moved.add(id(find_leading_name(ref)))
-
+            use = _find_component_use(self.analysis, self.routine, target)
+            if use.whole_field:
+                self.moved.add(id(find_leading_name(ref)))
+            access = use.access
             if (
                 access is not None
                 and access.binding.rank
@@ -1071,11 +1298,16 @@ class _ArrayUses:
                     continue
 
             binding = self.find_binding(name)
-            if (
-                binding is not None
-                and _is_array_or_pointer(binding)
-                and id(name) not in skipped
+            if binding is None or id(name) in skipped:
+                continue
+
+            # POINTER :: p(:) can supply both the pointer attribute and
+            # the rank missing from the type declaration.
+            if self.checking_reads and _has_storage_attribute(
+                self.facts, binding, "pointer"
             ):
+                self.calls.add(OPAQUE)
+            if _is_array_or_pointer(binding):
                 self.arrays[binding.root] = self.note_name_as_written(
                     binding, name
                 )
@@ -1083,21 +1315,23 @@ class _ArrayUses:
                     self.elsewhere.add(binding.root)
                 elif id(name) in self.sectioned:
                     self.sections.add(binding.root)
-            for held in (
-                self.list_held_arrays(name) if id(name) not in skipped else ()
-            ):
+
+        for name in walk_nodes(node, (Name, Data_Ref)):
+            if id(name) in skipped:
+                continue
+            for held in self.list_held_arrays(name):
                 self.arrays.setdefault(held.root, held)
                 if id(name) not in self.passed:
                     self.elsewhere.add(held.root)
 
         for statement in walk(node, Assignment_Stmt):
-            if kind_of(statement.items[0]) == "Name":
-                # An object that is assigned whole gets its arrays anew, with
-                # whatever shapes the other has.
-                self.released.update(
-                    binding.root
-                    for binding in self.list_held_arrays(statement.items[0])
-                )
+            target = get_assignment_target(statement)
+            if id(target) in self.defined_assignment_targets:
+                continue
+            held = self.list_held_arrays(target)
+            if held:
+                self.released.update(binding.root for binding in held)
+                self.before_release.append(get_assignment_value(statement))
 
     def scan(self, node: Base) -> None:
         """
@@ -1139,6 +1373,7 @@ class _ArrayUses:
             arrays=self.arrays,
             needs_rank_publication=self.needs_rank_publication,
             captures_assumed_rank=self.captures_assumed_rank,
+            before_release=tuple(self.before_release),
             calls=self.calls | ({OPAQUE} if unknown else set()),
             elsewhere=self.elsewhere,
             written=self.written & named,
@@ -1216,7 +1451,7 @@ def may_point_at_kept(
             name.rsplit("%", 1)[-1].lower() in assigned
             or isinstance(binding, Binding)
             and (
-                binding.root.startswith("argument::")
+                is_dummy_resource(binding.root)
                 or binding.root.rsplit("::", 1)[-1].rsplit("%", 1)[-1]
                 in assigned
             )
@@ -1235,7 +1470,7 @@ def is_askable_pointer(binding: Binding, assigned: Collection[str]) -> bool:
     """
     scope = binding.declaring_scope
     return may_point_at_kept(binding, binding.name, assigned) and (
-        (binding.root.startswith("argument::") and binding.intent != "out")
+        (is_dummy_resource(binding.root) and binding.intent != "out")
         or (
             scope is not None
             and binding.root.rsplit("::", 1)[-1]
@@ -1251,11 +1486,106 @@ def is_askable_pointer(binding: Binding, assigned: Collection[str]) -> bool:
     )
 
 
+def _has_storage_attribute(
+    facts: ExportFacts,
+    binding: Binding,
+    attribute: Literal["pointer", "target"],
+) -> bool:
+    """Check inline and separate attributes on the declaring variable."""
+    owner = getattr(binding, "component_object", binding)
+    if attribute in binding.attributes or attribute in owner.attributes:
+        return True
+    scope = owner.declaring_scope
+    if scope is None:
+        return False
+
+    # A USE rename changes the local spelling only.
+    declared = facts.get_call_model().modules.read_scope(scope.node)
+    names = declared.pointers if attribute == "pointer" else declared.targets
+    return read_resource_owner(owner.root) in names
+
+
+def find_arrays_to_preserve(
+    facts: ExportFacts, routine: Routine, uses: ArrayUses
+) -> set[str]:
+    """
+    Find arrays that may be read before replacement or survive a failure.
+
+    A function can read a module array even when no argument names it.
+    Include followed routines here since their own Host access comes too
+    late to recover a discarded value.
+    """
+    if not uses.released or not uses.before_release:
+        return set()
+
+    def scan_body(owner: Routine) -> ArrayUses:
+        # Bounds and character lengths can read module data on entry.
+        # A result length can appear on the FUNCTION statement itself.
+        nodes = [
+            item
+            for part in list_entry_specifications(owner.scope.node)
+            for item in walk_nodes(part)
+            if kind_of(item) in SPECIFICATION_EXPRESSIONS
+        ]
+        if owner.execution is not None:
+            nodes.append(owner.execution)
+        return collect_array_uses(facts, owner, nodes, checking_reads=True)
+
+    def read_body(owner: Routine) -> ArrayUses:
+        return facts.answers(
+            "reads before replacement",
+            (owner.scope.node,),
+            lambda: scan_body(owner),
+        )
+
+    # A TARGET dummy and the module object passed to it can name the
+    # same storage even when the function reads only the module name.
+    targets = {
+        root
+        for root in uses.released
+        if _has_storage_attribute(facts, uses.arrays[root], "target")
+    }
+    dummy_targets = {root for root in targets if is_dummy_resource(root)}
+    needed: set[str] = set()
+    seen: set[str] = set()
+    pending = [
+        collect_array_uses(
+            facts, routine, uses.before_release, checking_reads=True
+        )
+    ]
+    while pending:
+        reads = pending.pop()
+        if OPAQUE in reads.calls or any(
+            "pointer" in binding.attributes for binding in reads.arrays.values()
+        ):
+            return uses.released
+        needed.update(reads.arrays)
+        if targets:
+            for root, binding in reads.arrays.items():
+                if _has_storage_attribute(facts, binding, "target"):
+                    needed.update(
+                        targets if is_dummy_resource(root) else dummy_targets
+                    )
+        for name in reads.calls - seen:
+            seen.add(name)
+            callee = find_routine(facts.analysis, name)
+            if callee is not None:
+                pending.append(read_body(callee))
+    return needed
+
+
 def collect_array_uses(
-    facts: ExportFacts, routine: Routine, nodes: Sequence[Base]
+    facts: ExportFacts,
+    routine: Routine,
+    nodes: Sequence[Base],
+    *,
+    checking_reads: bool = False,
 ) -> ArrayUses:
     """
     Collect what the statements ``nodes`` of a routine do with arrays.
+
+    With ``checking_reads``, a pointer component can hide a read of any
+    old value before a replacement.
 
     The result has the arrays they name, the routines they call, and the arrays
     that are used outside a call. A whole array that is an actual argument is
@@ -1273,19 +1603,19 @@ def collect_array_uses(
     - a component that they deallocate, such as ``flow%u``;
     - ``tab`` where they allocate ``tab(k)%p``.
 
-    The arrays that they release are:
+    The arrays that they may release are:
 
     - an array that they deallocate and that is no component;
     - ``tab`` where they deallocate ``tab(k)%p``;
     - what ``to`` of ``MOVE_ALLOC(from, to)`` held, also a component such as
       ``flow%u``;
-    - those of an object that they assign whole.
+    - those of an object that they assign whole by intrinsic assignment.
 
     ``MOVE_ALLOC(from, to)`` transfers the allocation of ``from`` without
     reading its values. What ``to`` held before is deallocated and can run
     a FINAL binding.
     """
-    uses = _ArrayUses(facts, routine)
+    uses = _ArrayUses(facts, routine, checking_reads=checking_reads)
     for node in nodes:
         uses.scan(node)
     return uses.build_uses()
@@ -1345,7 +1675,7 @@ def find_table_uses(
     found: dict[_TableFieldKey, TableField] = {}
     references: set[int] = set()
     for node in nodes:
-        for reference in walk(node, Data_Ref):
+        for reference in walk_nodes(node, Data_Ref):
             parts = reference.items
             if (
                 len(parts) != 3
@@ -1433,14 +1763,11 @@ def list_fields_inside(
     """
     found: set[str] = set()
     for node in nodes:
-        for reference in walk(node, Data_Ref):
+        for reference in walk_nodes(node, Data_Ref):
             if id(reference) in covered:
                 continue
 
-            access = find_known_access(analysis, routine.scope, reference)
-            if access is None:
-                access = _find_whole_field(analysis, routine, reference)
-
+            access = _find_component_use(analysis, routine, reference).access
             if (
                 access is not None
                 and "element_field" in access.binding.attributes
@@ -1559,8 +1886,28 @@ def list_same_fields(
     )
 
 
-def _find_whole_field(
+class _ComponentUse(NamedTuple):
+    """The access and whether it names a field of every element."""
+
+    access: ComponentAccess | None
+    whole_field: bool
+
+
+def _find_component_use(
     analysis: SourceEffects, routine: Routine, reference: Base
+) -> _ComponentUse:
+    """Resolve a component in its own scope, including a BLOCK import."""
+    scope = find_source_scope(analysis, reference, routine.scope)
+    access = find_known_access(analysis, scope, reference)
+    if access is not None:
+        return _ComponentUse(access, whole_field=False)
+
+    field = _find_whole_field(analysis, scope, reference)
+    return _ComponentUse(field, whole_field=field is not None)
+
+
+def _find_whole_field(
+    analysis: SourceEffects, scope: Scope, reference: Base
 ) -> ComponentAccess | None:
     """
     Find what ``objects%field`` accesses.
@@ -1574,14 +1921,14 @@ def _find_whole_field(
         return None
 
     objects, field = list_reference_parts(reference)
-    binding = analysis._find_binding(routine.scope, objects)
+    binding = analysis._find_binding(scope, objects)
     if binding is None or binding.rank < 1:
         return None
 
     subscripts = ",".join("1" * binding.rank)
     return find_known_access(
         analysis,
-        routine.scope,
+        scope,
         Data_Ref(f"{objects}({subscripts}) % {field}"),
     )
 
@@ -1638,9 +1985,15 @@ class _OptionalArrayKeys(TypedDict, total=False):
     pointer: bool
 
 
-def list_touched_arrays(uses: ArrayUses) -> list[ArrayItem]:
+def list_touched_arrays(
+    uses: ArrayUses, needed: Collection[str]
+) -> list[ArrayItem]:
     """
     List the records of the arrays that host code touches, sorted by resource.
+
+    A replacement that may read old values (``needed``) needs a write.
+    The position of the access can also prevent a release (see
+    ``write_host_access_block``).
 
     For a dummy argument ``real(8) :: a(n)`` that the statements assign:
 
@@ -1703,9 +2056,9 @@ def list_touched_arrays(uses: ArrayUses) -> list[ArrayItem]:
                 else _OptionalArrayKeys()
             ),
             "access": "release"
-            if root in uses.released
+            if root in uses.released and root not in needed
             else "write"
-            if root in uses.written
+            if root in uses.written or root in uses.released
             else "read",
         }
         for root, binding in sorted(uses.arrays.items())

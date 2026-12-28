@@ -100,6 +100,7 @@ from compiler.scopes.resident_uses import (
     check_lists_as_bound,
     collect_array_uses,
     collect_structure_fields,
+    find_arrays_to_preserve,
     find_table_uses,
     is_askable_pointer,
     list_fields_inside,
@@ -556,7 +557,9 @@ class _RoutineScan:
             return {
                 "arrays": [],
                 "calls": [],
-                **build_statement_form(nodes, conditional_access=False),
+                **build_statement_form(
+                    self.facts, self.routine, nodes, conditional_access=False
+                ),
             }
 
         uses = self._collect_array_uses(nodes)
@@ -588,10 +591,15 @@ class _RoutineScan:
             record.get("captures_assumed_rank") for record in records
         )
         found: HostCode = {
-            "arrays": list_touched_arrays(uses),
+            "arrays": list_touched_arrays(
+                uses, find_arrays_to_preserve(self.facts, self.routine, uses)
+            ),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
             **build_statement_form(
-                nodes, conditional_access=not needs_rank_publication
+                self.facts,
+                self.routine,
+                nodes,
+                conditional_access=not needs_rank_publication,
             ),
         }
 

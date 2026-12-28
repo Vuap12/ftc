@@ -14,13 +14,14 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from fnmatch import fnmatchcase
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from fparser.two.Fortran2003 import Data_Ref
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import (
     Actual,
+    AssignmentReceiver,
     list_explicit_dummies,
     pair_actuals,
 )
@@ -49,6 +50,7 @@ from compiler.frontend.syntax import (
     get_keyword,
     get_literal_kind,
     get_operator,
+    get_reference_name,
     get_result_name,
     get_routine_interface,
     get_routine_name,
@@ -57,6 +59,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_children,
+    list_constructor_values,
     list_declared_names,
     list_entity_names,
     list_operands,
@@ -73,7 +76,15 @@ from compiler.frontend.syntax import (
     walk_nodes,
 )
 from compiler.frontend.uses import read_use_statement
-from compiler.resident.associations import Scopes, calls_function
+from compiler.ir.intrinsics import INTRINSICS
+from compiler.resident.associations import (
+    BOUND_INTRINSICS,
+    ELEMENTAL_INTRINSICS,
+    SELECTOR_REDUCTIONS,
+    Scopes,
+    calls_function,
+    find_dim_argument,
+)
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
     DERIVED_TYPE,
@@ -110,6 +121,10 @@ from compiler.resident.source_types import (
     TypeBinding,
     read_source_types,
 )
+
+if TYPE_CHECKING:
+    from compiler.frontend.call_bindings import OriginalActualType
+
 
 # The qualified name that stands for all **Outside code**.
 # It calls each routine of the sources that the sources hand it.
@@ -173,6 +188,9 @@ _INTRINSIC_OPERATIONS = frozenset(
 )
 
 
+# The generic spec of a defined assignment.
+_ASSIGNMENT = "assignment(=)"
+
 # Operations whose operands a Routine can receive as Actual arguments.
 OPERATIONS = DEFINED_OPERATIONS | _INTRINSIC_OPERATIONS | {"Assignment_Stmt"}
 
@@ -213,6 +231,105 @@ _LITERAL_CATEGORIES = {
     "Char_Literal_Constant": _Category.CHARACTER,
 }
 
+# Reductions whose result is a scalar where only their mask is given, no DIM:
+# ``any(a > 0)``.
+_REDUCED_RESULTS = {
+    "all": _Category.LOGICAL,
+    "any": _Category.LOGICAL,
+    "count": _Category.NUMERIC,
+    "parity": _Category.LOGICAL,
+}
+
+# Reductions with a scalar result in the absence of DIM.
+_SCALAR_REDUCTIONS = (
+    SELECTOR_REDUCTIONS
+    | frozenset(_REDUCED_RESULTS)
+    | {
+        "iall",
+        "iany",
+        "iparity",
+        "norm2",
+    }
+)
+
+# Elemental functions that can supply an INTEGER dimension or a LOGICAL mask
+# to a reduction.
+_INTEGER_ELEMENTALS = frozenset(
+    {
+        "dshiftl",
+        "dshiftr",
+        "exponent",
+        "iabs",
+        "idim",
+        "idint",
+        "idnint",
+        "ifix",
+        "ishftc",
+        "isign",
+        "leadz",
+        "maskl",
+        "maskr",
+        "max0",
+        "max1",
+        "merge_bits",
+        "min0",
+        "min1",
+        "popcnt",
+        "poppar",
+        "shifta",
+        "shiftl",
+        "shiftr",
+        "trailz",
+    }
+)
+_LOGICAL_ELEMENTALS = frozenset(
+    {
+        "logical",
+        "btest",
+        "bge",
+        "bgt",
+        "ble",
+        "blt",
+        "lge",
+        "lgt",
+        "lle",
+        "llt",
+        "is_iostat_end",
+        "is_iostat_eor",
+    }
+)
+_OPERAND_ELEMENTALS = (
+    ELEMENTAL_INTRINSICS | _INTEGER_ELEMENTALS | _LOGICAL_ELEMENTALS
+)
+
+# Scalar integer functions that can supply DIM irrespective of input rank.
+_INTEGER_INQUIRIES = frozenset(
+    {
+        "bit_size",
+        "command_argument_count",
+        "digits",
+        "maxexponent",
+        "minexponent",
+        "precision",
+        "radix",
+        "range",
+        "selected_char_kind",
+        "selected_int_kind",
+        "selected_real_kind",
+    }
+)
+
+# The MERGE arguments that supply the result type.
+_MERGE_SOURCES = tuple(
+    key for key in INTRINSICS["merge"].keywords if key != "mask"
+)
+
+# TRANSFER uses MOLD for the result type and optionally SIZE for its extent.
+_TRANSFER_KEYWORDS = ("source", "mold", "size")
+
+# Location functions return one index per dimension when DIM is absent.
+_LOCATIONS = frozenset({"findloc", "minloc", "maxloc"})
+
 # The intrinsic functions whose result is a scalar of one category, by
 # their names: ``size(a, 2)`` is a scalar INTEGER.
 _SCALAR_RESULTS = {
@@ -227,14 +344,6 @@ _SCALAR_RESULTS = {
     "same_type_as": _Category.LOGICAL,
     "size": _Category.NUMERIC,
     "storage_size": _Category.NUMERIC,
-}
-
-# Those whose result is a scalar where only their mask is given, no DIM:
-# ``any(a > 0)``.
-_REDUCED_RESULTS = {
-    "all": _Category.LOGICAL,
-    "any": _Category.LOGICAL,
-    "count": _Category.NUMERIC,
 }
 
 # The intrinsic operators, in lower case, by the operands they take.
@@ -481,6 +590,10 @@ class Callee(NamedTuple):
     # The implementation alone cannot tell which keywords are valid.
     unknown_interface: bool = False
 
+    # Both operands of a defined assignment are explicit.
+    # The receiver still determines which generic applies.
+    assignment: AssignmentReceiver | None = None
+
 
 def pair_call_arguments(
     dummies: Sequence[str], actuals: Iterable[Base], target: Callee | None
@@ -682,6 +795,13 @@ def join_callees(found: Iterable[Callees]) -> Callees:
     )
 
 
+def _join_callee_groups[K](
+    groups: Mapping[K, list[Callees]],
+) -> dict[K, Callees]:
+    """Combine the alternatives of each generic spec or declaring scope."""
+    return {key: join_callees(group) for key, group in groups.items()}
+
+
 class SourceRoutines(NamedTuple):
     """
     What a call needs to know of the routines of the sources, each by its
@@ -762,6 +882,13 @@ class SourceRoutines(NamedTuple):
     # ``names.read_generic_specs``): the routines of all its interfaces and
     # generic bindings in the sources.
     operators: Mapping[str, Callees] = {}
+
+    # Assignment interfaces by declaring scope, subject to USE association.
+    assignments: Mapping[int, Callees] = {}
+
+    # Private assignment bindings by declaring scope.
+    # Public ones travel with the object and are listed under None.
+    type_assignments: Mapping[int | None, Callees] = {}
 
     # Whether a polymorphic object may have a type with a FINAL binding that
     # no scope around it shows: one that extends another, or any where a
@@ -857,6 +984,23 @@ def read_source_routines(
     )
 
 
+def _bind_operation(
+    callees: Callees, *, assignment_owner: int | None = None
+) -> Callees:
+    """Pass the operands of an operation by position, even for PASS."""
+    return callees._replace(
+        routines=tuple(
+            Callee(
+                callee.routine,
+                assignment=AssignmentReceiver(assignment_owner, callee.passed)
+                if assignment_owner is not None and callee.passed is not None
+                else None,
+            )
+            for callee in callees.routines
+        )
+    )
+
+
 def _read_derived_types(
     known: SourceRoutines, lookups: Sequence[VisibleNames], unlimited: bool
 ) -> SourceRoutines:
@@ -885,6 +1029,8 @@ def _read_derived_types(
 
     generic: dict[str, set[str]] = {}
     operators: dict[str, list[Callees]] = {}
+    assignments: dict[int, list[Callees]] = {}
+    type_assignments: dict[int | None, list[Callees]] = {}
     pointer_components: set[str] = set()
     pointer_targets: set[str] = set()
     finalizes = False
@@ -893,9 +1039,33 @@ def _read_derived_types(
         for name, listed in each.generics.items():
             for spec in read_generic_specs(name) or {name}:
                 generic.setdefault(spec, set()).update(listed)
+                if spec != _ASSIGNMENT:
+                    continue
+
+                # A child can override a specific binding without repeating
+                # the generic.
+                # Keep the overrides until export matches the receiver.
+                possible = join_callees(
+                    bound[binding]
+                    for child in each.list_family()
+                    for specific in listed
+                    for binding in child.find_bindings(specific)
+                    if not binding.deferred
+                )
+                scope = (
+                    id(each.lookup.list_scopes()[0])
+                    if name in each.private_generics
+                    else None
+                )
+                type_assignments.setdefault(scope, []).append(
+                    _bind_operation(
+                        possible, assignment_owner=id(each.derived.definition)
+                    )
+                )
 
     for lookup in lookups:
-        part = find_part(lookup.list_scopes()[0], "Specification_Part")
+        owner = lookup.list_scopes()[0]
+        part = find_part(owner, "Specification_Part")
         for item in walk(part) if part is not None else ():
             kind = kind_of(item)
             if kind == "Final_Binding":
@@ -916,25 +1086,20 @@ def _read_derived_types(
                 for spec in read_generic_specs(
                     str(require_part(item, "Interface_Stmt"))
                 ):
-                    operators.setdefault(spec, []).append(
-                        join_callees(
-                            _resolve_name(name, lookup, known, specific=True)
-                            for name in list_specific_names(item)
-                        )
+                    targets = join_callees(
+                        _resolve_name(name, lookup, known, specific=True)
+                        for name in list_specific_names(item)
                     )
+                    operators.setdefault(spec, []).append(targets)
+                    if spec == _ASSIGNMENT:
+                        assignments.setdefault(id(owner), []).append(targets)
 
-    bindings = {name: join_callees(found) for name, found in by_name.items()}
+    bindings = _join_callee_groups(by_name)
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
         if read_generic_specs(name):
-            # The operands of an operation go to the routine by position.
-            operators.setdefault(name, []).extend(
-                callees._replace(
-                    routines=tuple(
-                        Callee(callee.routine) for callee in callees.routines
-                    )
-                )
-                for callees in found
+            operators.setdefault(name, []).append(
+                _bind_operation(join_callees(found))
             )
         else:
             bindings[name] = join_callees(
@@ -952,9 +1117,9 @@ def _read_derived_types(
             if binding.owner.extends_unknown()
             for callee in found.routines
         ),
-        operators={
-            spec: join_callees(found) for spec, found in operators.items()
-        },
+        operators=_join_callee_groups(operators),
+        assignments=_join_callee_groups(assignments),
+        type_assignments=_join_callee_groups(type_assignments),
         defines_final=finalizes,
         # A polymorphic object of a type without FINAL may be of an
         # extension with FINAL, or with a component of one.
@@ -1075,8 +1240,10 @@ class Call(NamedTuple):
 
     callees: Callees
 
-    # Its **Actual arguments**: none for an operation, whose operands go to
-    # its routines by position.
+    # Its **Actual arguments**.
+    # An operation starts with none.
+    # Once the export identifies a defined assignment it supplies both
+    # operands by position, including the receiver of a type-bound call.
     actuals: Sequence[Base]
 
     # The object that a type-bound call passes (see ``Callee.passed``).
@@ -1243,13 +1410,20 @@ def read_redefinitions(
     A FINAL binding that no scope shows counts (see
     ``SourceRoutines.finalizes_unseen``).
     """
+    return _read_visible_redefinitions(scopes, blocks).join(
+        Redefinitions(finalizes=routines.finalizes_unseen)
+    )
+
+
+def _read_visible_redefinitions(
+    scopes: Scopes, blocks: Iterable[Base]
+) -> Redefinitions:
+    """Collect generic specs and finalizers visible through enclosing scopes."""
     modules = scopes.names.modules
     redefinitions = modules.read_redefinitions(scopes.routine)
     for block in blocks:
         redefinitions = redefinitions.join(modules.read_redefinitions_in(block))
-    return redefinitions.join(
-        Redefinitions(finalizes=routines.finalizes_unseen)
-    )
+    return redefinitions
 
 
 def resolve_end(scopes: Scopes, routines: SourceRoutines) -> Call:
@@ -1444,6 +1618,44 @@ def list_lifetime_and_io_sites(
             yield node
 
 
+def _resolve_visible_assignments(
+    statement: Base, scopes: Scopes, routines: SourceRoutines
+) -> Callees:
+    """Collect assignment generics in scope, including USE associations."""
+    # A match from an unrelated module cannot rule out intrinsic assignment.
+    visible = scopes.names.look_at(statement)
+    resolver = visible.modules.resolver
+    pending = list(visible.list_scopes())
+    seen: set[int] = set()
+    targets = [routines.type_assignments.get(None, Callees())]
+    targets.extend(
+        routines.type_assignments[id(owner)]
+        for owner in pending
+        if id(owner) in routines.type_assignments
+    )
+    while pending:
+        owner = pending.pop()
+        if id(owner) in seen:
+            continue
+        seen.add(id(owner))
+        if id(owner) in routines.assignments:
+            targets.append(routines.assignments[id(owner)])
+        for item in list_children(find_part(owner, "Specification_Part")):
+            if kind_of(item) != "Use_Stmt":
+                continue
+            used = read_use_statement(item)
+            if used.only and not any(
+                entry.local == _ASSIGNMENT for entry in used.items
+            ):
+                continue
+            module = resolver.find_used(used)
+            if module is not None and resolver.is_exported(
+                used.module, _ASSIGNMENT
+            ):
+                pending.append(module)
+    return join_callees(targets)
+
+
 def list_hidden_calls(
     statement: Base,
     parts: Iterable[Base],
@@ -1490,7 +1702,7 @@ def list_hidden_calls(
         target = get_assignment_target(statement)
         value = get_assignment_value(statement)
         if not _is_intrinsic_assignment(target, value, statement, scopes):
-            operations.append((statement, frozenset({"assignment(=)"})))
+            operations.append((statement, frozenset({_ASSIGNMENT})))
 
     def resolve_operations(specs: Iterable[str]) -> Callees:
         return join_callees(
@@ -1502,7 +1714,9 @@ def list_hidden_calls(
     if operations_only:
         return [
             Call(
-                resolve_operations(applicable),
+                _resolve_visible_assignments(statement, scopes, routines)
+                if _ASSIGNMENT in applicable
+                else resolve_operations(applicable),
                 [],
                 implicit_binding=True,
                 operation=node,
@@ -1666,6 +1880,332 @@ def _read_result_category(
     return None
 
 
+class OperandRank(NamedTuple):
+    """Known rank or a lower bound when some dimensions are uncertain."""
+
+    minimum: int
+    exact: bool = True
+
+    def is_scalar(self) -> bool:
+        return self.exact and self.minimum == 0
+
+
+_UNKNOWN_RANK = OperandRank(0, exact=False)
+
+
+def _infer_subscript_rank(
+    subscripts: Sequence[Base], infer_rank: Callable[[Base], OperandRank]
+) -> OperandRank:
+    """A triplet or vector keeps an axis. A scalar removes it."""
+    count = 0
+    exact = True
+    for part in subscripts:
+        if kind_of(part) == "Subscript_Triplet":
+            count += 1
+            continue
+
+        rank = infer_rank(part)
+        if rank.minimum > 1:
+            return _UNKNOWN_RANK
+        count += rank.minimum
+        exact = exact and rank.exact
+    return OperandRank(count, exact)
+
+
+def _find_rank_argument(
+    actuals: Sequence[Base], dummies: Sequence[str], wanted: str
+) -> Base | None:
+    """Find the argument that determines rank, by position or keyword."""
+    return next(
+        (
+            value
+            for value, key in pair_actuals(dummies, actuals)
+            if key == wanted
+        ),
+        None,
+    )
+
+
+class OperandRanks(NamedTuple):
+    """Infer ranks of assignment operands with the current source bindings."""
+
+    scopes: Scopes
+    find_source_type: Callable[[Base], OriginalActualType | None]
+
+    def infer_elemental_rank(self, arguments: Iterable[Base]) -> OperandRank:
+        """All nonscalar operands of an elemental operation conform."""
+        minimum = 0
+        exact = True
+        for rank in map(self.infer_rank, arguments):
+            if rank.exact and rank.minimum:
+                return rank
+            if not rank.exact:
+                exact = False
+                minimum = max(minimum, rank.minimum)
+        return OperandRank(minimum, exact)
+
+    def _has_intrinsic_operator(self, expression: Base) -> bool:
+        """Rule out a defined operation."""
+        if kind_of(expression) not in _INTRINSIC_OPERATIONS:
+            return False
+        visible = _read_visible_redefinitions(
+            self.scopes, self.scopes.routine.list_blocks_at(expression)
+        )
+        specs = read_generic_specs(f"operator({get_operator(expression)})")
+        return not visible.outside and not specs & visible.specs
+
+    def _find_reduction_argument_category(
+        self, value: Base
+    ) -> _Category | None:
+        """A valid positional DIM or MASK is either INTEGER or LOGICAL."""
+        typed = _read_operand_type(value, value, self.scopes)
+        if typed is not None:
+            return typed.category
+        if self._has_intrinsic_operator(value):
+            operator = get_operator(value).lower()
+            if operator in _ARITHMETIC:
+                return _Category.NUMERIC
+            if operator in _LOGICAL_OPERATORS | _EQUALITY | _ORDERING:
+                return _Category.LOGICAL
+        if kind_of(value) == "Intrinsic_Function_Reference":
+            name = get_reference_name(value)
+            if means_intrinsic(name, value, self.scopes):
+                return self._find_intrinsic_category(
+                    name, list_actual_arguments(value)
+                )
+        actual = self.find_source_type(value)
+        return _categorize(actual.dtype) if actual is not None else None
+
+    def _find_intrinsic_category(
+        self, name: str, actuals: Sequence[Base]
+    ) -> _Category | None:
+        """Distinguish INTEGER and LOGICAL intrinsic results for DIM or MASK."""
+        if name in _REDUCED_RESULTS:
+            return _REDUCED_RESULTS[name]
+        if name in _LOGICAL_ELEMENTALS:
+            return _Category.LOGICAL
+        if name in {"merge", "transfer", "dot_product"}:
+            if name == "merge":
+                keywords = INTRINSICS[name].keywords
+                sources = _MERGE_SOURCES
+            elif name == "transfer":
+                keywords = _TRANSFER_KEYWORDS
+                sources = ("mold",)
+            else:
+                keywords = ("vector_a", "vector_b")
+                sources = keywords
+            for value, key in pair_actuals(keywords, actuals):
+                if key in sources:
+                    category = self._find_reduction_argument_category(
+                        unwrap_parentheses(value)
+                    )
+                    if category is not None:
+                        return category
+            return None
+        if (
+            name in _SCALAR_REDUCTIONS
+            or name in _LOCATIONS
+            or name in _OPERAND_ELEMENTALS
+            or name in _INTEGER_INQUIRIES
+            or name in INTRINSICS
+        ):
+            return _Category.NUMERIC
+        return None
+
+    def _infer_reduction_rank(
+        self,
+        name: str,
+        actuals: Sequence[Base],
+    ) -> OperandRank:
+        """DIM removes one axis. A positional MASK can occupy its place."""
+        position = 2 if name == "findloc" else 1
+        without_dim = OperandRank(int(name in _LOCATIONS))
+        candidate = find_dim_argument(actuals, position)
+        if candidate is None:
+            return without_dim
+
+        source_dummy = "mask" if name in _REDUCED_RESULTS else "array"
+        source = _find_rank_argument(actuals, (source_dummy,), source_dummy)
+        rank = self.infer_rank(source) if source is not None else _UNKNOWN_RANK
+        with_dim = OperandRank(max(0, rank.minimum - 1), rank.exact)
+        if (
+            get_keyword(candidate) is not None
+            or source_dummy == "mask"
+            or name == "norm2"
+        ):
+            return with_dim
+
+        # Only an integer scalar can supply DIM.
+        category = self._find_reduction_argument_category(
+            unwrap_parentheses(candidate)
+        )
+        if category == _Category.LOGICAL:
+            return without_dim
+        if category == _Category.NUMERIC:
+            return with_dim
+        if self.infer_rank(candidate).minimum:
+            return without_dim
+        if without_dim == with_dim:
+            return without_dim
+        return OperandRank(
+            min(without_dim.minimum, with_dim.minimum), exact=False
+        )
+
+    def _infer_reshape_rank(self, value: Base) -> OperandRank:
+        """The size of the SHAPE vector gives the rank of the result."""
+        shape = unwrap_parentheses(value)
+        if kind_of(shape) == "Array_Constructor":
+            axes = list_constructor_values(shape, ignore_conversion=True)
+
+            # Each scalar contributes an extent.
+            # An array may be empty.
+            count = sum(self.infer_rank(axis).is_scalar() for axis in axes)
+            return OperandRank(max(1, count), exact=count == len(axes))
+
+        if (
+            kind_of(shape) == "Intrinsic_Function_Reference"
+            and get_reference_name(shape) == "shape"
+            and means_intrinsic("shape", shape, self.scopes)
+        ):
+            source = _find_rank_argument(
+                list_actual_arguments(shape), ("source", "kind"), "source"
+            )
+            if source is not None:
+                return self.infer_rank(source)
+        return OperandRank(1, exact=False)
+
+    def _infer_selection_rank(self, value: Base) -> OperandRank:
+        """A nonscalar selection determines the rank of the whole path."""
+        path = read_path(value)
+        if path is not None:
+            for place, part in enumerate(list_path_parts(value), start=1):
+                if kind_of(part) != "Part_Ref" or not self.scopes.is_array(
+                    path[:place], value
+                ):
+                    continue
+                rank = _infer_subscript_rank(
+                    list_subscripts(part), self.infer_rank
+                )
+                if rank.minimum:
+                    return rank
+        return _UNKNOWN_RANK
+
+    def infer_rank(self, argument: Base) -> OperandRank:
+        """Infer the rank, or a lower bound when some axes are unknown."""
+        argument = unwrap_parentheses(argument)
+        typed = _read_operand_type(argument, argument, self.scopes)
+        if typed is not None:
+            return OperandRank(typed.rank)
+        kind = kind_of(argument)
+        if kind == "Array_Constructor":
+            return OperandRank(1)
+        if self._has_intrinsic_operator(argument):
+            return self.infer_elemental_rank(list_operands(argument))
+        if kind != "Intrinsic_Function_Reference" or not means_intrinsic(
+            get_reference_name(argument), argument, self.scopes
+        ):
+            actual = self.find_source_type(argument)
+            if actual is not None:
+                return OperandRank(actual.rank)
+            return self._infer_selection_rank(argument)
+
+        name = get_reference_name(argument)
+        actuals = list_actual_arguments(argument)
+        if name in BOUND_INTRINSICS:
+            return OperandRank(int(find_dim_argument(actuals) is None))
+        if name in _LOCATIONS or name in _SCALAR_REDUCTIONS:
+            return self._infer_reduction_rank(name, actuals)
+        if name in {"shape", "pack"}:
+            return OperandRank(1)
+        if name == "transpose":
+            return OperandRank(2)
+        if name == "matmul":
+            ranks = [self.infer_rank(get_actual_value(arg)) for arg in actuals]
+            if any(rank.exact and rank.minimum == 1 for rank in ranks):
+                return OperandRank(1)
+            if all(rank.minimum == 2 for rank in ranks):
+                return OperandRank(2)
+            return OperandRank(1, exact=False)
+        if name == "reshape":
+            shape = _find_rank_argument(actuals, ("source", "shape"), "shape")
+            if shape is not None:
+                return self._infer_reshape_rank(shape)
+            return OperandRank(1, exact=False)
+        if name in {"cshift", "eoshift", "spread", "unpack"}:
+            if name == "unpack":
+                source = _find_rank_argument(
+                    actuals, ("vector", "mask"), "mask"
+                )
+            elif name == "spread":
+                source = _find_rank_argument(actuals, ("source",), "source")
+            else:
+                source = _find_rank_argument(actuals, ("array",), "array")
+            if source is None:
+                return OperandRank(1, exact=False)
+            rank = self.infer_rank(source)
+            if name == "spread":
+                return OperandRank(rank.minimum + 1, rank.exact)
+            return OperandRank(max(1, rank.minimum), rank.exact)
+        if name == "transfer":
+            mold = _UNKNOWN_RANK
+            for value, dummy in pair_actuals(_TRANSFER_KEYWORDS, actuals):
+                if dummy == "size":
+                    return OperandRank(1)
+                if dummy == "mold":
+                    mold = self.infer_rank(value)
+            if mold.minimum:
+                return OperandRank(1)
+            return mold
+        if name in _INTEGER_INQUIRIES:
+            return OperandRank(0)
+        if name in _OPERAND_ELEMENTALS:
+            return self.infer_elemental_rank(
+                get_actual_value(item) for item in actuals
+            )
+        return (
+            OperandRank(0)
+            if self.scopes.is_scalar(argument, argument)
+            else _UNKNOWN_RANK
+        )
+
+    def excludes_scalar_object(self, operand: Base) -> bool:
+        """Tell whether the value cannot be a scalar of derived type."""
+        value = unwrap_parentheses(operand)
+        if kind_of(
+            value
+        ) == "Array_Constructor" or self._has_intrinsic_operator(value):
+            return True
+        if _read_operand_type(value, value, self.scopes) is not None:
+            return True
+        if read_path(value) is not None:
+            return bool(self.infer_rank(value).minimum)
+        if kind_of(value) != "Intrinsic_Function_Reference":
+            return False
+
+        name = str(get_designator(value)).lower()
+        if name not in INTRINSIC_FUNCTIONS or not means_intrinsic(
+            name, value, self.scopes
+        ):
+            return False
+
+        # Of the parser's intrinsics, only MERGE, TRANSFER and NULL can
+        # produce a scalar of derived type.
+        if name == "merge":
+            return any(
+                self.infer_rank(argument).minimum
+                or (
+                    dummy in _MERGE_SOURCES
+                    and self.excludes_scalar_object(argument)
+                )
+                for argument, dummy in pair_actuals(
+                    INTRINSICS[name].keywords, list_actual_arguments(value)
+                )
+            )
+        if name == "transfer":
+            return bool(self.infer_rank(value).minimum)
+        return name != "null"
+
+
 def _read_operand_type(
     operand: Base, at: Base, scopes: Scopes
 ) -> _OperandType | None:
@@ -1736,8 +2276,11 @@ def _read_intrinsic_result(
     """
     name = str(get_designator(reference)).lower()
     category = _SCALAR_RESULTS.get(name)
-    if category is None and len(list_actual_arguments(reference)) == 1:
-        category = _REDUCED_RESULTS.get(name)
+    if (
+        name in _REDUCED_RESULTS
+        and find_dim_argument(list_actual_arguments(reference)) is None
+    ):
+        category = _REDUCED_RESULTS[name]
     if category is None or not means_intrinsic(name, at, scopes):
         return None
     return _OperandType(category, 0)
@@ -1785,17 +2328,12 @@ def _read_selected_rank(
     if len(parts) != rank:
         return None
 
-    selected = 0
-    for part in parts:
-        if kind_of(part) == "Subscript_Triplet":
-            selected += 1
-            continue
-
+    def infer_rank(part: Base) -> OperandRank:
         found = _read_operand_type(part, at, scopes)
-        if found is None or found.rank > 1:
-            return None
-        selected += found.rank
-    return selected
+        return OperandRank(found.rank) if found is not None else _UNKNOWN_RANK
+
+    selected = _infer_subscript_rank(parts, infer_rank)
+    return selected.minimum if selected.exact else None
 
 
 def _categorize(type_spec: str) -> _Category | None:

@@ -4,7 +4,7 @@ for.
 """
 
 from operator import itemgetter
-from textwrap import dedent
+from textwrap import dedent, indent
 from typing import NamedTuple
 
 import pytest
@@ -799,3 +799,270 @@ def test_equal_reductions_in_one_expression_stay():
         write_column_loop("a(1, j) = sum(b(:, j)) + sum(b(:, j))")
     )
     assert lower_section_operations(source, ["work::step"]) == (source, [])
+
+
+def write_column_source(statement, *, imports=""):
+    """Write a loop over the columns of two integer arrays."""
+    return dedent("""\
+        module columns
+        implicit none
+        contains
+        subroutine step(a, b, n)
+        {imports}  integer, intent(in) :: n, b(n,n)
+          integer, intent(inout) :: a(n,n)
+          integer :: i, j
+          do j = 1, n
+        {body}
+          end do
+        end subroutine
+        end module
+        """).format(
+        imports=indent(imports, "  "), body=indent(statement, "    ")
+    )
+
+
+COLUMN_PRODUCT = "a(1:n, j) = b(1:n, j) * sum(b(:, j))"
+
+
+def prepare_column_entry(tmp_path, source):
+    """Prepare a column loop and check that it becomes one Entry."""
+    prepared, _ = prepare_sources(
+        tmp_path, {"columns.f90": source}, ("columns::step",)
+    )
+    assert prepared["selection"]["entries"] == 1
+    assert prepared["selection"]["rejected"] == []
+    return prepared
+
+
+def compare_columns(tmp_path, source, rewritten):
+    """Compare every element of the three columns before and after lowering."""
+    before, after = run_before_and_after(
+        tmp_path,
+        source,
+        RESIDENT / "section_operations/columns_main.f90",
+        rewritten,
+    )
+    assert after == before
+    return list(map(int, after))
+
+
+@pytest.mark.parametrize(
+    ("statement", "loops", "first_column"),
+    [
+        (COLUMN_PRODUCT, ["sum", "assignment"], [36, 27, 18]),
+        ("if (j > 1) " + COLUMN_PRODUCT, ["sum", "assignment"], [1, 2, 3]),
+        (
+            "a(1:n, j) = b(1:n, j) * sum(a(:, j))",
+            ["sum", "assignment"],
+            [-24, -18, -12],
+        ),
+        (
+            COLUMN_PRODUCT + " + count(b(:, j) > 0)",
+            ["sum", "count", "assignment"],
+            [36, 27, 18],
+        ),
+        (
+            "a(:, j) = b(1:n, j) * sum(b(:, j))",
+            ["sum", "assignment"],
+            [36, 27, 18],
+        ),
+        ("a(1:n, j) = sum(b(:, j))", ["sum", "assignment"], [-9, -9, -9]),
+        (
+            "a(1:n, j) = b(1:n, max(1, count(b(:, j) > 0)))",
+            ["count", "assignment"],
+            [-4, -3, -2],
+        ),
+    ],
+)
+def test_section_assignment_with_reduction_becomes_one_entry(
+    tmp_path, statement, loops, first_column
+):
+    source = write_column_source(statement)
+    prepared = prepare_column_entry(tmp_path, source)
+    assert prepared["section_operations"] == [
+        {
+            "source": str(tmp_path / "columns.f90"),
+            "routine": "columns::step",
+            "line": 9,
+            "loops": loops,
+        }
+    ]
+
+    text, _ = lower_section_operations(source, ["columns::step"])
+    assert compare_columns(tmp_path, source, text)[:3] == first_column
+
+
+@pytest.mark.parametrize(
+    ("statement", "reason"),
+    [
+        (
+            "a(1:n-1, j) = b(merge(1, 2, sum(a(1:2, j)) > 0):n-1, j) + sum(b(:, j))",
+            "it reads a in a subscript while assigning to it",
+        ),
+        (
+            "a(a(1, j):n, j) = b(:, j) + sum(a(:, j))",
+            "it reads a in a subscript while assigning to it",
+        ),
+        (
+            "a(sum(a(1:2, j)):n, j) = b(:, j) + sum(b(:, j))",
+            "it reads a in a subscript while assigning to it",
+        ),
+        (
+            "a(2:n, j) = sum(b(:, j)) + a(1:n-1, j)",
+            "it reads other elements of a than it assigns",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + b(1:missing(), j)",
+            "missing is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + 1_fort_aop1",
+            "fort_aop1 is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = b(1:n+0_missing, j) * sum(b(:, j))",
+            "missing is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + b(1:missing, j)",
+            "missing is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = b(max(1, min(n, b(:, j) + sum(b(:, j)))), j)",
+            "an array is used as a subscript: MAX(1, MIN(n, b(:, j) + SUM(b(:, j))))",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + missing",
+            "missing is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + FORT_aop1",
+            "fort_aop1 is not declared in the project's sources with all its attributes",
+        ),
+        (
+            dedent("""\
+                a(1:n, j) = sum(b(:, j)) + fort_&
+                &aoP1"""),
+            "fort_aop1 is not declared in the project's sources with all its attributes",
+        ),
+    ],
+)
+def test_rejected_section_keeps_reduction_and_names_source(statement, reason):
+    source = write_column_source(statement)
+    text, records = lower_section_operations(source, ["columns::step"])
+    assert records == [
+        {"routine": "columns::step", "line": 9, "reason": reason}
+    ]
+    assert text == source
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "a(:, j) = b(:, j) * sum(b(:, j))",
+        "a(1, j) = b(1, j) * sum(b(1:n, j))",
+        dedent("""\
+            i = sum(b(:, j))
+            a(1:n, j) = b(1:n, j) * i"""),
+    ],
+)
+def test_column_reduction_without_combined_loops_keeps_entry(
+    tmp_path, statement
+):
+    prepare_column_entry(tmp_path, write_column_source(statement))
+
+
+def check_column_reduction(tmp_path, source, line, module=""):
+    """Check that the assignment gets both loops and prints the same columns."""
+    text, records = lower_section_operations(
+        source, ["columns::step"], [module] if module else []
+    )
+    assert records == [
+        {
+            "routine": "columns::step",
+            "line": line,
+            "loops": ["sum", "assignment"],
+        }
+    ]
+    compare_columns(tmp_path, module + source, module + text)
+
+
+def test_column_reduction_preserves_names_from_module(tmp_path):
+    # Even a 63-character name must leave room for short loop counters.
+    long_name = "fort_aop" + "9" * 55
+    source = write_column_source(
+        f"a(1:n, j) = sum(b(:, j)) + fort_aop1_1 + fort_aop3_1 + {long_name}"
+    ).replace(
+        "contains",
+        dedent(f"""\
+            integer :: FORT_aop1_1 = 2, FORT_aop3_1 = 5, {long_name} = 0
+            contains"""),
+    )
+    check_column_reduction(tmp_path, source, line=10)
+
+
+def test_column_reduction_preserves_kind_from_host(tmp_path):
+    source = dedent(f"""\
+        module columns
+        implicit none
+        integer, parameter :: fort_aop1_1 = 4
+        integer(fort_aop1_1), allocatable :: b(:,:)
+        contains
+        subroutine step(a, values, n)
+          integer, intent(in) :: n, values(n,n)
+          integer, intent(inout) :: a(n,n)
+          integer :: j
+          b = values
+          do j = 1, n
+            {COLUMN_PRODUCT}
+          end do
+        end subroutine
+        end module
+        """)
+    check_column_reduction(tmp_path, source, line=12)
+
+
+def test_column_reduction_preserves_names_imported_from_another_file(tmp_path):
+    kinds = dedent("""\
+        module kinds
+          integer, parameter :: fort_aop1 = 4, fort_aop3_1 = 7
+        end module
+        """)
+    source = write_column_source(
+        COLUMN_PRODUCT + " + 1_fort_aop1", imports="use kinds\n"
+    )
+    check_column_reduction(tmp_path, source, line=10, module=kinds)
+
+
+def test_column_reduction_preserves_block_imports(tmp_path):
+    kinds = dedent("""\
+        module kinds
+          integer, parameter :: fort_aop1 = 4
+        end module
+        """)
+    source = write_column_source(
+        dedent(f"""\
+        block
+          use kinds
+          {COLUMN_PRODUCT}
+        end block""")
+    )
+    check_column_reduction(tmp_path, source, line=11, module=kinds)
+
+
+def test_column_reduction_preserves_intrinsic_kind(tmp_path):
+    source = write_column_source(
+        COLUMN_PRODUCT + " + 1.0_fort_aop1",
+        imports="use iso_fortran_env, only: fort_aop1 => real32\n",
+    )
+    check_column_reduction(tmp_path, source, line=10)
+
+
+@pytest.mark.parametrize("bound", ["size(b, dim=1)", "size(dim, 1)"])
+def test_column_bound_inquiry_reads_no_element(tmp_path, bound):
+    source = (
+        write_column_source(f"dim(1:{bound}, j) = sum(b(:, j))")
+        .replace("step(a,", "step(dim,")
+        .replace(":: a(n,n)", ":: dim(n,n)")
+    )
+    check_column_reduction(tmp_path, source, line=9)

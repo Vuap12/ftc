@@ -1931,7 +1931,7 @@ def write_host_access_block(
 
     Arrays that are only read are brought up to date and stay on the device;
     arrays that may change are taken by the host before the statements; a
-    deallocated array is released first (see ``_write_precise_block``). The
+    guaranteed replacement can release the old allocation first. The
     block asks the domain which of the arrays it holds when the statements
     run, so an array that is empty, or that no entry has used yet, costs
     nothing. ``@ORIGINAL@`` marks the statements.
@@ -1986,6 +1986,26 @@ def write_host_access_block(
         & set(code["condition_names"])
         else None
     )
+
+    # A release before a loop or a condition can discard values the host
+    # still needs.
+    # ALLOCATED(a) guarantees replacement for a alone in DEALLOCATE(a,b).
+    if inner is None and code.get("kind") not in {
+        "Deallocate_Stmt",
+        "Call_Stmt",
+        "Assignment_Stmt",
+    }:
+        tested = (
+            code.get("allocation_test")
+            if code.get("kind") == "If_Stmt"
+            else None
+        )
+        arrays = [
+            {**item, "access": "write"}
+            if item["access"] == "release" and item["resource"] != tested
+            else item
+            for item in arrays
+        ]
     margin = "      " if inner is not None else "    "
 
     # A loop that has no iteration needs nothing.
@@ -2141,6 +2161,7 @@ def _merge_on_shared_lines(
             "condition",
             "action",
             "condition_names",
+            "allocation_test",
             "targets",
             "runs",
             "arrays",

@@ -67,6 +67,8 @@ __all__ = [
     "find_source_scope",
     "holds_unlisted_array",
     "list_array_components",
+    "list_type_hierarchy",
+    "may_call_component_assignment",
     "register_associates",
     "register_types",
     "resolve_binding",
@@ -218,21 +220,51 @@ def register_types(scope: Scope, spec: Base | None) -> None:
     scope.component_types = schemas
 
 
+class ComponentDeclaration(NamedTuple):
+    """The declaring type and component, or the selected parent type alone."""
+
+    schema: ComponentSchema
+    component: Component | None
+
+    def read_dtype(self) -> str:
+        """The selected type as a lower-case declaration."""
+        if self.component is None:
+            return f"type({self.schema.name})"
+        return str(self.component.dtype).lower()
+
+
 def find_declaring_schema(
     schema: ComponentSchema,
     member: str,
     resolve: Callable[[Scope, str], ComponentSchema | None],
-) -> tuple[ComponentSchema, Component] | None:
+) -> ComponentDeclaration | None:
     """
     Find the type that declares a component of a type, and the declaration.
 
     It is ``schema`` itself or one it extends: for ``type, extends(base) :: t``
     and a component that only ``base`` declares, it is ``base``.
 
+    For an explicit parent component like ``ext%base``, return just the
+    selected type: there is no separate component declaration.
+
     ``resolve`` gives the type a name means in a scope. Returns None where no
     type of the line declares the component, or where one of them is not known
     whole.
     """
+    for current in list_type_hierarchy(schema, resolve):
+        if member in current.members:
+            return ComponentDeclaration(current, current.members[member])
+        if current.parent == member:
+            parent = resolve(current.scope, member)
+            return ComponentDeclaration(parent, None) if parent else None
+    return None
+
+
+def list_type_hierarchy(
+    schema: ComponentSchema,
+    resolve: Callable[[Scope, str], ComponentSchema | None],
+) -> Iterator[ComponentSchema]:
+    """Visit a type followed by each of its ancestors."""
     seen: set[int] = set()
     current: ComponentSchema | None = schema
     while (
@@ -241,13 +273,10 @@ def find_declaring_schema(
         and id(current.node) not in seen
     ):
         seen.add(id(current.node))
-        if member in current.members:
-            return current, current.members[member]
-
+        yield current
         current = (
             resolve(current.scope, current.parent) if current.parent else None
         )
-    return None
 
 
 def _read_derived_name(keyword: str, dtype: Base | str) -> str | None:
@@ -267,6 +296,43 @@ def _read_typename(dtype: Base | str) -> str | None:
 
 def _read_classname(dtype: Base | str) -> str | None:
     return _read_derived_name("class", dtype)
+
+
+def may_call_component_assignment(
+    analysis: SourceEffects, schema: ComponentSchema
+) -> bool:
+    """Check for assignment bindings of components within a whole object."""
+    owners = analysis.assignment_owners
+    if not owners:
+        return False
+
+    resolve = analysis.derived_types.resolve
+    pending = list(list_type_hierarchy(schema, resolve))
+
+    # Intrinsic assignment also assigns the implicit parent component.
+    if any(
+        parent is not schema and id(parent.node) in owners for parent in pending
+    ):
+        return True
+
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current.node) in seen:
+            continue
+        seen.add(id(current.node))
+        for component in current.members.values():
+            name = _read_typename(component.dtype)
+            if name is None or "pointer" in component.flags:
+                continue
+            nested = resolve(current.scope, name)
+            if nested is None:
+                return True
+            for ancestor in list_type_hierarchy(nested, resolve):
+                if id(ancestor.node) in owners:
+                    return True
+                pending.append(ancestor)
+    return False
 
 
 def list_array_components(
@@ -307,15 +373,12 @@ def list_array_components(
             if typename
             else None
         )
-        seen: set[int] = set()
-        while (
-            schema is not None
-            and not schema.reason
-            and id(schema.node) not in seen
-            and depth < _NESTED_OBJECTS
+        if schema is None or depth >= _NESTED_OBJECTS:
+            return
+        for current in list_type_hierarchy(
+            schema, analysis.derived_types.resolve
         ):
-            seen.add(id(schema.node))
-            for member in schema.members:
+            for member in current.members:
                 try:
                     binding, inner = _bind_field(
                         analysis,
@@ -334,12 +397,6 @@ def list_array_components(
                     found.append(binding)
                 elif not binding.rank and _read_typename(binding.dtype):
                     visit(binding, inner, binding.name, depth + 1)
-
-            schema = (
-                analysis.derived_types.resolve(schema.scope, schema.parent)
-                if schema.parent
-                else None
-            )
 
     if not owner.rank and not owner.attributes & {
         "pointer",
@@ -413,7 +470,7 @@ def holds_unlisted_array(
 
 def _find_declaration(
     analysis: SourceEffects, scope: Scope, typename: str | None, member: str
-) -> tuple[ComponentSchema, Component] | None:
+) -> ComponentDeclaration | None:
     """
     Find the type that declares a component of the type that ``typename`` means
     in ``scope``, and the declaration.
@@ -423,11 +480,9 @@ def _find_declaration(
     schema = (
         analysis.derived_types.resolve(scope, typename) if typename else None
     )
-    return (
-        find_declaring_schema(schema, member, analysis.derived_types.resolve)
-        if schema is not None
-        else None
-    )
+    if schema is None:
+        return None
+    return find_declaring_schema(schema, member, analysis.derived_types.resolve)
 
 
 def find_declaring_type(
@@ -443,7 +498,7 @@ def find_declaring_type(
     found = _find_declaration(
         analysis, scope, _read_typename(dtype) or _read_classname(dtype), member
     )
-    return found[0].name if found is not None else None
+    return found.schema.name if found is not None else None
 
 
 def find_member(
@@ -466,12 +521,12 @@ def find_member(
     if found is None:
         return None
 
-    schema, component = found
+    component = found.component
     return Member(
-        str(component.dtype).lower(),
-        component.flags,
-        len(component.axes),
-        schema.scope,
+        found.read_dtype(),
+        component.flags if component else frozenset(),
+        len(component.axes) if component else 0,
+        found.schema.scope,
     )
 
 
@@ -533,7 +588,19 @@ def _bind_field(
             "source component declaration is unavailable: " + member
         )
 
-    schema, component = found
+    if found.component is None:
+        # A parent component narrows the declared type without changing
+        # storage: ext%base%c and ext%c have the same resource.
+        binding = replace(
+            parent,
+            name=str(node).lower(),
+            dtype=found.read_dtype(),
+            declaring_scope=found.schema.scope,
+        )
+        binding.component_object = getattr(parent, "component_object", parent)
+        return binding, found.schema.scope
+
+    schema, component = found.schema, found.component
     flags = component.flags
     if schema.hides(component, consumer_scope):
         raise CompilationError(
@@ -574,6 +641,7 @@ def _bind_field(
         tuple(lowers),
         tuple(axis.items[0] for axis in axes),
         axes,
+        declaring_scope=schema.scope,
     )
     binding.component_object = getattr(parent, "component_object", parent)
     return binding, schema.scope
@@ -716,10 +784,10 @@ def _bind_list(
         _read_typename(table.dtype),
         member,
     )
-    if found is None:
+    if found is None or found.component is None:
         raise unsupported
 
-    schema, component = found
+    schema, component = found.schema, found.component
     flags, axes = component.flags, component.axes
     if (
         len(axes) != 1
