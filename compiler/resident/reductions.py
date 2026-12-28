@@ -4664,11 +4664,11 @@ class _RoutineReductions:
         self.records: list[ReductionRecord] = []
         self.last_line = read_line_span(routine.scope.node.content[-1])[1]
         self.runs = [
-            [self._analyse(candidate) for candidate in run]
+            [self.analyse(candidate) for candidate in run]
             for run in routine.list_runs()
         ]
 
-    def _analyse(self, candidate: _Candidate) -> _Analysed:
+    def analyse(self, candidate: _Candidate) -> _Analysed:
         # What is said of the loops that choose an array is said of the nest
         # over each array.
         outer = candidate.nest
@@ -4994,6 +4994,9 @@ class _Division(NamedTuple):
     # Which nest runs first: with ``READS_FIRST``, that of the accumulations.
     order: _Order
 
+    # Whether the nest has IFs.
+    masked: bool
+
 
 def _divide_accumulations(
     nest: Base,
@@ -5010,8 +5013,6 @@ def _divide_accumulations(
 
     None where the nest:
     - is not a chain of counted loops around assignments and IFs;
-    - has IFs and only assignments that the accumulations take: it needs no
-      split;
     - accumulates none of the scalars, or does nothing else;
     - names one of them in another way than in its accumulation;
     - has a construct name or a label that both nests would hold;
@@ -5087,10 +5088,6 @@ def _divide_accumulations(
             break
         kept += [statement for group in added for statement in group]
 
-    # The rewrite of a nest that only accumulates takes IFs too.
-    if split.conditions and len(kept) == len(statements):
-        return None
-
     order = split.find_order(taken, calls)
     other_ids = {id(item) for item in others}
     if (
@@ -5110,6 +5107,7 @@ def _divide_accumulations(
         taken,
         sorted(accumulating),
         order,
+        bool(split.conditions),
     )
 
 
@@ -5194,7 +5192,8 @@ def _split_accumulations(
     other statements write them (``_SplitBody.find_order``), as in the example
     at the top of the module. Each nest keeps the IFs around its statements.
 
-    See ``_divide_accumulations`` for the nests split; ``sources`` are the texts
+    See ``_divide_accumulations`` for the nests split. A nest with IFs that the
+    rewrite takes whole stays whole. ``sources`` are the texts
     of the project's other sources, for what the names of a module stand for.
     Returns the new text and a record for each nest split.
     """
@@ -5208,6 +5207,7 @@ def _split_accumulations(
         rewrite, sources, split_sources=split_sources
     ):
         calls = split_sources.read_calls(routine)
+        reductions = _RoutineReductions(routine)
         for run in routine.list_runs():
             for candidate in run:
                 if candidate.stated is None:
@@ -5218,7 +5218,12 @@ def _split_accumulations(
                     candidate.operators,
                     calls,
                 )
-                if division is None:
+                # The rewrite may take a masked nest whole, with a flag that no
+                # clause names: ``if (y(i) > 6) found = .true.``.
+                if division is None or (
+                    division.masked
+                    and isinstance(reductions.analyse(candidate).info, _Nest)
+                ):
                     continue
 
                 rewrite.edits.append(
