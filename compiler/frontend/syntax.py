@@ -1726,6 +1726,16 @@ def require_header(node: Base) -> Base:
     return header
 
 
+def get_end_name(unit: Base) -> str | None:
+    """
+    Get the name that the END of a program unit gives, as it is written.
+
+    It is ``Flow`` for ``end module Flow``, and None for a bare ``end``.
+    """
+    name = unit.content[-1].items[1]
+    return None if name is None else str(name)
+
+
 def get_routine_name(statement: Base, *, lower: bool = True) -> str:
     """
     Get a routine's name from the statement that opens its body.

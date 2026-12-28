@@ -26,6 +26,7 @@ from compiler.frontend.openmp import (
     skip_comments,
 )
 from compiler.frontend.syntax import (
+    get_end_name,
     get_item_span,
     parse_alone,
     parse_fortran,
@@ -356,19 +357,24 @@ def _name_main_program(
     follow it.
 
     A program stays as it is where whole units may stand in those lines or in
-    a file that it begins by including: they would end before the program.
+    a file that it begins by including: they would end before the program. So
+    does one whose END gives a name, which the new one could not agree with,
+    and one of an END alone: an included file may hold the program up to its
+    CONTAINS, and the routines before the END are then internal.
     """
-    # No name could agree with one that END gives.
     # Most units end with a name, so few sources are parsed.
     if _NAMELESS_END.search(text) is None:
         return text
 
     program = find_unnamed_program(text)
-    if program is None:
+    if program is None or get_end_name(program) is not None:
         return text
 
     lines = text.splitlines(keepends=True)
     statement = place = read_line_span(program)[0]
+    if statement == get_item_span(program.content[-1])[0]:
+        return text
+
     for line in range(statement - 1, 0, -1):
         code = lines[line - 1].strip()
         if code.startswith("!"):

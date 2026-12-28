@@ -222,6 +222,13 @@ def test_program_after_possible_units_stays_unnamed(tmp_path, opening):
     assert _configure_texts(tmp_path, text)[0] == [text]
 
 
+@pytest.mark.parametrize("ending", ["end program p", "end"])
+def test_program_that_included_file_may_begin_stays_unnamed(tmp_path, ending):
+    # The file may hold the PROGRAM statement, and go on to CONTAINS.
+    text = f"include 'start.inc'\nsubroutine report\nend\n{ending}\n"
+    assert _configure_texts(tmp_path, text)[0] == [text]
+
+
 @pytest.mark.parametrize(
     "ending",
     [
