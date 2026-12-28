@@ -265,8 +265,6 @@ The images include GNU Fortran, C++, CGAL, FFTW, OpenBLAS, LAPACK, OpenSSL and t
 `--arch auto` checks the allocated device. An incompatible target fails before the build.
 Confirm execution from the launch trace.
 
-- **Images built from an older checkout** must be rebuilt. They lack OpenSSL, which every `--elmm`
-  description needs, and CGAL, which `cut-cells` needs.
 - Under Slurm use `GPU_DEVICES=GPU-UUID` for Docker or Podman. Scheduler ordinals can select the
   wrong physical device. Podman needs NVIDIA CDI. Apptainer and native runs respect CUDA visibility.
 - `WORKSPACE_ROOT` and `COMPILER_ROOT` mount read-only source overrides.
