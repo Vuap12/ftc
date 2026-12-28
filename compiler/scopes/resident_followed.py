@@ -906,12 +906,7 @@ def build_host_routine_records(
 
         # No actual argument gives the caller a handle for data that
         # an internal Routine reaches through host association.
-        host_scope = routine.scope.parent
-        if (
-            uses.touches_assumed_rank
-            and host_scope is not None
-            and host_scope.has_assumed_rank()
-        ):
+        if uses.captures_assumed_rank:
             records[name]["captures_assumed_rank"] = True
         return records[name]
 

@@ -581,17 +581,17 @@ class _RoutineScan:
         # A guard or loop bound may itself need the latest device values.
         # Keep even inquiries in their original scope, where a rank
         # associate may have the same name as a runtime import.
-        touches_assumed_rank = uses.touches_assumed_rank or any(
+        needs_rank_publication = uses.needs_rank_publication or any(
             record.get("captures_assumed_rank") for record in records
         )
         found: HostCode = {
             "arrays": list_touched_arrays(uses),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
             **build_statement_form(
-                nodes, conditional_access=not touches_assumed_rank
+                nodes, conditional_access=not needs_rank_publication
             ),
         }
-        if not touches_assumed_rank and (
+        if not needs_rank_publication and (
             runs := self._write_runs_condition(nodes)
         ):
             found["runs"] = runs
@@ -602,8 +602,19 @@ class _RoutineScan:
             found["through"] = through.fields
         if inside:
             found["inside"] = inside
-        if REENTRANT in uses.calls or any(
-            record["reentrant"] for record in records
+        # A standalone CALL can launch an Entry and publish at the next
+        # host statement.
+        # An unsplit loop may read the result in the same span, before
+        # another publication is possible.
+        may_read_after_launch = (
+            needs_rank_publication
+            and not (len(nodes) == 1 and kind_of(nodes[0]) == "Call_Stmt")
+            and any(name in self.launching for name in uses.calls)
+        )
+        if (
+            may_read_after_launch
+            or REENTRANT in uses.calls
+            or any(record["reentrant"] for record in records)
         ):
             found["reentrant"] = True
 
@@ -611,7 +622,7 @@ class _RoutineScan:
         # Publish before host access here, where the array cannot be
         # requested by rank, even if the caller took it before the call.
         if (
-            touches_assumed_rank
+            needs_rank_publication
             or OPAQUE in uses.calls
             or through.changed
             or any(record["opaque"] for record in records)

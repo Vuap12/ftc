@@ -32,11 +32,11 @@ from compiler.frontend.changed_references import (
 from compiler.frontend.component_bindings import (
     ComponentAccess,
     Member,
+    find_assumed_rank_scope,
     find_declaring_type,
     find_member,
     find_source_scope,
     holds_unlisted_array,
-    is_assumed_rank_name,
     list_array_components,
 )
 from compiler.frontend.resolver import Unknown
@@ -331,7 +331,10 @@ class ArrayUses(NamedTuple):
 
     # Whether assumed-rank access needs publication because the host
     # cannot name the array in a runtime block.
-    touches_assumed_rank: bool = False
+    needs_rank_publication: bool = False
+
+    # A reference to an assumed-rank Dummy of the enclosing Routine.
+    captures_assumed_rank: bool = False
 
 
 class _ArrayUses:
@@ -348,7 +351,8 @@ class _ArrayUses:
         self.written: set[str] = set()
         self.released: set[str] = set()
         self.changed: set[int] = set()
-        self.touches_assumed_rank = False
+        self.needs_rank_publication = False
+        self.captures_assumed_rank = False
         self.passes_to_assumed_rank_dummy = False
 
         # The names that are whole arrays handed to a routine, by identity.
@@ -1055,13 +1059,17 @@ class _ArrayUses:
                     "c_loc",
                     "c_size_t",
                 } or identifier.startswith(GENERATED):
-                    self.touches_assumed_rank = True
+                    self.needs_rank_publication = True
 
-            if has_assumed_rank and is_assumed_rank_name(
-                self.analysis, scope, name, self.others
-            ):
-                self.touches_assumed_rank = True
-                continue
+            if has_assumed_rank:
+                owner = find_assumed_rank_scope(
+                    self.analysis, scope, name, self.others
+                )
+                if owner is not None:
+                    self.needs_rank_publication = True
+                    if owner is self.routine.scope.parent:
+                        self.captures_assumed_rank = True
+                    continue
 
             binding = (
                 self.find_binding(name) if id(name) not in self.others else None
@@ -1132,7 +1140,8 @@ class _ArrayUses:
         )
         return ArrayUses(
             arrays=self.arrays,
-            touches_assumed_rank=self.touches_assumed_rank,
+            needs_rank_publication=self.needs_rank_publication,
+            captures_assumed_rank=self.captures_assumed_rank,
             calls=self.calls | ({OPAQUE} if unknown else set()),
             elsewhere=self.elsewhere,
             written=self.written & named,

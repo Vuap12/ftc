@@ -18,6 +18,8 @@ from compiler.resident.routines import (
     read_declarations,
 )
 from compiler.scopes.regions import check_assumed_rank
+from compiler.scopes.resident_facts import ExportFacts
+from compiler.scopes.resident_followed import build_host_routine_records
 from compiler.tests.frontend_support import write_module
 from compiler.tests.pairwise_support import PairwiseCases
 from compiler.tests.resident_application_support import (
@@ -797,6 +799,9 @@ ASSUMED_RANK = RESIDENT / "assumed_rank"
 BETWEEN_ENTRIES = RankCall(
     "m.f90", "main.f90", ("m::fill", "m::update"), launches=2
 )
+LOOP_CALL = RankCall(
+    "loop.f90", "loop_caller.f90", ("m::fill", "m::triple"), launches=1
+)
 FORWARD = RankCall(
     "forward.f90",
     "caller.f90",
@@ -912,6 +917,49 @@ def test_rank_associate_published_before_control_expression(
     assert "maxval(v)" not in before
 
 
+@pytest.mark.parametrize(
+    ("dummy", "argument", "captures"),
+    [("a", "a", False), ("resident", "resident", False), ("a", "x", True)],
+)
+def test_only_reference_to_host_dummy_counts_as_capture(
+    tmp_path, dummy, argument, captures
+):
+    path = write_module(
+        tmp_path,
+        dedent(f"""\
+        subroutine outer(x, values)
+          real :: x(..), values(:)
+          call inner(values)
+        contains
+          subroutine inner({dummy})
+            real :: {dummy}(:)
+            call update({argument})
+          end subroutine
+        end subroutine
+        subroutine update(y)
+          real :: y(..)
+        end subroutine
+        """),
+    )
+    scan, _ = build_host_routine_records(
+        ExportFacts(SourceEffects([path])), ["example::outer"]
+    )
+    record = scan("example::outer::inner")
+    assert record is not None
+    assert record.get("captures_assumed_rank", False) is captures
+
+
+def test_rank_loop_that_launches_entry_and_reads_result_leaves_epoch(tmp_path):
+    prepared, texts = prepare_sources(
+        tmp_path, (ASSUMED_RANK / LOOP_CALL.module,), LOOP_CALL.routines
+    )
+    assert prepared["selection"]["entries"] == 1
+    (rejected,) = prepared["selection"]["rejected"]
+    assert rejected["leave"]
+    before, _ = texts[LOOP_CALL.module].lower().split("do i = 1, size(v)")
+    assert "call resident%end_epoch()" in before
+
+
 def test_rank_associate_recovers_values_written_by_entry(tmp_path):
     prepared, _ = prepare_sources(
         tmp_path,
@@ -924,7 +972,7 @@ def test_rank_associate_recovers_values_written_by_entry(tmp_path):
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("case", [BETWEEN_ENTRIES, FORWARD])
+@pytest.mark.parametrize("case", [BETWEEN_ENTRIES, FORWARD, LOOP_CALL])
 def test_assumed_rank_calls_see_device_values(tmp_path, resident_builder, case):
     device, native = build_and_run(
         tmp_path,

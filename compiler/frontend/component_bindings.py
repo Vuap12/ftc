@@ -58,13 +58,13 @@ __all__ = [
     "ComponentSchema",
     "Member",
     "find_assumed_rank_reference",
+    "find_assumed_rank_scope",
     "find_component_access",
     "find_declaring_schema",
     "find_declaring_type",
     "find_member",
     "find_references",
     "find_source_scope",
-    "is_assumed_rank_name",
     "holds_unlisted_array",
     "list_array_components",
     "register_associates",
@@ -1118,18 +1118,18 @@ def find_source_scope(
     return registered if registered is not None else default
 
 
-def is_assumed_rank_name(
+def find_assumed_rank_scope(
     analysis: SourceEffects,
     scope: Scope,
     name: Base,
     non_variable_ids: set[int],
-) -> bool:
-    """Tell whether a reference names assumed-rank data in its own scope."""
+) -> Scope | None:
+    """Find the scope declaring an assumed-rank Dummy or its associate."""
     if not is_variable_name(name, non_variable_ids):
-        return False
+        return None
 
     local = find_source_scope(analysis, name, scope)
-    return analysis.assumed_rank.resolve(local, str(name).lower()) is True
+    return analysis.assumed_rank.resolve(local, str(name).lower())
 
 
 def find_assumed_rank_reference(
@@ -1141,7 +1141,10 @@ def find_assumed_rank_reference(
 
     non_variable_ids = collect_other_names(node)
     for item in walk_nodes(node):
-        if is_assumed_rank_name(analysis, scope, item, non_variable_ids):
+        if (
+            find_assumed_rank_scope(analysis, scope, item, non_variable_ids)
+            is not None
+        ):
             return item
     return None
 

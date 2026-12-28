@@ -439,7 +439,7 @@ class SourceEffects:
         self.assumed_rank = Lookup(
             self.resolver,
             self.modules,
-            lambda scope, name: True if name in scope.assumed_rank else None,
+            lambda scope, name: scope if name in scope.assumed_rank else None,
             closed=lambda scope, name: (
                 name in scope.bindings or name in scope.hidden
             ),
