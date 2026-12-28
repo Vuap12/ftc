@@ -105,6 +105,11 @@ CONDITIONAL = frozenset(
     }
 )
 
+# The statements and constructs that assign many values wherever they stand.
+MANY_ASSIGNING = frozenset(
+    {"Forall_Stmt", "Forall_Construct", "Where_Stmt", "Where_Construct"}
+)
+
 # What an expression of integer constants and scalars is made of.
 PLAIN = frozenset(
     {

@@ -95,6 +95,7 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_part,
     get_namelist_group,
+    is_inside,
     kind_of,
     list_written_in,
     walk_ancestors,
@@ -131,7 +132,7 @@ from compiler.resident.routines import (
     read_header_margin,
     read_line_span,
 )
-from compiler.scopes.resident_syntax import is_whole_axis
+from compiler.scopes.resident_syntax import MANY_ASSIGNING, is_whole_axis
 from compiler.scopes.segments import (
     PRIVATE_MARKER,
     read_private_names,
@@ -1212,7 +1213,8 @@ def _lower_array_assignments(
 
     ``line(:, j) = u(0:n, j)`` becomes a loop over ``fort_prv1_1`` (see
     ``write_nest``).
-    An assignment that cannot become its loops stays as it is.
+    An assignment that cannot become its loops stays as it is, and so does one
+    in a WHERE or FORALL.
     """
     rewrite = Rewrite(text, Selected.make(plans))
     lines, edits = rewrite.lines, rewrite.edits
@@ -1230,6 +1232,11 @@ def _lower_array_assignments(
                 if kind_of(item) == "If_Stmt"
             }
             for node in walk(loop):
+                # WHERE and FORALL allow no loop inside, and what they assign
+                # has its new subscripts already.
+                if is_inside(node, MANY_ASSIGNING, loop):
+                    continue
+
                 if (
                     kind_of(node) == "If_Stmt"
                     and kind_of(node.items[1]) == "Assignment_Stmt"
