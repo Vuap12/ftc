@@ -79,7 +79,9 @@ from compiler.resident.callees import (
     INTRINSIC,
     INTRINSIC_ROUTINES,
     Callee,
+    OperandRank,
     excludes_scalar_object,
+    infer_elemental_rank,
     means_intrinsic,
 )
 from compiler.resident.names import Variable
@@ -239,7 +241,7 @@ def build_statement_form(
         if argument is not None and means_intrinsic(
             "allocated",
             condition,
-            facts.get_call_model().scopes[routine.qualified],
+            facts.get_routine_scopes(routine),
         ):
             if kind_of(argument) == "Data_Ref":
                 access = find_known_access(facts.analysis, scope, argument)
@@ -772,16 +774,20 @@ class _ArrayUses:
                 for target in site.call.callees.routines
             ):
                 arguments.append(site.call.receiver)
-            for argument in arguments:
-                actual = self._find_operand_type(argument)
-                if actual is None:
-                    return None
-                if actual.rank:
-                    return replace(result, rank=actual.rank)
-            return result
+
+            rank = infer_elemental_rank(
+                OperandRank.read_declared(self._read_declared_rank(argument))
+                for argument in arguments
+            )
+            return replace(result, rank=rank.minimum) if rank.exact else None
 
         scope = find_source_scope(self.analysis, value, self.routine.scope)
         return find_operand_type(self.analysis, scope, value)
+
+    def _read_declared_rank(self, argument: Base) -> int | None:
+        """Count known axes, including results of source functions."""
+        actual = self._find_operand_type(argument)
+        return actual.rank if actual is not None else None
 
     def _resolve_assignment(self, site: CallSite) -> CallSite | None:
         """Return the possible call, or None for intrinsic assignment alone."""
@@ -815,15 +821,10 @@ class _ArrayUses:
             # If an overload takes that pair too, only defined assignment
             # is possible even for an unknown result.
             value = unwrap_parentheses(get_assignment_value(site.node))
-            scopes = self.facts.get_call_model().scopes[self.routine.qualified]
-
-            def read_declared_rank(argument: Base) -> int | None:
-                """Count known axes, including results of source functions."""
-                actual = self._find_operand_type(argument)
-                return actual.rank if actual is not None else None
+            scopes = self.facts.get_routine_scopes(self.routine)
 
             defined = excludes_scalar_object(
-                value, scopes, read_declared_rank
+                value, scopes, self._read_declared_rank
             ) or any(matches(item, left) for item in routines)
 
         if not defined:
@@ -1082,7 +1083,7 @@ class _ArrayUses:
 
         What is reached may not be known (see ``_list_group_arrays``).
         """
-        scopes = self.facts.get_call_model().scopes[self.routine.qualified]
+        scopes = self.facts.get_routine_scopes(self.routine)
         for statement in walk(node, (Read_Stmt, Write_Stmt)):
             group = get_namelist_group(statement)
             if group is None:

@@ -37,6 +37,8 @@ from compiler.resident.callees import (
 from compiler.scopes.resident_syntax import DERIVED_TYPE
 
 if TYPE_CHECKING:
+    from compiler.frontend.source_effects import Routine
+    from compiler.resident.associations import Scopes
     from compiler.resident.change_summaries import CallModel
 
 
@@ -148,6 +150,10 @@ class ExportFacts:
             trees = [*trees, parse_fortran(interface)]
         self._model = read_call_model(texts, trees, self.outside_code)
         return self._model
+
+    def get_routine_scopes(self, routine: Routine) -> Scopes:
+        """Look up the scopes of a source Routine in the call model."""
+        return self.get_call_model().scopes[routine.qualified]
 
     @cached_property
     def may_assign_integer(self) -> bool:

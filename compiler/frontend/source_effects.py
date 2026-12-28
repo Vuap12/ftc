@@ -412,6 +412,7 @@ class SourceEffects:
 
         # Generic specs of defined assignment, including imports and bindings.
         self.assignment_specs: list[Base] = []
+
         # Identities of derived type definitions with an assignment binding.
         self.assignment_owners: set[int] = set()
 

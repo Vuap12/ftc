@@ -1377,6 +1377,11 @@ def prepare_array_assignment(
         {write_assignment_interface("add_to")}""")
     routine = dedent(f"""\
         {write_add_to("type(holder)", "type(holder), dimension(:)", "r(1)%c")}
+        elemental function combine(x, y) result(res)
+          integer, intent(in) :: x, y
+          type(holder) :: res
+          res = other
+        end function
         function indices() result(res)
           integer :: res(2)
           res = [1, 2]
@@ -1463,6 +1468,8 @@ def test_transfer_vector_selects_defined_assignment(
         "values(transfer(idx, 1, size=2))",
         "merge(other, other, idx == [1, 2])",
         "values(indices())",
+        "combine(sum(idx), idx)",
+        "combine(idx, sum(idx))",
         "merge(other, other, idx > 0)",
         "merge(values, values, n > 1)",
         "merge(mask=n > 1, fsource=values, tsource=values)",
