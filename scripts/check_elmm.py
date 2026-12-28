@@ -734,8 +734,13 @@ def pair_groups(
 
     # The order tells repeated **Nests** apart, even where all of them moved.
     # Evidence that equally many groups share comes first.
+    # Different **Nests** can have the same code, so code alone is weaker.
     for equal_counts in (True, False):
-        for read_evidence in (FileGroup.get_code, FileGroup.get_nests):
+        for read_evidence in (
+            lambda group: (group.get_nests(), group.get_code()),
+            FileGroup.get_nests,
+            FileGroup.get_code,
+        ):
             pairing = pair_more(
                 pairing,
                 limit_to_other_sources(read_evidence),

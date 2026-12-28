@@ -972,6 +972,9 @@ class Written(NamedTuple):
     cuda: str
     routine: str = "m::step"
 
+    # Its nests as the source has them, if not as `nests` does.
+    text: str | None = None
+
 
 def write_entries(folder, *entries, files=None, source=None):
     """
@@ -986,7 +989,7 @@ def write_entries(folder, *entries, files=None, source=None):
     for entry in entries:
         directory = f"resident/entries/{entry.digits}0000"
         keys[directory] = EntryKey(entry.routine, ((entry.line, entry.line),))
-        lines[entry.line] = entry.nests.strip()
+        lines[entry.line] = entry.text or entry.nests.strip()
         texts |= {
             f"{directory}/shared_entry.cu": entry.cuda,
             f"{directory}/runtime.hpp": "#pragma once\n",
@@ -1310,6 +1313,45 @@ def test_entries_that_take_lines_of_others_pair_by_their_nests(
     out = capsys.readouterr().out
     assert "6 compared, 0 changed, 3 only in base, 0 only in head" in out
     assert out.count("aaaaaaaaaaa1") == 3
+
+
+def test_moved_entries_of_same_code_pair_by_their_nests(tmp_path, capsys):
+    # The head also has an **Entry** for the first of three **Nests** that
+    # give the same code.
+    base = write_entries(
+        tmp_path / "base",
+        Written("aaaaaaaaaaa2", 20, FIRST, ONE, text=SECOND.strip()),
+        Written("aaaaaaaaaaa3", 30, FIRST, ONE, text=THIRD.strip()),
+    )
+    head = write_entries(
+        tmp_path / "head",
+        Written("bbbbbbbbbbb1", 11, FIRST, ONE),
+        Written("bbbbbbbbbbb2", 21, FIRST, TWO, text=SECOND.strip()),
+        Written("bbbbbbbbbbb3", 31, FIRST, ONE, text=THIRD.strip()),
+    )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "6 compared, 1 changed, 0 only in base, 3 only in head" in out
+    assert "(m::step, lines 20-20) -> " in out
+    assert out.count("bbbbbbbbbbb1") == 3
+
+
+def test_moved_entry_with_edited_nests_pairs_by_its_code(tmp_path, capsys):
+    # A new **Entry** takes its lines.
+    base = write_entries(
+        tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
+    )
+    head = write_entries(
+        tmp_path / "head",
+        Written("bbbbbbbbbbb2", 1, SECOND, TWO),
+        Written("bbbbbbbbbbb1", 2, FIRST, ONE, text=f"{FIRST.strip()} ! x"),
+    )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "3 compared, 0 changed, 0 only in base, 3 only in head" in out
+    assert out.count("bbbbbbbbbbb2") == 3
 
 
 def test_entry_with_other_nests_in_source_pairs_by_lines(tmp_path, capsys):

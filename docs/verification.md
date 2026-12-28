@@ -272,16 +272,18 @@ Generated files changed (1):
   Hashes that the compiler writes in names, paths, trace records and the numerical build contract.
   Graph IDs passed to `fort_scope_graph_enqueue_v1` and `fort_scope_graph_enqueue_members_v1`.
 - **Changed** — Any other difference, including a call that names another Entry than before.
-- **Paths** — Relative to `preparation/`, with the Routine and lines of an Entry.
+- **Paths** — Relative to `preparation/`, with the Routine and lines of an Entry that the compiler kept.
   `old -> new` shows both sides when any of these differ.
 - **Pairing**
   - Copies of a source pair by the path of that source.
   - Entries pair by the hash in their path. When it differs, they pair by their Routine and lines
     if the source that these lines refer to is the same on both sides.
-  - If that source differs, Entries of a Routine pair by equal code or equal source text of their Nests, in source order,
+  - If that source differs, Entries of a Routine pair by equal source text of their Nests or equal code, in source order,
     and then by their lines.
-    The report can then name the wrong one of several Entries with the same Nests, or pair a new Entry with a rewritten one.
-  - Modules of Nests without an Entry pair by their hash, or with each other by equal text.
+    The report can then name the wrong one of several Entries with the same Nests or code,
+    or pair a new Entry with a rewritten one.
+  - Files of Entries that the compiler rejected and modules of Nests without an Entry pair by their hash,
+    or with each other by equal text.
   - Files without a partner are listed for their own side.
 
 ### Shared runs and cache
