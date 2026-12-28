@@ -43,9 +43,9 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
     find_part,
+    find_result_type_spec,
     get_array_specs,
     get_extended_type,
-    get_header_prefix,
     get_keyword_argument,
     get_literal_kind,
     get_module_name,
@@ -1429,10 +1429,9 @@ class Names(VisibleNames):
         # Leave the general lookup used for alias checks unchanged.
         header = find_part(found.node, "Function_Stmt")
         if header is not None and get_result_name(header) == found.name:
-            prefix = get_header_prefix(header)
-            for spec in (prefix, *list_children(prefix)):
-                if kind_of(spec) == "Intrinsic_Type_Spec":
-                    return Declaration(str(spec), "", None, False)
+            spec = find_result_type_spec(header)
+            if kind_of(spec) == "Intrinsic_Type_Spec":
+                return Declaration(str(spec), "", None, False)
 
         return self.modules.read_declaring(found).declarations.get(found.name)
 
