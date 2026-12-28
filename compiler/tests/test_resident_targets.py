@@ -912,6 +912,10 @@ OVERLOADS = (
     OverloadCase("items(1)", "flag", "type(beta) :: flag"),
     OverloadCase("box%part", "flag", "type(beta) :: flag"),
     OverloadCase("1", "flag", "real :: flag"),
+    OverloadCase("1+2", "flag", "real :: flag"),
+    OverloadCase("int(1.)", "flag", "real :: flag"),
+    OverloadCase("ch", "flag", "character(kind=4) :: flag"),
+    OverloadCase("'a'", "flag", "character(kind=4) :: flag"),
     OverloadCase("1", "flag", "integer*8 :: flag"),
     OverloadCase("1", "flag", "real*8 :: flag"),
     OverloadCase("1", "flag", "character(*) :: flag"),
@@ -1011,6 +1015,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         subroutine choose(n)
         type(alpha) :: item,items(1)
         type(wrapper) :: box
+        character(kind=1) :: ch
         integer :: n, v(1)
         procedure(quiet_i),pointer :: p
         external :: z
@@ -1021,7 +1026,9 @@ def test_generic_callback_excludes_known_argument_mismatch(
         """).format(
         work=WORK,
         flag=f"flag={flag}" if keyword else flag,
-        selected="type(alpha)" if "beta" in declaration else "integer",
+        selected="type(alpha)"
+        if "beta" in declaration
+        else ("character(kind=1)" if flag in {"ch", "'a'"} else "integer"),
         specific=other if external else "module procedure apply_other",
         implementation="" if external else other,
     )
@@ -1063,6 +1070,7 @@ class LabelCase(NamedTuple):
         LabelCase("'lib'", "'lib'", matches=True),
         LabelCase("local_name", "'lib'", matches=True),
         LabelCase("short_name", "'lib'", matches=True),
+        LabelCase("explicit_kind", "'lib'", matches=True),
         LabelCase("truncated", "'lib'", matches=True),
         LabelCase("repeat('lib',1)", "'lib'", matches=True),
         LabelCase("'lib'", "repeat('lib',1)", matches=True),
@@ -1083,6 +1091,7 @@ def test_c_implementation_must_match_pointer_interface(
         module m
         character(*), parameter :: local_name='lib'
         character(3), parameter :: short_name='library'
+        character(kind=1,len=3),parameter :: explicit_kind='library'
         character(4), parameter :: truncated=' library'
         integer, parameter :: n=3
         character(n),parameter :: named_length='lib'
@@ -1513,4 +1522,49 @@ def test_alternate_returns_preserve_following_callback_position(
         """).format(
         returns=returns, labels=returns.replace("*", "*10"), work=WORK
     )
+    check_client(tmp_path, module)
+
+
+def test_openmp_block_keeps_outer_pointer_interface(tmp_path):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine choose()
+        procedure(work_i),pointer :: p
+        !$ block
+        !$ procedure(work),pointer :: p
+        p => work
+        !$ end block
+        end subroutine
+        end module
+        """).format(work=WORK)
+    check_client(tmp_path, module)
+
+
+@pytest.mark.parametrize("target", ["null(q)", "null(mold=q)", "factory_alt()"])
+def test_pointer_target_keeps_mold_or_alternate_result_interface(
+    tmp_path, target
+):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        function factory() result(ptr)
+        procedure(work), pointer :: ptr, alt_ptr
+        ptr => work
+        return
+        entry factory_alt() result(alt_ptr)
+        alt_ptr => work
+        end function
+        subroutine choose()
+        procedure(work_i),pointer :: p
+        procedure(work),pointer :: q
+        q => work
+        p => {target}
+        end subroutine
+        end module
+        """).format(work=WORK, target=target)
     check_client(tmp_path, module)

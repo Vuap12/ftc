@@ -29,6 +29,7 @@ from compiler.frontend.syntax import (
     get_intrinsic_type_spec,
     kind_of,
     list_children,
+    read_constant_definitions,
 )
 from compiler.frontend.uses import (
     IEEE_ARITHMETIC_NAMES,
@@ -420,11 +421,9 @@ class KindScope:
 
     def _read_named_constants(self, statement: Base) -> None:
         """Read a PARAMETER statement for declared INTEGER scalars."""
-        _, definitions = statement.items
-        for definition in list_children(definitions):
-            name, value = definition.items
-            if str(name).lower() in self._scalar_integers:
-                self._selectors[str(name).lower()] = value
+        for name, value in read_constant_definitions(statement).items():
+            if name in self._scalar_integers:
+                self._selectors[name] = value
 
     def read_routine_kinds(self, node: Base) -> KindScope:
         """Read a routine within this direct compilation scope."""

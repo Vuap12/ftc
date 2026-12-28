@@ -2576,7 +2576,9 @@ def _write_sources(
             active, parse_fortran(active), name_lines(path, text)
         )
     required = find_required_targets(
-        list(sources.values()), project.selection.outside_code
+        list(sources.values()),
+        project.selection.outside_code,
+        [text for text, _ in expanded.values()],
     )
     for original, (text, found) in expanded.items():
         own = (

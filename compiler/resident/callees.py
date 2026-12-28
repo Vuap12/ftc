@@ -16,7 +16,7 @@ from enum import Enum
 from fnmatch import fnmatchcase
 from typing import Literal, NamedTuple
 
-from fparser.two.Fortran2003 import Data_Ref, Expr
+from fparser.two.Fortran2003 import Data_Ref, Expr, Intrinsic_Type_Spec
 from fparser.two.utils import Base, NoMatchError, walk
 
 from compiler.frontend.arguments import (
@@ -42,8 +42,10 @@ from compiler.frontend.syntax import (
     HeaderBinding,
     SpecificBinding,
     declares_routine_pointers,
+    find_character_length,
     find_entity_length,
     find_header,
+    find_kind_selector,
     find_part,
     find_result_type_spec,
     get_actual_value,
@@ -90,7 +92,7 @@ from compiler.frontend.syntax import (
 )
 from compiler.frontend.uses import read_use_statement
 from compiler.ir import CompilationError, FileLine, SourceLocation
-from compiler.ir.kinds import DEFAULT_KIND, DOUBLE_KIND
+from compiler.ir.kinds import CHARACTER_KIND, DEFAULT_KIND, DOUBLE_KIND
 from compiler.resident.associations import Scopes, calls_function
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
@@ -1139,13 +1141,11 @@ def _find_label_value(owner: Base, name: str) -> _CharacterValue | None:
                 continue
             length = find_entity_length(entity)
             if length is None:
-                spec = normalize(declaration.dtype)
-                found = re.fullmatch(
-                    r"character(?:\((?:len=)?(.+)\)|\*(\d+))?", spec
+                spec = require_part(
+                    declaration.statement, "Intrinsic_Type_Spec"
                 )
-                if found is None:
-                    return None
-                declared = found[1] or found[2] or "1"
+                selector = find_character_length(spec)
+                declared = "1" if selector is None else str(selector)
             else:
                 declared = str(length)
             initial = find_entity_initializer(entity)
@@ -2154,7 +2154,13 @@ def _read_intrinsic_type(
     """Keep the intrinsic type even where its kind is unknown."""
     spec = normalize(dtype)
     if spec.startswith("character"):
-        return _IntrinsicType("character", None)
+        selector = find_kind_selector(parse_alone(Intrinsic_Type_Spec, dtype))
+        kind = (
+            CHARACTER_KIND
+            if selector is None
+            else _evaluate_selector(str(selector), lookup)
+        )
+        return _IntrinsicType("character", kind)
     if spec == "doubleprecision":
         return _IntrinsicType("real", DOUBLE_KIND)
     if spec == "doublecomplex":
@@ -2188,6 +2194,55 @@ def _read_actual_type(
     while kind_of(value) == "Level_2_Unary_Expr":
         (operand,) = list_operands(value)
         value = unwrap_parentheses(operand)
+    if kind_of(value) in _INTRINSIC_OPERATIONS:
+        result = _read_operation_type(value, at, scopes)
+        if result is None:
+            return None
+        arguments = [
+            _read_actual_type(operand, at, scopes)
+            for operand in list_operands(value)
+        ]
+        known = [
+            arg.intrinsic
+            for arg in arguments
+            if arg is not None and arg.intrinsic
+        ]
+        if (
+            len(known) == len(arguments)
+            and len(set(known)) == 1
+            and get_operator(value) in _ARITHMETIC | {"//"}
+        ):
+            return _ActualType(result.rank, known[0])
+        if result.category == _Category.LOGICAL:
+            return _ActualType(result.rank, _IntrinsicType("logical", None))
+        return None
+    if kind_of(value) == "Intrinsic_Function_Reference":
+        conversion = str(get_designator(value)).lower()
+        if conversion in {"int", "real", "logical"} and means_intrinsic(
+            conversion, at, scopes
+        ):
+            arguments = list_actual_arguments(value)
+            if not arguments:
+                return None
+            operand = _read_actual_type(
+                get_actual_value(arguments[0]), at, scopes
+            )
+            if operand is not None:
+                kind = (
+                    DEFAULT_KIND
+                    if len(arguments) == 1
+                    else _evaluate_selector(
+                        str(get_actual_value(arguments[1])),
+                        scopes.names.look_at(at),
+                    )
+                )
+                return _ActualType(
+                    operand.rank,
+                    _IntrinsicType(
+                        "integer" if conversion == "int" else conversion, kind
+                    ),
+                )
+        return None
     base = {
         "Int_Literal_Constant": "integer",
         "Real_Literal_Constant": "real",
@@ -2210,7 +2265,9 @@ def _read_actual_type(
         kind = _evaluate_selector(selector, scopes.names.look_at(at))
     elif base == "real" and is_double_literal(str(value)):
         kind = DOUBLE_KIND
-    elif base in {"character", "complex"}:
+    elif base == "character":
+        kind = CHARACTER_KIND
+    elif base == "complex":
         kind = None
     else:
         kind = DEFAULT_KIND

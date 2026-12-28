@@ -1061,11 +1061,10 @@ class Scopes:
                     components,
                 )
 
-            selected = self.read_variable_path(found.selector, found.construct)
-            if not selected:
+            selected = self._follow_selector(found, components)
+            if selected is None:
                 return None
-            name = selected[0]
-            components = [*selected[1:], *components]
+            name, *components = selected
             at = found.construct
 
         if found is None or found.type_spec is None:
@@ -1075,6 +1074,13 @@ class Scopes:
         if origin is not None:
             lookup = lookup.enter_declaring(origin)
         return Receiver(found.type_spec, lookup, components)
+
+    def _follow_selector(
+        self, found: _Associated, components: Sequence[str]
+    ) -> list[str] | None:
+        """Replace an associate name by its selector path."""
+        selected = self.read_variable_path(found.selector, found.construct)
+        return None if not selected else [*selected, *components]
 
     def _follow(
         self, found: _Associated | Named | None, components: Sequence[str]
@@ -1090,12 +1096,11 @@ class Scopes:
         ``read_path``).
         """
         while isinstance(found, _Associated):
-            selected = self.read_variable_path(found.selector, found.construct)
+            selected = self._follow_selector(found, components)
             if selected is None:
                 return None
-
-            components = [*selected[1:], *components]
-            found = self.find(selected[0], found.construct)
+            name, *components = selected
+            found = self.find(name, found.construct)
         return _Start(found, components)
 
     def is_associate_name(self, name: str, at: Base) -> bool:

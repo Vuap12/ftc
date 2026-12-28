@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.arguments import pair_actuals
+from compiler.frontend.arguments import find_sole_actual, pair_actuals
 from compiler.frontend.resolver import (
     list_entries,
     list_specification_statements,
@@ -17,6 +17,7 @@ from compiler.frontend.syntax import (
     find_part,
     find_statement_of,
     get_actual_value,
+    get_argument_list,
     get_assignment_target,
     get_declared_binding,
     get_designator,
@@ -37,6 +38,7 @@ from compiler.frontend.syntax import (
     list_declared_names,
     list_operands,
     list_reference_parts,
+    parse_fortran,
     read_base_name,
     walk_ancestors,
 )
@@ -54,6 +56,7 @@ from compiler.resident.callees import (
     list_hidden_calls,
     match_arguments,
     match_calls,
+    means_intrinsic,
     qualify_external,
     read_derived_type_name,
     read_receiver_type_name,
@@ -591,8 +594,11 @@ class _Targets:
 
     def find_result(self, body: Base) -> _Interface | None:
         """Find the interface of a function's procedure pointer result."""
-        if id(body) in self.entries:
-            return None
+        if signature := self.entries.get(id(body)):
+            entry = get_entry_names(body)
+            return self.lookup_interface(
+                _Name(id(signature.scope), entry.result or entry.name)
+            )
         header = read_header(body)
         if kind_of(header) != "Function_Stmt":
             return None
@@ -617,7 +623,23 @@ class _Targets:
             "Part_Ref",
             "Structure_Constructor",
             "Function_Reference",
+            "Intrinsic_Function_Reference",
         }
+        if (
+            called
+            and str(get_designator(value)).lower() == "null"
+            and (
+                means_intrinsic("null", node, scopes)
+                if scopes
+                else lookup.find_meaning("null") is None
+            )
+        ):
+            mold = find_sole_actual(get_argument_list(value), "mold")
+            return (
+                None
+                if mold is None
+                else self.resolve_designator(lookup, mold, node, scopes)
+            )
         reference = get_designator(value) if called else value
         kind = kind_of(reference)
         if scopes and kind in {
@@ -1070,8 +1092,42 @@ class _Targets:
                 else:
                     self.read_call(scopes, node, call)
 
+    def include_alternative(
+        self,
+        other: "_Targets",
+        sources: Sequence[TargetSource],
+        ordinary: Sequence[TargetSource],
+    ) -> None:
+        """Keep both sets of edges when OpenMP changes name resolution."""
+        self.required.update(other.required)
+        self.conflicts.update(other.conflicts)
+        for key, edges in other.edges.items():
+            self.edges[key].update(edges)
+
+        # The sentinel occupies the same columns as the blanks replacing
+        # it. Common headers therefore have identical expanded line spans.
+        for active, plain in zip(sources, ordinary, strict=True):
+            if active.tree is plain.tree:
+                continue
+            original = other.index_headers(plain.tree)
+            for span, scope in self.index_headers(active.tree).items():
+                before = original.get(span)
+                if before is None:
+                    continue
+                for name in self.dummies[scope] & other.dummies[before]:
+                    left, right = _Name(scope, name), _Name(before, name)
+                    self.edges[left].add(right)
+                    self.edges[right].add(left)
+
+    def index_headers(self, tree: Base) -> dict[tuple[int, int], int]:
+        """Index scopes with dummy arguments by their header lines."""
+        return {
+            get_item_span(read_header(body)): id(body)
+            for body in walk(tree)
+            if self.dummies.get(id(body))
+        }
+
     def collect(self, locate: Callable[[Base], str]) -> dict[int, set[str]]:
-        self.connect_interfaces()
         pending = deque(self.required)
         required: dict[int, set[str]] = {}
         while pending:
@@ -1090,16 +1146,9 @@ class _Targets:
         return required
 
 
-def find_required_targets(
-    sources: Sequence[TargetSource],
-    outside_code: Sequence[str],
-) -> dict[int, set[str]]:
-    """
-    Find required dummy arguments by scope identity in the expanded sources.
-
-    Keep the trees alive through writing. Equal nodes in different scopes
-    can describe different dummy arguments.
-    """
+def _read_targets(
+    sources: Sequence[TargetSource], outside_code: Sequence[str]
+) -> _Targets:
     trees = [source.tree for source in sources]
     model = read_call_model(
         [source.text for source in sources], trees, outside_code
@@ -1115,13 +1164,44 @@ def find_required_targets(
     for scopes in model.scopes.values():
         targets.read_body(scopes)
 
+    targets.connect_interfaces()
+    return targets
+
+
+def find_required_targets(
+    sources: Sequence[TargetSource],
+    outside_code: Sequence[str],
+    original_texts: Sequence[str],
+) -> dict[int, set[str]]:
+    """
+    Find required dummy arguments by scope identity in the expanded sources.
+
+    Keep the trees alive through writing. Equal nodes in different scopes
+    can describe different dummy arguments.
+    """
+    targets = _read_targets(sources, outside_code)
+    original = [
+        source
+        if source.text == text
+        else TargetSource(text, parse_fortran(text), source.name_line)
+        for source, text in zip(sources, original_texts, strict=True)
+    ]
+    if any(
+        normal is not active
+        for normal, active in zip(original, sources, strict=True)
+    ):
+        other = _read_targets(original, outside_code)
+        targets.include_alternative(other, sources, original)
+
+    by_tree = {id(source.tree): source for source in (*sources, *original)}
+
     def locate(statement: Base) -> str:
         root = next(
             node
             for node in walk_ancestors(statement)
             if kind_of(node) == "Program"
         )
-        source = next(source for source in sources if source.tree is root)
+        source = by_tree[id(root)]
         line, _ = get_item_span(find_statement_of(statement))
         return source.name_line(line)
 

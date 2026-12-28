@@ -2056,6 +2056,16 @@ def get_intrinsic_type_spec(
     return base, kinds.evaluate_constant(kind, location)
 
 
+def find_character_length(spec: Base) -> Base | None:
+    """Read LEN from a CHARACTER type spec with or without a KIND."""
+    selector = spec.items[1]
+    if selector is None:
+        return None
+    if kind_of(selector) == "Length_Selector":
+        return selector.items[1]
+    return selector.items[0]
+
+
 def find_kind_selector(spec: Base) -> Base | None:
     """
     Find the expression that selects the kind of an ``Intrinsic_Type_Spec``.
