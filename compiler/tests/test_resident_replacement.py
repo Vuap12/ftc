@@ -519,9 +519,15 @@ def write_assignment(target, rhs, explicit_call):
     return f"{target} = {rhs}"
 
 
+def split_add_to(host):
+    """Separate the caller's handovers from the body of add_to."""
+    caller, callee = host.split("subroutineadd_to(l,r)")
+    return caller, callee
+
+
 def check_access_in_add_to(host, access, value):
     """Only add_to performs the handover before reading l%c."""
-    caller, callee = host.split("subroutineadd_to(l,r)")
+    caller, callee = split_add_to(host)
     assert "resident%" not in caller
     assert callee.index(access) < callee.index(f"l%c=l%c+{value}")
 
@@ -829,7 +835,7 @@ def test_array_operand_of_defined_assignment(tmp_path, rhs, defined, separate):
     if defined:
         check_access_in_add_to(body, take("l%c"), "r(1)")
     else:
-        caller = body.split("subroutineadd_to(l,r)")[0]
+        caller, _ = split_add_to(body)
         check_access_before(caller, f"obj={rhs}", "obj%c", release)
 
 
@@ -1208,7 +1214,7 @@ def test_assignment_uses_accessible_bindings(
                 routines=routine,
             )
         )
-        caller = host.split("subroutineadd_to(l,r)")[0]
+        caller, _ = split_add_to(host)
     caller_access = None if public or not imports else release
     check_access_before(caller, statement, "obj%c", caller_access)
 
@@ -1470,6 +1476,8 @@ def test_transfer_vector_selects_defined_assignment(
         "values(indices())",
         "combine(sum(idx), idx)",
         "combine(idx, sum(idx))",
+        "combine(pack(idx, idx > 0), sum(idx))",
+        "combine(sum(idx), pack(idx, idx > 0))",
         "merge(other, other, idx > 0)",
         "merge(values, values, n > 1)",
         "merge(mask=n > 1, fsource=values, tsource=values)",
@@ -1504,7 +1512,7 @@ def test_array_expression_selects_defined_assignment(
 def test_scalar_subscript_keeps_intrinsic_assignment(tmp_path, index):
     statement = f"obj = values({index})"
     host = prepare_array_assignment(tmp_path, statement)
-    caller = host.split("subroutineadd_to(l,r)")[0]
+    caller, _ = split_add_to(host)
     check_access_before(caller, statement, "obj%c", take)
 
 

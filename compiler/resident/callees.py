@@ -1808,11 +1808,6 @@ class OperandRank(NamedTuple):
     minimum: int
     exact: bool = True
 
-    @classmethod
-    def read_declared(cls, rank: int | None) -> OperandRank:
-        """Use zero as the lower bound for an unknown rank."""
-        return cls(rank) if rank is not None else _UNKNOWN_RANK
-
     def is_scalar(self) -> bool:
         return self.exact and self.minimum == 0
 
@@ -1820,70 +1815,70 @@ class OperandRank(NamedTuple):
 _UNKNOWN_RANK = OperandRank(0, exact=False)
 
 
-def infer_elemental_rank(ranks: Iterable[OperandRank]) -> OperandRank:
-    """All nonscalar operands of an elemental operation conform."""
-    minimum = 0
-    exact = True
-    for rank in ranks:
-        if rank.exact and rank.minimum:
-            return rank
-        if not rank.exact:
-            exact = False
-            minimum = max(minimum, rank.minimum)
-    return OperandRank(minimum, exact)
+class OperandRanks(NamedTuple):
+    """Infer ranks of assignment operands with the current source bindings."""
 
+    scopes: Scopes
+    read_declared_rank: Callable[[Base], int | None]
 
-def _infer_reduction_rank(
-    name: str,
-    actuals: Sequence[Base],
-    scopes: Scopes,
-    infer_rank: Callable[[Base], OperandRank],
-) -> OperandRank:
-    """DIM removes one axis. A positional MASK can occupy its place."""
-    position = 2 if name == "findloc" else 1
-    without_dim = OperandRank(int(name in _LOCATIONS))
-    if not may_supply_dim(actuals, position):
-        return without_dim
+    def infer_elemental_rank(self, arguments: Iterable[Base]) -> OperandRank:
+        """All nonscalar operands of an elemental operation conform."""
+        minimum = 0
+        exact = True
+        for rank in map(self.infer_rank, arguments):
+            if rank.exact and rank.minimum:
+                return rank
+            if not rank.exact:
+                exact = False
+                minimum = max(minimum, rank.minimum)
+        return OperandRank(minimum, exact)
 
-    first = "mask" if name in _REDUCED_RESULTS or name == "parity" else "array"
-    source = next(
-        (
-            value
-            for value, key in pair_actuals((first,), actuals)
-            if key == first
-        ),
-        None,
-    )
-    rank = infer_rank(source) if source is not None else _UNKNOWN_RANK
-    with_dim = OperandRank(max(0, rank.minimum - 1), rank.exact)
-    if any((get_keyword(item) or "").lower() == "dim" for item in actuals):
-        return with_dim
-
-    # Only an integer scalar can supply DIM.
-    candidate = actuals[position]
-    typed = _read_operand_type(candidate, candidate, scopes)
-    if typed is not None:
-        if typed.category == _Category.LOGICAL or typed.rank:
+    def _infer_reduction_rank(
+        self,
+        name: str,
+        actuals: Sequence[Base],
+    ) -> OperandRank:
+        """DIM removes one axis. A positional MASK can occupy its place."""
+        position = 2 if name == "findloc" else 1
+        without_dim = OperandRank(int(name in _LOCATIONS))
+        if not may_supply_dim(actuals, position):
             return without_dim
-        return with_dim
-    if infer_rank(candidate).minimum:
-        return without_dim
-    if without_dim == with_dim:
-        return without_dim
-    return OperandRank(min(without_dim.minimum, with_dim.minimum), exact=False)
 
+        first = (
+            "mask" if name in _REDUCED_RESULTS or name == "parity" else "array"
+        )
+        source = next(
+            (
+                value
+                for value, key in pair_actuals((first,), actuals)
+                if key == first
+            ),
+            None,
+        )
+        rank = self.infer_rank(source) if source is not None else _UNKNOWN_RANK
+        with_dim = OperandRank(max(0, rank.minimum - 1), rank.exact)
+        if any((get_keyword(item) or "").lower() == "dim" for item in actuals):
+            return with_dim
 
-def excludes_scalar_object(
-    operand: Base,
-    scopes: Scopes,
-    read_declared_rank: Callable[[Base], int | None],
-) -> bool:
-    """Tell whether the value cannot be a scalar of derived type."""
+        # Only an integer scalar can supply DIM.
+        candidate = actuals[position]
+        typed = _read_operand_type(candidate, candidate, self.scopes)
+        if typed is not None:
+            if typed.category == _Category.LOGICAL or typed.rank:
+                return without_dim
+            return with_dim
+        if self.infer_rank(candidate).minimum:
+            return without_dim
+        if without_dim == with_dim:
+            return without_dim
+        return OperandRank(
+            min(without_dim.minimum, with_dim.minimum), exact=False
+        )
 
-    def infer_rank(argument: Base) -> OperandRank:
+    def infer_rank(self, argument: Base) -> OperandRank:
         """Keep unknown rank distinct from scalar in a RESHAPE shape."""
         argument = unwrap_parentheses(argument)
-        typed = _read_operand_type(argument, argument, scopes)
+        typed = _read_operand_type(argument, argument, self.scopes)
         if typed is not None:
             return OperandRank(typed.rank)
         kind = kind_of(argument)
@@ -1891,17 +1886,16 @@ def excludes_scalar_object(
             return OperandRank(1)
         if kind in _INTRINSIC_OPERATIONS:
             visible = _read_visible_redefinitions(
-                scopes, scopes.routine.list_blocks_at(argument)
+                self.scopes, self.scopes.routine.list_blocks_at(argument)
             )
             specs = read_generic_specs(f"operator({get_operator(argument)})")
             if not visible.outside and not specs & visible.specs:
-                return infer_elemental_rank(
-                    map(infer_rank, list_operands(argument))
-                )
+                return self.infer_elemental_rank(list_operands(argument))
         if kind != "Intrinsic_Function_Reference" or not means_intrinsic(
-            get_reference_name(argument), argument, scopes
+            get_reference_name(argument), argument, self.scopes
         ):
-            return OperandRank.read_declared(read_declared_rank(argument))
+            rank = self.read_declared_rank(argument)
+            return OperandRank(rank) if rank is not None else _UNKNOWN_RANK
 
         name = get_reference_name(argument)
         actuals = list_actual_arguments(argument)
@@ -1912,7 +1906,7 @@ def excludes_scalar_object(
             or name in _VALUE_REDUCTIONS
             or name in _REDUCED_RESULTS
         ):
-            return _infer_reduction_rank(name, actuals, scopes, infer_rank)
+            return self._infer_reduction_rank(name, actuals)
         if name in {"shape", "pack"}:
             return OperandRank(1)
         if name == "transpose":
@@ -1929,7 +1923,9 @@ def excludes_scalar_object(
 
                     # Each scalar contributes an extent.
                     # An array may be empty.
-                    count = sum(infer_rank(axis).is_scalar() for axis in axes)
+                    count = sum(
+                        self.infer_rank(axis).is_scalar() for axis in axes
+                    )
                     return OperandRank(max(1, count), exact=count == len(axes))
             return OperandRank(1, exact=False)
         if name in {"cshift", "eoshift", "spread", "unpack"}:
@@ -1937,7 +1933,7 @@ def excludes_scalar_object(
             wanted = "mask" if name == "unpack" else first
             for value, key in pair_actuals((first, "mask"), actuals):
                 if key == wanted:
-                    rank = infer_rank(value)
+                    rank = self.infer_rank(value)
                     return OperandRank(
                         max(1, rank.minimum + (name == "spread")), rank.exact
                     )
@@ -1950,64 +1946,66 @@ def excludes_scalar_object(
                 if dummy == "size":
                     return OperandRank(1)
                 if dummy == "mold":
-                    mold = infer_rank(value)
+                    mold = self.infer_rank(value)
             if mold.minimum:
                 return OperandRank(1)
             return mold
         if name in ELEMENTAL_INTRINSICS:
-            return infer_elemental_rank(
-                infer_rank(get_actual_value(item)) for item in actuals
+            return self.infer_elemental_rank(
+                get_actual_value(item) for item in actuals
             )
         return (
             OperandRank(0)
-            if scopes.is_scalar(argument, argument)
+            if self.scopes.is_scalar(argument, argument)
             else _UNKNOWN_RANK
         )
 
-    value = unwrap_parentheses(operand)
-    if kind_of(value) == "Array_Constructor":
-        return True
-    if _read_operand_type(value, value, scopes) is not None:
-        return True
-    path = read_path(value)
-    if path is not None:
-        for place, part in enumerate(list_path_parts(value), start=1):
-            if kind_of(part) != "Part_Ref" or not scopes.is_array(
-                path[:place], value
-            ):
-                continue
-            if any(
-                kind_of(index) == "Subscript_Triplet"
-                or infer_rank(index).minimum
-                for index in list_subscripts(part)
-            ):
-                return True
-        return False
-    if kind_of(value) != "Intrinsic_Function_Reference":
-        return False
+    def excludes_scalar_object(self, operand: Base) -> bool:
+        """Tell whether the value cannot be a scalar of derived type."""
+        value = unwrap_parentheses(operand)
+        if kind_of(value) == "Array_Constructor":
+            return True
+        if _read_operand_type(value, value, self.scopes) is not None:
+            return True
+        path = read_path(value)
+        if path is not None:
+            for place, part in enumerate(list_path_parts(value), start=1):
+                if kind_of(part) != "Part_Ref" or not self.scopes.is_array(
+                    path[:place], value
+                ):
+                    continue
+                if any(
+                    kind_of(index) == "Subscript_Triplet"
+                    or self.infer_rank(index).minimum
+                    for index in list_subscripts(part)
+                ):
+                    return True
+            return False
+        if kind_of(value) != "Intrinsic_Function_Reference":
+            return False
 
-    name = str(get_designator(value)).lower()
-    if name not in INTRINSIC_FUNCTIONS or not means_intrinsic(
-        name, value, scopes
-    ):
-        return False
+        name = str(get_designator(value)).lower()
+        if name not in INTRINSIC_FUNCTIONS or not means_intrinsic(
+            name, value, self.scopes
+        ):
+            return False
 
-    # Of the parser's intrinsics, only MERGE, TRANSFER and NULL can
-    # produce a scalar of derived type.
-    if name == "merge":
-        return any(
-            infer_rank(argument).minimum
-            or (
-                dummy in {"tsource", "fsource"}
-                and excludes_scalar_object(argument, scopes, read_declared_rank)
+        # Of the parser's intrinsics, only MERGE, TRANSFER and NULL can
+        # produce a scalar of derived type.
+        if name == "merge":
+            return any(
+                self.infer_rank(argument).minimum
+                or (
+                    dummy in {"tsource", "fsource"}
+                    and self.excludes_scalar_object(argument)
+                )
+                for argument, dummy in pair_actuals(
+                    INTRINSICS[name].keywords, list_actual_arguments(value)
+                )
             )
-            for argument, dummy in pair_actuals(
-                INTRINSICS[name].keywords, list_actual_arguments(value)
-            )
-        )
-    if name == "transfer":
-        return bool(infer_rank(value).minimum)
-    return name != "null"
+        if name == "transfer":
+            return bool(self.infer_rank(value).minimum)
+        return name != "null"
 
 
 def _read_operand_type(

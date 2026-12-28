@@ -79,9 +79,7 @@ from compiler.resident.callees import (
     INTRINSIC,
     INTRINSIC_ROUTINES,
     Callee,
-    OperandRank,
-    excludes_scalar_object,
-    infer_elemental_rank,
+    OperandRanks,
     means_intrinsic,
 )
 from compiler.resident.names import Variable
@@ -437,6 +435,9 @@ class _ArrayUses:
         # The names that are no use of the array they name, by identity.
         self.moved: set[int] = set()
 
+        # Array components by whole object reference in this scan.
+        self.held_arrays: dict[int, list[Binding]] = {}
+
         # Targets of defined assignments handled as calls.
         self.defined_assignment_targets: set[int] = set()
 
@@ -533,7 +534,12 @@ class _ArrayUses:
             or find_parent_of_kind(name, "Procedure_Designator") is not None
         ):
             return []
-        return self._list_object_arrays(name)
+        arrays = self.held_arrays.get(id(name))
+        if arrays is None:
+            arrays = self._list_object_arrays(name)
+            if arrays:
+                self.held_arrays[id(name)] = arrays
+        return arrays
 
     def _list_object_arrays(self, name: Base) -> list[Binding]:
         """Resolve a whole object, including a type-bound call receiver."""
@@ -775,14 +781,17 @@ class _ArrayUses:
             ):
                 arguments.append(site.call.receiver)
 
-            rank = infer_elemental_rank(
-                OperandRank.read_declared(self._read_declared_rank(argument))
-                for argument in arguments
-            )
+            rank = self._get_operand_ranks().infer_elemental_rank(arguments)
             return replace(result, rank=rank.minimum) if rank.exact else None
 
         scope = find_source_scope(self.analysis, value, self.routine.scope)
         return find_operand_type(self.analysis, scope, value)
+
+    def _get_operand_ranks(self) -> OperandRanks:
+        return OperandRanks(
+            self.facts.get_routine_scopes(self.routine),
+            self._read_declared_rank,
+        )
 
     def _read_declared_rank(self, argument: Base) -> int | None:
         """Count known axes, including results of source functions."""
@@ -821,10 +830,8 @@ class _ArrayUses:
             # If an overload takes that pair too, only defined assignment
             # is possible even for an unknown result.
             value = unwrap_parentheses(get_assignment_value(site.node))
-            scopes = self.facts.get_routine_scopes(self.routine)
-
-            defined = excludes_scalar_object(
-                value, scopes, self._read_declared_rank
+            defined = self._get_operand_ranks().excludes_scalar_object(
+                value
             ) or any(matches(item, left) for item in routines)
 
         if not defined:
