@@ -49,6 +49,8 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_written_in,
     open_file_reader,
+    read_attribute_entities,
+    read_implicit_types,
     require_header,
     run_parser,
     walk_ancestors,
@@ -527,6 +529,14 @@ class _Frame:
         return replace(
             self, active_iterators=self.active_iterators | {iterator}
         )
+
+
+class _DeclarationScope(NamedTuple):
+    """What a type declaration needs from its surrounding specification."""
+
+    arguments: set[str]
+    kinds: KindScope
+    contiguous: set[str]
 
 
 @dataclass(frozen=True)
@@ -1094,10 +1104,13 @@ class _Lowerer:
 
         `arguments` holds the routine's dummy argument names, such as
         `{"a", "x"}`.
-        Anything else in the part is rejected, except IMPLICIT NONE and the USE
-        of an intrinsic module, such as `use iso_fortran_env`.
+        Also accept CONTIGUOUS statements, IMPLICIT NONE and USE of an
+        intrinsic module, such as `use iso_fortran_env`.
         """
-        declarations: list[_Declaration] = []
+        # Report an unsupported separate shape statement before treating
+        # the CONTIGUOUS entity as a scalar based on its type alone.
+        statements: list[Base] = []
+        contiguous: set[str] = set()
         for child in node.content:
             kind = kind_of(child)
             if kind == "Type_Declaration_Stmt":
@@ -1129,9 +1142,9 @@ class _Lowerer:
                         )
                     continue
 
-                declarations.extend(
-                    self.read_declaration(child, arguments, kinds)
-                )
+                statements.append(child)
+            elif kind == "Contiguous_Stmt":
+                contiguous.update(read_attribute_entities(child))
             elif kind == "Use_Stmt" and (
                 use := read_use_statement(child)
             ).module in {*INTRINSIC_KINDS, *IEEE_MODULES}:
@@ -1143,9 +1156,8 @@ class _Lowerer:
                 for item in child.content:
                     if kind_of(item) == "Comment":
                         continue
-                    if (
-                        kind_of(item) != "Implicit_Stmt"
-                        or str(item).strip().upper() != "IMPLICIT NONE"
+                    if kind_of(item) != "Implicit_Stmt" or read_implicit_types(
+                        item
                     ):
                         raise self.make_error(
                             "only IMPLICIT NONE is supported", item
@@ -1155,23 +1167,28 @@ class _Lowerer:
                     f"unsupported specification statement {kind}: {child}",
                     child,
                 )
-        return declarations
+
+        scope = _DeclarationScope(arguments, kinds, contiguous)
+        return [
+            declaration
+            for statement in statements
+            for declaration in self.read_declaration(statement, scope)
+        ]
 
     def read_declaration(
-        self, node: Base, arguments: set[str], kinds: KindScope
+        self,
+        node: Base,
+        scope: _DeclarationScope,
     ) -> list[_Declaration]:
         """
         Read one type declaration statement into one record per declared name.
 
         For `real(8), intent(in) :: a(:), x`: the records of `a`, a REAL array
         of rank 1, and of `x`, a REAL scalar, both of intent `in`.
-
-        `arguments` holds the routine's dummy argument names, such as
-        `{"a", "x"}`.
         """
         type_node, attribute_list, entities = node.items
         dtype = self.convert_type_spec(
-            type_node, kinds, self.read_location(node)
+            type_node, scope.kinds, self.read_location(node)
         )
 
         attributes = self.read_declaration_attributes(
@@ -1179,7 +1196,7 @@ class _Lowerer:
         )
 
         return [
-            self.build_declared_name(node, entity, attributes, arguments, kinds)
+            self.build_declared_name(node, entity, attributes, scope)
             for entity in entities.items
         ]
 
@@ -1264,8 +1281,7 @@ class _Lowerer:
         node: Base,
         entity: Base,
         attributes: _DeclarationAttributes,
-        arguments: set[str],
-        kinds: KindScope,
+        scope: _DeclarationScope,
     ) -> _Declaration:
         """
         Check one name of a declaration statement and build its record.
@@ -1276,6 +1292,7 @@ class _Lowerer:
         `entity` is the name as declared, with its own shape and initializer
         if it has them, such as `c(2) = (/ 0.5d0, 2.0d0 /)`.
         """
+        arguments = scope.arguments
         name_node, entity_dimensions, length, initializer = entity.items
         name = str(name_node).lower()
         if length is not None or (
@@ -1299,8 +1316,10 @@ class _Lowerer:
             if attributes.dtype is ScalarType.LOGICAL:
                 raise self.make_error("LOGICAL arrays are unsupported", node)
 
-            bounds = self.read_array_bounds(node, shape, name, arguments, kinds)
-        elif attributes.contiguous:
+            bounds = self.read_array_bounds(
+                node, shape, name, arguments, scope.kinds
+            )
+        elif attributes.contiguous or name in scope.contiguous:
             raise self.make_error("CONTIGUOUS requires an array", node)
 
         intent = attributes.intent

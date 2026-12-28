@@ -36,9 +36,15 @@ from fparser.common.readfortran import (
     FortranStringReader,
     Line,
 )
+from fparser.common.splitline import splitquote
+from fparser.two import Fortran2003 as fortran2003
 from fparser.two.Fortran2003 import (
+    Dummy_Arg_Name_List,  # pyright: ignore[reportAttributeAccessIssue]
+    End_Select_Stmt,
     Execution_Part,
+    Execution_Part_Construct,
     Function_Subprogram,
+    Int_Expr,
     Internal_Subprogram_Part,
     Main_Program0,
     Module_Stmt,
@@ -56,7 +62,10 @@ from fparser.two.utils import (
     Base,
     BlockBase,
     EndStmtBase,
+    FortranSyntaxError,
     NoMatchError,
+    ScopingRegionMixin,
+    StmtBase,
     walk,
 )
 
@@ -166,6 +175,230 @@ def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
         return ([*content, *leading],)
 
 
+# The statement introducing the associate names of each construct.
+ASSOCIATION_HEADERS = {
+    "Associate_Construct": "Associate_Stmt",
+    "Select_Type_Construct": "Select_Type_Stmt",
+    "Select_Rank_Construct": "Select_Rank_Stmt",
+}
+
+
+def get_association_header(construct: Base) -> Base:
+    """Read the opening statement, past any leading comments."""
+    return require_part(construct, ASSOCIATION_HEADERS[kind_of(construct)])
+
+
+class Association(NamedTuple):
+    """An associate name and the expression it stands for."""
+
+    name: Base
+    selector: Base
+
+
+def list_associations(header: Base) -> list[Association]:
+    """Read associations, using the selector itself for SELECT RANK (x)."""
+    if kind_of(header) == "Associate_Stmt":
+        _, associations = header.items
+        return [
+            Association(name, selector)
+            for name, _, selector in (
+                item.items for item in list_children(associations)
+            )
+        ]
+
+    name, selector = header.items
+    return [Association(selector if name is None else name, selector)]
+
+
+class _AssociationScope(ScopingRegionMixin):
+    """Give each set of associate names its own fparser symbol table."""
+
+    def get_scope_name(self) -> str:
+        # Distinguish even unnamed constructs in this parse.
+        # The table lives only for the parse and ':' cannot occur in a name.
+        return f"associate:{id(self)}"
+
+
+class Associate_Stmt(fortran2003.Associate_Stmt, _AssociationScope):
+    """Open the scope of the aliases after reading their selectors."""
+
+
+class Select_Type_Stmt(fortran2003.Select_Type_Stmt, _AssociationScope):
+    """Open the scope of the type associate."""
+
+
+class Select_Rank_Stmt(StmtBase, _AssociationScope):
+    """Select the rank of a Dummy argument, optionally under another name."""
+
+    @staticmethod
+    def match(string: str):
+        match = re.fullmatch(
+            r"select\s+rank\s*\(\s*(?:(\w+)\s*=>\s*)?(\w+)\s*\)", string, re.I
+        )
+        if match:
+            return Name(match[1]) if match[1] else None, Name(match[2])
+        return None
+
+    def get_start_name(self) -> str | None:
+        return get_construct_name(self)
+
+    def tostr(self) -> str:
+        alias, selector = self.items
+        prefix = f"{alias} => " if alias is not None else ""
+        return f"SELECT RANK ({prefix}{selector})"
+
+
+class Select_Rank_Case_Stmt(StmtBase):
+    """Open one branch, such as RANK (1), RANK (*) or RANK DEFAULT."""
+
+    @staticmethod
+    def match(string: str):
+        match = re.fullmatch(
+            r"rank(?:\s+default\b|\s*\((.+)\))\s*(\w+)?", string, re.I
+        )
+        if match is None:
+            return None
+
+        name = Name(match[2]) if match[2] else None
+        if match[1] is None:
+            return "RANK DEFAULT", None, name
+
+        rank = match[1].strip()
+        return "RANK", "*" if rank == "*" else Int_Expr(rank), name
+
+    def get_guard_key(self) -> str:
+        """Compare guard names and literals without evaluating expressions."""
+        keyword, rank, _ = self.items
+        if rank is None:
+            return keyword
+        if rank == "*":
+            return "*"
+
+        value = unwrap_parentheses(rank)
+        negative = False
+        while kind_of(value) == "Level_2_Unary_Expr":
+            if get_operator(value) == "-":
+                negative = not negative
+            (operand,) = list_operands(value)
+            value = unwrap_parentheses(operand)
+
+        if kind_of(value) == "Int_Literal_Constant":
+            digits, _ = value.items
+            key = digits.lstrip("0") or "0"
+        else:
+            parts, _ = splitquote(str(value), lower=True)
+            key = "".join(parts)
+        return "-" + key if negative and key != "0" else key
+
+    def get_end_name(self) -> str | None:
+        _, _, name = self.items
+        return str(name) if name is not None else None
+
+    def tostr(self) -> str:
+        keyword, rank, name = self.items
+        guard = keyword if rank is None else f"{keyword} ({rank})"
+        return guard if name is None else f"{guard} {name}"
+
+
+class Select_Rank_Construct(BlockBase):
+    """Match SELECT RANK and its named or unnamed branches."""
+
+    @staticmethod
+    def match(reader: FortranReaderBase):
+        block = BlockBase.match(
+            Select_Rank_Stmt,
+            [Select_Rank_Case_Stmt, Execution_Part_Construct],
+            End_Select_Stmt,
+            reader,
+            match_names=True,
+            strict_match_names=True,
+            match_name_classes=(Select_Rank_Case_Stmt,),
+        )
+        if block:
+            # Check repeated guards without evaluating constant expressions.
+            guards: set[str] = set()
+            for node in block[0]:
+                if isinstance(node, Select_Rank_Case_Stmt):
+                    guard = node.get_guard_key()
+                    if guard in guards:
+                        raise FortranSyntaxError(
+                            reader, "duplicate RANK branch"
+                        )
+                    guards.add(guard)
+                elif not guards and kind_of(node) not in {
+                    "Comment",
+                    "Select_Rank_Stmt",
+                    "End_Select_Stmt",
+                }:
+                    raise FortranSyntaxError(reader, "expected a RANK branch")
+        return block
+
+
+class Declaration_Type_Spec(Base):
+    """Match assumed type on a Dummy argument."""
+
+    @staticmethod
+    def match(string: str):
+        if re.fullmatch(r"type\s*\(\s*\*\s*\)", string, re.I):
+            return "TYPE", "*"
+        return None
+
+    def tostr(self) -> str:
+        return "TYPE(*)"
+
+
+class Assumed_Rank_Spec(Base):
+    """The array spec of an assumed-rank Dummy argument has no axes."""
+
+    @staticmethod
+    def match(string: str):
+        return () if string == ".." else None
+
+    def tostr(self) -> str:
+        return ".."
+
+
+class Implicit_Stmt(StmtBase):
+    """Match the Fortran 2018 list after IMPLICIT NONE."""
+
+    @staticmethod
+    def match(string: str):
+        match = re.fullmatch(r"implicit\s+none\s*\(([^()]*)\)", string, re.I)
+        if match is None:
+            return None
+
+        text = match[1].strip().upper()
+        specs = [item.strip() for item in text.split(",")] if text else []
+        unique = set(specs)
+        if unique - {"TYPE", "EXTERNAL"} or len(specs) != len(unique):
+            return None
+        return (tuple(specs),)
+
+    def get_specifiers(self) -> tuple[str, ...]:
+        """Read the specifiers in source order, in upper case."""
+        (specifiers,) = self.items
+        return specifiers
+
+    def tostr(self) -> str:
+        return f"IMPLICIT NONE ({', '.join(self.get_specifiers())})"
+
+
+class Contiguous_Stmt(StmtBase):
+    """Give each listed variable the CONTIGUOUS attribute."""
+
+    @staticmethod
+    def match(string: str):
+        if match := re.fullmatch(
+            r"contiguous\b\s*(?:::)?\s*(.+)", string, re.I
+        ):
+            return (Dummy_Arg_Name_List(match[1]),)
+        return None
+
+    def tostr(self) -> str:
+        (names,) = self.items
+        return f"CONTIGUOUS :: {names}"
+
+
 @cache
 def load_parser() -> type[Program]:
     """
@@ -180,6 +413,17 @@ def load_parser() -> type[Program]:
         # Only after CONTAINS, where a routine list cannot appear.
         Base.subclasses["Module_Subprogram"].append(Separate_Module_Subprogram)
         Base.subclasses[End_Routine_Stmt.__name__] = []
+
+        Base.subclasses["Array_Spec"].append(Assumed_Rank_Spec)
+        Base.subclasses["Declaration_Type_Spec"].append(Declaration_Type_Spec)
+        Base.subclasses["Implicit_Stmt"].append(Implicit_Stmt)
+
+        # fparser flattens the grammar into alternatives for each context.
+        for rules in Base.subclasses.values():
+            if any(rule.__name__ == "Value_Stmt" for rule in rules):
+                rules.append(Contiguous_Stmt)
+            if any(rule.__name__ == "Select_Type_Construct" for rule in rules):
+                rules.append(Select_Rank_Construct)
 
         # Without a PROGRAM statement, fparser drops the other units.
         parser.match = staticmethod(_match_units)
@@ -576,6 +820,13 @@ def _declare_in_scopes(
         enter_scope(name, node)
         scope = SYMBOL_TABLES.current_scope
         assert scope is not None
+        if isinstance(node, _AssociationScope):
+            # An alias such as abs => x shadows ABS even when its
+            # subscripts would be valid arguments of the intrinsic.
+            for association in list_associations(node):
+                scope.add_data_symbol(str(association.name), "variable")
+            return
+
         declared = declarations.get(_read_scope_names(scope), _Declarations())
         for routine in declared.routines:
             scope.add_data_symbol(routine, "routine")
@@ -591,11 +842,25 @@ def _declare_in_scopes(
         if extends or inherits or (cut_from_module and top_routine):
             _use_unknown_module(scope)
 
+    # fparser looks up both opening statements in the module directly.
+    # Its own rules do not open scopes for these associate names.
+    associate, select_type = (
+        fortran2003.Associate_Stmt,
+        fortran2003.Select_Type_Stmt,
+    )
+    fortran2003.Associate_Stmt, fortran2003.Select_Type_Stmt = (
+        Associate_Stmt,
+        Select_Type_Stmt,
+    )
     SYMBOL_TABLES.enter_scope = enter_declaring
     try:
         yield
     finally:
         del SYMBOL_TABLES.enter_scope
+        fortran2003.Associate_Stmt, fortran2003.Select_Type_Stmt = (
+            associate,
+            select_type,
+        )
 
 
 def _read_scope_names(scope: SymbolTable) -> _ScopeNames:
@@ -1288,14 +1553,33 @@ def list_constant_names(statement: Base) -> list[str]:
     ]
 
 
+def list_implicit_statements(spec: Base | None) -> Iterator[Base]:
+    """Yield IMPLICIT statements of this specification, excluding interfaces."""
+    for item in list_children(find_part(spec, "Implicit_Part")):
+        if kind_of(item) == "Implicit_Stmt":
+            yield item
+
+
+def requires_explicit_external(spec: Base | None) -> bool:
+    """Tell whether this specification part requires explicit EXTERNAL."""
+    return any(
+        isinstance(item, Implicit_Stmt) and "EXTERNAL" in item.get_specifiers()
+        for item in list_implicit_statements(spec)
+    )
+
+
 def read_implicit_types(statement: Base) -> dict[str, str] | None:
     """
     Read the type that an IMPLICIT statement gives each lower-case letter.
 
     ``{"a": "REAL", "b": "REAL", "i": "INTEGER"}`` for
-    ``implicit real (a-b), integer (i)``; None for IMPLICIT NONE.
+    ``implicit real (a-b), integer (i)``. None when implicit typing is
+    forbidden, an empty mapping when only EXTERNAL is required.
     """
-    specs = statement.items[0]
+    if isinstance(statement, Implicit_Stmt):
+        return {} if statement.get_specifiers() == ("EXTERNAL",) else None
+
+    (specs,) = statement.items
     if isinstance(specs, str):
         return None
 
@@ -1657,6 +1941,60 @@ def get_array_specs(statement: Base) -> dict[str, Base | None]:
     return specs
 
 
+# Statements that may give Dummy arguments an array specification.
+ARRAY_ATTRIBUTES = frozenset(
+    {"Dimension_Stmt", "Target_Stmt", "Allocatable_Stmt", "Pointer_Stmt"}
+)
+
+_NAME_LIST_ATTRIBUTES = frozenset(
+    {
+        "Asynchronous_Stmt",
+        "Contiguous_Stmt",
+        "Intent_Stmt",
+        "Optional_Stmt",
+        "Value_Stmt",
+        "Volatile_Stmt",
+    }
+)
+
+
+@dataclass
+class AttributeStatements:
+    """Attributes given separately from the type in one specification part."""
+
+    names_by_kind: dict[str, set[str]] = field(default_factory=dict)
+    assumed_rank: dict[str, Base] = field(default_factory=dict)
+
+    def get_contiguous_names(self) -> set[str]:
+        """Get the names given CONTIGUOUS in this scope."""
+        return self.names_by_kind.get("Contiguous_Stmt", set())
+
+
+def read_attribute_entities(statement: Base) -> dict[str, Base | None]:
+    """Read each listed name in order and any shape its statement gives."""
+    kind = kind_of(statement)
+    if kind in ARRAY_ATTRIBUTES:
+        return get_array_specs(statement)
+    if kind in _NAME_LIST_ATTRIBUTES:
+        return dict.fromkeys(list_entity_names(statement))
+    return {}
+
+
+def read_attribute_statements(spec: Base | None) -> AttributeStatements:
+    """Collect names and assumed ranks given by separate attributes."""
+    attributes = AttributeStatements()
+    for statement in list_children(spec):
+        if specs := read_attribute_entities(statement):
+            kind = kind_of(statement)
+            attributes.names_by_kind.setdefault(kind, set()).update(specs)
+            attributes.assumed_rank.update(
+                (name, shape)
+                for name, shape in specs.items()
+                if isinstance(shape, Assumed_Rank_Spec)
+            )
+    return attributes
+
+
 def _inherit_declarations(header: Base) -> Iterator[Base]:
     """
     Keep declarations of the dummy arguments and function result.
@@ -1677,17 +2015,8 @@ def _inherit_declarations(header: Base) -> Iterator[Base]:
             "External_Stmt",
         }:
             declared = list_declared_names(statement)
-        elif kind in {"Intent_Stmt", "Value_Stmt", "Optional_Stmt"}:
-            declared = list_entity_names(statement)
-        elif kind in {
-            "Dimension_Stmt",
-            "Pointer_Stmt",
-            "Target_Stmt",
-            "Allocatable_Stmt",
-        }:
-            declared = list(get_array_specs(statement))
         else:
-            continue
+            declared = list(read_attribute_entities(statement))
 
         if names.isdisjoint(declared):
             continue
@@ -2227,6 +2556,118 @@ def get_label(statement: Base) -> int | None:
     without a label.
     """
     return getattr(getattr(statement, "item", None), "label", None)
+
+
+def is_variable_name(node: Base, non_variable_ids: set[int]) -> bool:
+    """Can this Name refer to a variable after excluding syntax-only names?"""
+    return kind_of(node) == "Name" and id(node) not in non_variable_ids
+
+
+def walk_variable_names(node: NodeOrSequence) -> Iterator[Base]:
+    """Yield names that can refer to variables in the enclosing scope."""
+    other = collect_other_names(node)
+    for item in walk_nodes(node):
+        if is_variable_name(item, other):
+            yield item
+
+
+class IndexScope(NamedTuple):
+    """Indices local to a construct and the parts where they are visible."""
+
+    construct: Base
+    indices: list[Base]
+    body: Sequence[Base]
+
+
+def read_index_scope(node: Base) -> IndexScope:
+    """
+    Read the scope of an array constructor's implied DO or a FORALL header.
+
+    FORALL and DO CONCURRENT share a header.
+    The indices are local in the mask and body, but the bounds can
+    still refer to variables of the enclosing scope.
+    """
+    if kind_of(node) == "Ac_Implied_Do":
+        values, control = node.items
+        return IndexScope(node, [get_counted_variable(control)], [values])
+
+    triplets, mask = node.items
+    indices = [get_counted_variable(item) for item in list_children(triplets)]
+    construct = next(
+        (
+            above
+            for above in walk_ancestors(node)
+            if kind_of(above) == "Forall_Stmt"
+            or kind_of(above).endswith("_Construct")
+        ),
+        node,
+    )
+    body = list(list_children(construct)[1:]) if construct is not node else []
+    if mask is not None:
+        body.append(mask)
+
+    return IndexScope(construct, indices, body)
+
+
+def collect_other_names(node: NodeOrSequence) -> set[int]:
+    """
+    Collect the ids of the names in ``node`` that are no variables of the
+    scope.
+
+    They are components, such as ``x`` in ``p%x``, the names of type-bound
+    routines, keywords of arguments, explicit aliases, local indices and
+    construct names.
+    """
+    found: set[int] = set()
+    for item in walk_nodes(node):
+        kind = kind_of(item)
+        if kind == "Data_Ref":
+            found.update(
+                id(
+                    get_designator(part)
+                    if kind_of(part) == "Part_Ref"
+                    else part
+                )
+                for part in list_reference_parts(item)[1:]
+            )
+        elif kind in {"Ac_Implied_Do", "Forall_Header"}:
+            scope = read_index_scope(item)
+            names = {str(index).lower() for index in scope.indices}
+            found.update(map(id, scope.indices))
+            found.update(
+                id(name)
+                for name in walk_nodes(scope.body)
+                if kind_of(name) == "Name" and str(name).lower() in names
+            )
+        elif kind == "Procedure_Designator":
+            _, _, bound_name = item.items
+            found.add(id(bound_name))
+        elif isinstance(item, EndStmtBase) or kind in {
+            "Case_Stmt",
+            "Cycle_Stmt",
+            "Else_If_Stmt",
+            "Else_Stmt",
+            "Elsewhere_Stmt",
+            "Exit_Stmt",
+            "Masked_Elsewhere_Stmt",
+            "Select_Rank_Case_Stmt",
+            "Type_Guard_Stmt",
+        }:
+            # The optional trailing name refers to the construct itself.
+            *_, construct_name = item.items
+            if construct_name is not None:
+                found.add(id(construct_name))
+        elif kind in ASSOCIATION_HEADERS.values():
+            # With no explicit alias, the selector itself is still read.
+            found.update(
+                id(name)
+                for name, selector in list_associations(item)
+                if name is not selector
+            )
+        elif kind in KEYWORD_ARGUMENTS:
+            keyword, _ = item.items
+            found.add(id(keyword))
+    return found
 
 
 def get_left_construct_name(statement: Base) -> str | None:

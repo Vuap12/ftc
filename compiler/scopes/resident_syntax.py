@@ -25,6 +25,7 @@ from fparser.two.utils import Base, walk
 from compiler.frontend.arguments import find_sole_actual, pair_actuals
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
+    collect_other_names,
     find_do_counter,
     find_part,
     get_allocation_object,
@@ -78,8 +79,17 @@ INQUIRIES = frozenset(_INQUIRY_ARGUMENT)
 
 # The statements that open the parts of a construct whose own statements are
 # host code.
+# A BLOCK evaluates specification expressions on entry, so
+# their Host access must precede the BLOCK and all its declarations.
 CONSTRUCT_HEADERS = frozenset(
-    {"If_Then_Stmt", "Else_If_Stmt", "Associate_Stmt", "Select_Case_Stmt"}
+    {
+        "If_Then_Stmt",
+        "Else_If_Stmt",
+        "Associate_Stmt",
+        "Select_Case_Stmt",
+        "Block_Stmt",
+        "Specification_Part",
+    }
 )
 
 # The inquiry that says whether an array with the attribute exists.
@@ -124,6 +134,7 @@ CONDITIONAL = frozenset(
         "Forall_Construct",
         "Forall_Stmt",
         "Select_Type_Construct",
+        "Select_Rank_Construct",
     }
 )
 
@@ -159,6 +170,11 @@ UNRESOLVED = "$unresolved"
 
 # The first part of the names that generated code gives to what it declares.
 GENERATED = "fort_"
+
+# Names a host access block can import alongside generated locals.
+HOST_C_IMPORTS = ("c_loc", "c_size_t")
+HOST_RUNTIME_IMPORT = "resident"
+HOST_IMPORTS = frozenset((*HOST_C_IMPORTS, HOST_RUNTIME_IMPORT))
 
 # The most characters a Fortran name may have.
 NAME_LENGTH = 63
@@ -281,29 +297,6 @@ def list_subscripts_of(reference: Base) -> tuple[Base, ...]:
     """
     listed = reference.items[1]
     return tuple(listed.items) if kind_of(listed) == SUBSCRIPTS else (listed,)
-
-
-def collect_other_names(node: Base) -> set[int]:
-    """
-    Collect the ids of the names in ``node`` that are no variables of the
-    scope.
-
-    They are components, such as ``x`` in ``p%x``, the names of type-bound
-    routines and the keywords of arguments.
-    """
-    found: set[int] = set()
-    for item in walk_nodes(node):
-        kind = kind_of(item)
-        if kind == "Data_Ref":
-            found.update(
-                id(part.items[0] if kind_of(part) == "Part_Ref" else part)
-                for part in item.items[1:]
-            )
-        elif kind == "Procedure_Designator":
-            found.add(id(item.items[2]))
-        elif kind in {"Actual_Arg_Spec", "Component_Spec"}:
-            found.add(id(item.items[0]))
-    return found
 
 
 class NamedArray(NamedTuple):

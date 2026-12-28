@@ -553,6 +553,8 @@ class Rewriter:
         line = get_first_line(statement) or 1
         written = WrittenLines()
         written.add(str(header), FileLine(path, line))
+        if helper.scope.requires_external:
+            written.add("implicit none (external)", FileLine(path, line))
         for declaration in list_children(
             find_part(helper.scope.node, "Specification_Part")
         ):
@@ -584,14 +586,16 @@ class Rewriter:
 
         Returns None for one that the copy does without: IMPLICIT, a comment,
         a USE, and a declaration of nothing but constants that the entry
-        declares or is given. Raises an error for any other statement that is
-        not a type declaration, and for a type or an attribute that an entry
-        cannot take.
+        declares or is given. Keep CONTIGUOUS statements with the declarations.
+        Reject other statements, types or attributes that an Entry cannot take.
         """
         if kind_of(declaration) in {"Implicit_Part", "Comment", "Use_Stmt"}:
             # Original imported constants are resolved below.
             # An unused intrinsic IEEE import does not move its caller's guards.
             return None
+
+        if kind_of(declaration) == "Contiguous_Stmt":
+            return str(declaration)
 
         if kind_of(declaration) != "Type_Declaration_Stmt":
             raise CompilationError(

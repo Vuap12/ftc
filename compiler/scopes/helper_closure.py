@@ -219,7 +219,9 @@ def is_pure(
 
         child = find_helper_of(analysis, helper, node.items[0])
         if child is not None:
-            if not is_pure(analysis, child, visiting):
+            if child.scope.assumed_rank or not is_pure(
+                analysis, child, visiting
+            ):
                 return False
 
             # What the callee may change of what it is handed, the helper
@@ -512,6 +514,12 @@ def collect_helper_closure(
                     )
                 continue
 
+            if helper.scope.assumed_rank:
+                dummy = min(helper.scope.assumed_rank)
+                raise CompilationError(
+                    f"assumed-rank dummy requires host execution: {helper.qualified}::{dummy}"
+                )
+
             if helper.qualified in active:
                 raise CompilationError(
                     "recursive inline numerical helper closure is unsupported"
@@ -519,11 +527,6 @@ def collect_helper_closure(
 
             if helper.qualified in result:
                 continue
-
-            if not is_pure(analysis, helper):
-                raise CompilationError(
-                    "inline numerical helper changes or keeps more than its own arguments and locals"
-                )
 
             if (
                 len(active) + 1 >= analysis.depth_limit
@@ -537,6 +540,13 @@ def collect_helper_closure(
             active.append(helper.qualified)
             visit(helper, helper.execution)
             active.pop()
+
+            # Report a nested assumed-rank dependency before the general
+            # purity check rejects the caller for an unknown argument.
+            if not is_pure(analysis, helper):
+                raise CompilationError(
+                    "inline numerical helper changes or keeps more than its own arguments and locals"
+                )
 
     for loop in loops:
         visit(routine, loop)

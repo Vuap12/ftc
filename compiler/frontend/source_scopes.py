@@ -2,7 +2,7 @@
 The scopes of the analysed sources: what their names are declared as, and what a
 name means in a scope.
 
-A scope is a module, a routine, or a BLOCK or ASSOCIATE construct.
+A scope is a module, a routine, a BLOCK or a construct with associate names.
 Which scope gives a name its meaning is what ``resolver.Resolver`` says.
 """
 
@@ -24,8 +24,10 @@ from compiler.frontend.resolver import (
 from compiler.frontend.syntax import (
     find_dimension,
     find_entity_shape,
+    find_part,
     kind_of,
     list_children,
+    requires_explicit_external,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 
@@ -169,7 +171,11 @@ class Scope:
     kinds: KindScope = field(default_factory=KindScope)
     bindings: dict[str, Binding] = field(default_factory=lambda: {})
 
-    # The aliases of an ASSOCIATE whose selectors are not followed: inside it
+    # Dummy arguments of unknown rank and aliases that depend on them.
+    # Neither has a fixed-rank Binding that an Entry could use.
+    assumed_rank: set[str] = field(default_factory=set)
+
+    # Aliases of ASSOCIATE or SELECT TYPE that are not followed: inside it
     # they name nothing, neither what the enclosing scopes call so nor a
     # routine.
     hidden: set[str] = field(default_factory=lambda: set())
@@ -193,7 +199,7 @@ class Scope:
     intrinsic_routines: dict[str, str] = field(default_factory=lambda: {})
     intrinsic_wildcards: set[str] = field(default_factory=lambda: set())
 
-    # The routine, BLOCK or ASSOCIATE a scope is, as ``module::routine...``; a
+    # The routine or construct a scope is, as ``module::routine...``; a
     # module's scope has none.
     qualified: str = field(init=False, repr=False, compare=False)
 
@@ -202,6 +208,19 @@ class Scope:
     component_types: dict[str, ComponentSchema] = field(
         default_factory=lambda: {}, repr=False, compare=False
     )
+
+    @cached_property
+    def requires_external(self) -> bool:
+        """Tell whether this scope or a host requires explicit EXTERNAL."""
+        return requires_explicit_external(
+            find_part(self.node, "Specification_Part")
+        ) or (self.parent is not None and self.parent.requires_external)
+
+    def has_assumed_rank(self) -> bool:
+        """Tell whether this scope or a host names assumed-rank data."""
+        return bool(self.assumed_rank) or (
+            self.parent is not None and self.parent.has_assumed_rank()
+        )
 
     def evaluate_constant(self, node: KindValue) -> int:
         """

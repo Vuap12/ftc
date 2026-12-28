@@ -37,6 +37,7 @@ from compiler.frontend.changed_references import (
 from compiler.frontend.component_bindings import (
     ComponentAccess,
     Member,
+    find_assumed_rank_scope,
     find_declaring_type,
     find_member,
     find_source_scope,
@@ -52,6 +53,7 @@ from compiler.frontend.source_effects import (
     SourceEffects,
 )
 from compiler.frontend.syntax import (
+    collect_other_names,
     find_parent_begun_by,
     find_parent_of_kind,
     find_parent_past,
@@ -61,6 +63,7 @@ from compiler.frontend.syntax import (
     get_namelist_group,
     get_result_name,
     get_specifier,
+    is_variable_name,
     kind_of,
     list_actual_arguments,
     list_children,
@@ -108,6 +111,8 @@ from compiler.scopes.resident_syntax import (
     DERIVED_TYPE,
     DO_STATEMENT,
     EXISTS,
+    GENERATED,
+    HOST_IMPORTS,
     LEAVING,
     OPAQUE,
     REENTRANT,
@@ -117,7 +122,6 @@ from compiler.scopes.resident_syntax import (
     collect_allocation_shapes,
     collect_assigned_names,
     collect_inquired_arguments,
-    collect_other_names,
     collect_pointer_objects,
     find_allocation_test,
     is_dummy_resource,
@@ -170,7 +174,11 @@ def _is_section_in_place(
 
 
 def build_statement_form(
-    facts: ExportFacts, routine: Routine, nodes: Sequence[Base]
+    facts: ExportFacts,
+    routine: Routine,
+    nodes: Sequence[Base],
+    *,
+    conditional_access: bool,
 ) -> StatementForm:
     """
     Build the record of the shape of host statements.
@@ -181,7 +189,8 @@ def build_statement_form(
     one-line IF comes with its ``condition``, the names in it and its
     ``action``, so that the access can go inside the condition. ``leaves`` says
     that control can leave from inside (RETURN, GOTO, EXIT ...), past whatever
-    follows.
+    follows. With conditional access disabled the whole IF must follow
+    the access.
 
     For ``if (n > 0) return``:
 
@@ -204,7 +213,7 @@ def build_statement_form(
             kind_of(item) in LEAVING for node in nodes for item in walk(node)
         ),
     }
-    if form["kind"] == "If_Stmt":
+    if conditional_access and form["kind"] == "If_Stmt":
         condition, action = nodes[0].items[0], nodes[0].items[1]
 
         # USE and ASSOCIATE can give one array several names.
@@ -384,6 +393,13 @@ class ArrayUses(NamedTuple):
     # ``is_askable_pointer``).
     pointers: set[str]
 
+    # Whether assumed-rank access needs publication because the host
+    # cannot name the array in a runtime block.
+    needs_rank_publication: bool = False
+
+    # A reference to an assumed-rank Dummy of the enclosing Routine.
+    captures_assumed_rank: bool = False
+
     # Expressions evaluated before replacement and objects that can
     # survive failure of a multi-object DEALLOCATE with STAT.
     before_release: tuple[Base, ...] = ()
@@ -411,6 +427,8 @@ class _ArrayUses:
         self.written: set[str] = set()
         self.released: set[str] = set()
         self.changed: set[int] = set()
+        self.needs_rank_publication = False
+        self.captures_assumed_rank = False
 
         # The names that are whole arrays handed to a routine, by identity.
         self.passed: set[int] = set()
@@ -615,7 +633,14 @@ class _ArrayUses:
         """
         analysis = self.analysis
         callee = find_routine(analysis, target.routine) if target else None
-        for value, dummy in bind_actuals(callee, arguments, target):
+        for actual in bind_actuals(callee, arguments, target):
+            value, dummy = actual.value, actual.dummy
+            if actual.assumed_rank:
+                # The callee cannot request Host access without a known
+                # rank, so the caller takes the array before handing it on.
+                self.elsewhere.update(self._note_written_argument(value))
+                continue
+
             if may_change_actual(self.facts, callee, dummy):
                 self._note_written_argument(value)
             if kind_of(value) == "Data_Ref" and self.list_held_arrays(value):
@@ -669,12 +694,14 @@ class _ArrayUses:
                 self.passed.add(id(named))
                 self.sectioned.add(id(named))
 
-    def _note_written_argument(self, value: Base) -> None:
-        """Note what a callee may change through one actual argument."""
+    def _note_written_argument(self, value: Base) -> set[str]:
+        """Record and return the arrays this argument may change."""
         self.changed.add(id(value))
-        self.written.update(
-            self.collect_named_arrays(value) | self.find_component_array(value)
+        arrays = self.collect_named_arrays(value) | self.find_component_array(
+            value
         )
+        self.written.update(arrays)
+        return arrays
 
     def _find_held_array(self, reference: Base) -> Binding | None:
         """
@@ -888,8 +915,8 @@ class _ArrayUses:
 
         for target in found.routines:
             if target.routine.startswith(INTRINSIC):
-                for value, _dummy in bind_actuals(None, call.actuals):
-                    self._note_written_argument(value)
+                for actual in bind_actuals(None, call.actuals):
+                    self._note_written_argument(actual.value)
                 continue
             self.note_arguments(call.actuals, target)
             if target.passed and call.receiver is not None:
@@ -1236,10 +1263,38 @@ class _ArrayUses:
         ``inquired`` is as in ``note_components_in``.
         """
         skipped = {*inquired, *self.moved}
-        for name in walk_nodes(node, Name):
-            binding = (
-                self.find_binding(name) if id(name) not in self.others else None
-            )
+        scope = find_source_scope(self.analysis, node, self.routine.scope)
+
+        has_assumed_rank = scope.has_assumed_rank()
+
+        # Check indirect calls too, as a fixed-rank wrapper may pass
+        # the caller's array to an assumed-rank Routine.
+        calls_rank_dependent = not self.facts.rank_dependent.isdisjoint(
+            self.calls
+        )
+        for name in walk_nodes(node):
+            if not is_variable_name(name, self.others):
+                continue
+
+            # A caller can usually take the actual by name.
+            # If a runtime import or generated local could hide a name
+            # in the call, publish in a separate block instead.
+            if has_assumed_rank or calls_rank_dependent:
+                identifier = str(name).lower()
+                if identifier in HOST_IMPORTS or identifier.startswith(
+                    GENERATED
+                ):
+                    self.needs_rank_publication = True
+
+            if has_assumed_rank:
+                owner = find_assumed_rank_scope(self.analysis, scope, name)
+                if owner is not None:
+                    self.needs_rank_publication = True
+                    if owner is self.routine.scope.parent:
+                        self.captures_assumed_rank = True
+                    continue
+
+            binding = self.find_binding(name)
             if binding is None or id(name) in skipped:
                 continue
 
@@ -1313,6 +1368,8 @@ class _ArrayUses:
         )
         return ArrayUses(
             arrays=self.arrays,
+            needs_rank_publication=self.needs_rank_publication,
+            captures_assumed_rank=self.captures_assumed_rank,
             before_release=tuple(self.before_release),
             calls=self.calls | ({OPAQUE} if unknown else set()),
             elsewhere=self.elsewhere,

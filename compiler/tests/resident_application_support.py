@@ -23,7 +23,7 @@ from compiler.resident.project import (
     prepare,
 )
 from compiler.tests.native_support import detect_compute_capability
-from compiler.tests.source_paths import resolve_source
+from compiler.tests.source_paths import RUNTIME, resolve_source
 
 BOX = Path(__file__).resolve().parent / "apps/box"
 UNITS = (
@@ -59,6 +59,20 @@ BOX_SELECTION = Selection(
     ),
     minimum_nests=16,
 )
+
+
+def list_prepared_fortran(prepared: PreparedProject) -> list[Path]:
+    """List runtime modules, Entry interfaces and host sources."""
+    return [
+        RUNTIME / "scoped_memory.f90",
+        RUNTIME / "resident_domain.f90",
+        RUNTIME / "resident_application.f90",
+        *(
+            Path(entry) / "shared_interface.f90"
+            for entry in prepared["entries"]
+        ),
+        *(Path(row["resident"]) for row in prepared["sources"]),
+    ]
 
 
 def find_fortran_compiler():

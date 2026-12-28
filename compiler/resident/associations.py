@@ -45,9 +45,10 @@ In the body of an inner ASSOCIATE construct, its associate names hide the
 outer ones of the same name: such a name there stands for the inner
 construct's variable and stays. A construct stays as it is where another
 scope inside it hides one of its associate names: a SELECT TYPE or BLOCK
-construct, or an index of a DO CONCURRENT, a FORALL or an implied DO in an
+construct, or an index of a DO CONCURRENT, FORALL or implied DO in an
 array constructor. It stays too where an inner scope hides a name that a
-selector reads, and uses that selector's associate name.
+selector reads, and uses that selector's associate name. Continued names
+and keywords around SELECT RANK can also prevent text substitution.
 
 A construct is written out by whole lines. It stays as it is where another
 statement shares a line with its ASSOCIATE or END ASSOCIATE statement, or
@@ -62,6 +63,7 @@ nodes may call a function for **Specialization** (``list_given_names``,
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -83,30 +85,36 @@ from compiler.frontend.changed_references import (
 )
 from compiler.frontend.resolver import Declared, Unknown
 from compiler.frontend.syntax import (
+    ASSOCIATION_HEADERS,
+    Association,
     find_index_of,
     find_parent_of_kind,
     find_part,
     get_actual_value,
     get_assignment_target,
+    get_association_header,
     get_counted_variable,
     get_keyword_argument,
+    get_label,
     get_namelist_group,
     get_reference_name,
     is_inside,
     kind_of,
     list_actual_arguments,
-    list_children,
+    list_associations,
     list_reference_parts,
     parse_fortran,
     read_base_name,
-    require_part,
+    read_index_scope,
     unwrap_substring,
     walk_ancestors,
+    walk_variable_names,
 )
 from compiler.resident.editing import (
     Edit,
     apply_edits,
     change_outside_literals,
+    mask_source,
     shares_lines,
 )
 from compiler.resident.names import (
@@ -168,13 +176,6 @@ SELECTOR_REDUCTIONS = frozenset(
 # they are given it: ``lbound(a, 1)`` and ``lbound(a, dim=1)``, but not
 # ``lbound(a)``.
 BOUND_INTRINSICS = frozenset({"lbound", "ubound"})
-
-# The constructs that give associate names, each with the statement that gives
-# them.
-_OPENINGS = {
-    "Associate_Construct": "Associate_Stmt",
-    "Select_Type_Construct": "Select_Type_Stmt",
-}
 
 
 class AssociationRecord(TypedDict, total=False):
@@ -259,17 +260,13 @@ def expand_associations(
             return text, records
 
         first, last = read_line_span(written)
+        replacement = _write_out(written, lines)
         text = "".join(
-            apply_edits(lines, [Edit(first, last, _write_out(written, lines))])
+            apply_edits(lines, [Edit(first, last, list(replacement.values()))])
         )
 
-        # The lines that are left of the construct are those of its body.
-        body_first, body_last = _read_body_span(written)
-        given = [
-            *given[: first - 1],
-            *given[body_first - 1 : body_last],
-            *given[last:],
-        ]
+        # Keep the original line of each body statement and branch target.
+        given[first - 1 : last] = [given[number - 1] for number in replacement]
 
 
 def _walk_constructs(
@@ -342,34 +339,23 @@ def write_out_association(
     return (
         None
         if construct is None
-        else Edit(*read_line_span(construct), _write_out(construct, lines))
+        else Edit(
+            *read_line_span(construct),
+            list(_write_out(construct, lines).values()),
+        )
     )
 
 
-def _list_associations(construct: Base) -> list[tuple[Base, Base]]:
+def _list_construct_associations(construct: Base) -> list[Association]:
     """
     List the ``(associate name, selector)`` pairs of an ASSOCIATE or a SELECT
-    TYPE construct.
+    TYPE or SELECT RANK construct.
 
     For ``associate(p => points(j), w => a(j))`` these are ``(p, points(j))``
     and ``(w, a(j))``. ``select type (shape)`` gives the name of its selector
     anew: its pair is ``(shape, shape)``.
     """
-    return _pair_associations(_read_opening(construct))
-
-
-def _pair_associations(opening: Base) -> list[tuple[Base, Base]]:
-    """
-    List the ``(associate name, selector)`` pairs of an ASSOCIATE or a SELECT
-    TYPE statement, as ``_list_associations`` does for its construct.
-    """
-    if kind_of(opening) == "Select_Type_Stmt":
-        name, selector = opening.items
-        return [(selector if name is None else name, selector)]
-    return [
-        (item.items[0], item.items[2])
-        for item in list_children(opening.items[1])
-    ]
+    return list_associations(get_association_header(construct))
 
 
 def list_associate_names(construct: Base) -> list[str]:
@@ -377,17 +363,9 @@ def list_associate_names(construct: Base) -> list[str]:
     List the lower-case associate names of a construct: ``p`` and ``w`` for
     ``associate(p => points(j), w => a(j))``.
     """
-    return [str(name).lower() for name, _ in _list_associations(construct)]
-
-
-def _read_opening(construct: Base) -> Base:
-    """
-    Read the ASSOCIATE or SELECT TYPE statement of a construct.
-
-    It need not be the first node: comments before it belong to the construct
-    too.
-    """
-    return require_part(construct, _OPENINGS[kind_of(construct)])
+    return [
+        str(name).lower() for name, _ in _list_construct_associations(construct)
+    ]
 
 
 def _find_reason_to_keep(
@@ -400,9 +378,10 @@ def _find_reason_to_keep(
     ``lines`` those of its source. Returns None where the construct's
     associate names may be written out.
     """
+    associations = _list_construct_associations(construct)
     subscripted: set[str] = set()
     bases: set[str] = set()
-    for name, selector in _list_associations(construct):
+    for name, selector in associations:
         if _may_call_function(selector, construct, scopes):
             return f"the selector of {name} may call a function: {collapse_blanks(selector)}"
 
@@ -417,11 +396,22 @@ def _find_reason_to_keep(
         )
         bases.add(read_base_name(selector))
 
-    # The statements of an included file are not read here.
-    if any(
-        kind_of(node) == "Include_Stmt" for node in walk(_list_body(construct))
+    around_rank = is_inside(
+        construct, {"Select_Rank_Construct"}, scopes.routine.node
+    )
+    for node in walk(_list_body(construct)):
+        if kind_of(node) == "Include_Stmt":
+            return "the construct includes a file"
+        if kind_of(node) == "Select_Rank_Construct":
+            around_rank = True
+
+    aliases = {str(item.name).lower() for item in associations}
+    first, last = _read_body_span(construct)
+    code = mask_source("".join(lines[first - 1 : last])).lower()
+    if (around_rank or "&" in code) and not _can_replace_aliases(
+        construct, aliases, code
     ):
-        return "the construct includes a file"
+        return "substitution could change a keyword or a continued name"
 
     # What a statement changes through an associate name, it changes in the
     # variable the selector starts from.
@@ -467,7 +457,7 @@ def _find_reason_to_keep(
     reach = {name: scopes.find_reach(name, construct) for name in subscripted}
     through_pointers = sorted(
         str(name).lower()
-        for name, selector in _list_associations(construct)
+        for name, selector in associations
         if scopes.may_go_through_pointer(read_path(selector) or [], construct)
     )
     calls = (Reach.CALLS in reach.values() or bool(through_pointers)) and (
@@ -492,14 +482,14 @@ def _find_reason_to_keep(
     # A use of an associate name that it hides is a use of the inner one.
     for inner in _list_inner_scopes(construct, scopes):
         used = set(list_names_in(inner.region))
-        for name, selector in _list_associations(construct):
+        for name, selector in associations:
             hidden = inner.names & set(list_names_in(selector))
             if hidden and str(name).lower() in used - inner.names:
                 return f"the selector of {name} reads {', '.join(sorted(hidden))}, which an inner scope hides"
 
         # Only the names of an inner ASSOCIATE construct stay where the outer
         # ones are written out (see ``_map_inner_names``).
-        reused = inner.names & set(list_associate_names(construct))
+        reused = inner.names & aliases
         if reused and kind_of(inner.node) != "Associate_Construct":
             return f"an inner scope hides {', '.join(sorted(reused))}"
 
@@ -507,6 +497,66 @@ def _find_reason_to_keep(
         return "another statement shares a line with an ASSOCIATE or END ASSOCIATE statement"
 
     return None
+
+
+def _compile_alias_pattern(aliases: Collection[str]) -> re.Pattern[str]:
+    """Match possible uses of associate names on one source line."""
+    # Capture a percent sign separated from the name by blanks
+    # and skip the names introduced by an inner ASSOCIATE (``p =>``).
+    return re.compile(
+        r"(%\s*)?(?<![%\w])("
+        + "|".join(map(re.escape, aliases))
+        + r")(?!\w)(?!\s*=>)",
+        re.IGNORECASE,
+    )
+
+
+def _is_alias_reference(match: re.Match[str]) -> bool:
+    """Tell whether the matched name can refer to an associate."""
+    # The keyword of an argument (``f(x, p = 1)``) is no use of the name.
+    before, after = (
+        match.string[: match.start()].rstrip(),
+        match.string[match.end() :].lstrip(),
+    )
+    keyword = (
+        before.endswith(("(", ","))
+        and after.startswith("=")
+        and not after.startswith("==")
+    )
+    return not match.group(1) and not keyword
+
+
+def _can_replace_aliases(construct: Base, aliases: set[str], code: str) -> bool:
+    """
+    Compare substitution candidates with the variable names in the body.
+
+    A keyword can look like an alias on the page, as in DO when the
+    association is do => v. With a name split across lines, replacing
+    only a fragment can silently bind a different array.
+    """
+    # The parser omits directives and comments from variable references.
+    code = re.sub(r"![^\n]*", "", code)
+    for word in re.findall(r"\w+(?:&\s*&\w+)+", code):
+        parts = re.split(r"&\s*&", word)
+        if not aliases.isdisjoint(parts) or "".join(parts) in aliases:
+            return False
+
+    pattern = _compile_alias_pattern(aliases)
+    words = Counter(
+        match.group(2)
+        for line in code.splitlines()
+        for match in pattern.finditer(line)
+        if _is_alias_reference(match)
+    )
+
+    # A continuation can separate a component from its percent sign
+    # or a keyword from the opening parenthesis of an argument list.
+    names = Counter(
+        str(item).lower()
+        for item in walk_variable_names(_list_body(construct))
+        if str(item).lower() in aliases
+    )
+    return words == names
 
 
 def _may_repoint(construct: Base, scopes: Scopes) -> bool:
@@ -545,7 +595,7 @@ def _shares_associate_lines(construct: Base, lines: Sequence[str]) -> bool:
             *walk(_list_body(construct), Associate_Construct),
         )
         for first, last in (
-            read_line_span(_read_opening(checked)),
+            read_line_span(get_association_header(checked)),
             read_line_span(checked.content[-1]),
         )
     )
@@ -564,8 +614,8 @@ class _InnerScope(NamedTuple):
     # The names it gives, in lower case.
     names: set[str]
 
-    # Where they hide the outer ones: the body of an ASSOCIATE or SELECT TYPE
-    # construct, else all of ``node``.
+    # Where they hide the outer ones: the body of a construct that gives
+    # associate names, else all of ``node``.
     region: Sequence[Base]
 
 
@@ -576,7 +626,7 @@ def _list_inner_scopes(
     List the scopes inside a construct's body that give names anew.
 
     They are:
-    - the ASSOCIATE and SELECT TYPE constructs, which give associate names;
+    - ASSOCIATE, SELECT TYPE and SELECT RANK, which give associate names;
     - the BLOCK constructs, which declare names of their own or bring them by
       USE statements;
     - each DO CONCURRENT, FORALL and implied DO of an array constructor, whose
@@ -589,13 +639,13 @@ def _list_inner_scopes(
         *list_associate_names(construct),
         *(
             name
-            for _name, selector in _list_associations(construct)
+            for _name, selector in _list_construct_associations(construct)
             for name in list_names_in(selector)
         ),
     }
     for node in walk(_list_body(construct)):
         kind = kind_of(node)
-        if kind in _OPENINGS:
+        if kind in ASSOCIATION_HEADERS:
             yield _InnerScope(
                 node, set(list_associate_names(node)), _list_body(node)
             )
@@ -605,23 +655,15 @@ def _list_inner_scopes(
                 {name for name in asked if scopes.gives_anew(node, name)},
                 [node],
             )
-        elif kind == "Forall_Header":
-            # The indices are variables of the construct, or of the FORALL
-            # statement, that the header begins.
-            indexed = next(
-                above
-                for above in walk_ancestors(node)
-                if kind_of(above) == "Forall_Stmt"
-                or kind_of(above).endswith("_Construct")
-            )
+        elif kind in {"Forall_Header", "Ac_Implied_Do"}:
+            # Substitution must also guard the bounds, as replacing
+            # n by j in forall(j=1:n) would give the invalid j=1:j.
+            index_scope = read_index_scope(node)
             yield _InnerScope(
-                indexed,
-                _list_indices(node),
-                [indexed],
+                index_scope.construct,
+                {str(index).lower() for index in index_scope.indices},
+                [index_scope.construct],
             )
-        elif kind == "Ac_Implied_Do":
-            control = require_part(node, "Ac_Implied_Do_Control")
-            yield _InnerScope(node, {_read_counted_name(control)}, [node])
 
 
 def _list_loop_variables(construct: Base, routine: Base) -> set[str]:
@@ -729,8 +771,8 @@ class Scopes:
     """
     The scopes that the names in a routine's statements come from.
 
-    From the statement outward, they are the ASSOCIATE, SELECT TYPE and BLOCK
-    constructs around it, then the routine that holds it, its hosts and the
+    From the statement outward, they are the ASSOCIATE, SELECT TYPE, SELECT
+    RANK and BLOCK constructs around it, then its routine, its hosts and the
     modules that these use. The innermost scope that names a name decides
     what it is (see ``Names.find_named``).
     """
@@ -1098,7 +1140,7 @@ class Scopes:
         return _Start(path[0], at, found, path[1:])
 
     def is_associate_name(self, name: str, at: Base) -> bool:
-        """Does ASSOCIATE or SELECT TYPE give ``name`` its meaning here?"""
+        """Does an enclosing construct give ``name`` its meaning here?"""
         return isinstance(self._find_construct_naming(name, at), _Associated)
 
     def find(self, name: str, at: Base) -> _Associated | Named | None:
@@ -1143,7 +1185,8 @@ class Scopes:
         Find the declaration of a whole variable at a statement.
 
         Follow an associate name in the scope of its selector. An element,
-        expression or SELECT TYPE needs its own type or rank analysis.
+        expression, SELECT TYPE or SELECT RANK needs its own type or rank
+        analysis.
         Never fall through to a hidden declaration in those cases.
         """
         while isinstance(
@@ -1265,8 +1308,8 @@ class Scopes:
 
     def _find_around(self, name: str, at: Base) -> _Associated | Named | None:
         """
-        Find what the innermost ASSOCIATE, SELECT TYPE or BLOCK construct
-        around ``at`` that names ``name`` makes it, as ``find`` finds it.
+        Find the meaning of the name in the innermost enclosing construct
+        that gives it a meaning.
 
         Returns None where none of them names the name.
         """
@@ -1282,9 +1325,8 @@ class Scopes:
         self, name: str, at: Base
     ) -> _Associated | Base | None:
         """
-        Find the innermost ASSOCIATE, SELECT TYPE or BLOCK construct around
-        ``at`` that names ``name``: the associate name it gives, or the BLOCK
-        construct.
+        Find the innermost construct around ``at`` that names ``name``.
+        Return the associate name it gives or the BLOCK construct.
 
         Returns None where none of them names the name.
         """
@@ -1295,10 +1337,15 @@ class Scopes:
 
             # A selector reads the names around its own construct.
             kind = kind_of(outer)
-            if kind in _OPENINGS and below is not _read_opening(outer):
+            if (
+                kind in ASSOCIATION_HEADERS
+                and below is not get_association_header(outer)
+            ):
                 selectors = {
                     str(associate_name).lower(): selector
-                    for associate_name, selector in _list_associations(outer)
+                    for associate_name, selector in _list_construct_associations(
+                        outer
+                    )
                 }
                 if name in selectors:
                     return _Associated(outer, selectors[name])
@@ -1389,8 +1436,8 @@ def list_given_names(statement: Base) -> list[GivenName]:
     type (p => a(j))``.
     """
     given = [GivenName(name, None, False) for name in _list_indices(statement)]
-    if kind_of(statement) in _OPENINGS.values():
-        for name, selector in _pair_associations(statement):
+    if kind_of(statement) in ASSOCIATION_HEADERS.values():
+        for name, selector in list_associations(statement):
             base = (
                 read_base_name(selector)
                 if kind_of(selector) in {"Name", "Part_Ref", "Data_Ref"}
@@ -1484,12 +1531,14 @@ def list_changed_names(statement: Base, scopes: Scopes) -> Changes:
     )
 
 
-def _write_out(construct: Base, lines: Sequence[str]) -> list[str]:
+def _write_out(construct: Base, lines: Sequence[str]) -> dict[int, str]:
     """
     Write the lines of a construct's body with each associate name replaced by
     its selector.
 
-    The lines of the ASSOCIATE and the END ASSOCIATE statement are left out.
+    Return each replacement line under its source line number, in order.
+    ASSOCIATE and END ASSOCIATE disappear except for any labels, which
+    stay on CONTINUE statements.
     The selectors of an inner construct are written out too:
 
         associate(p => points(j))
@@ -1513,36 +1562,19 @@ def _write_out(construct: Base, lines: Sequence[str]) -> list[str]:
     # Its components are written without blanks around ``%``.
     replacements = {
         str(name).lower(): re.sub(r"\s*%\s*", "%", collapse_blanks(selector))
-        for name, selector in _list_associations(construct)
+        for name, selector in _list_construct_associations(construct)
     }
 
     inner_names = _map_inner_names(construct)
 
-    # A name of its own: not a component (after ``%``, with blanks or without),
-    # nor the associate name in an inner ASSOCIATE statement (``p =>``).
-    pattern = re.compile(
-        r"(%\s*)?(?<![%\w])("
-        + "|".join(map(re.escape, replacements))
-        + r")(?!\w)(?!\s*=>)",
-        re.IGNORECASE,
-    )
+    pattern = _compile_alias_pattern(replacements)
 
     def replace_name(match: re.Match[str], hiding: Collection[str]) -> str:
         name = match.group(2).lower()
 
-        # The keyword of an argument (``f(x, p = 1)``) is no use of the name.
-        before, after = (
-            match.string[: match.start()].rstrip(),
-            match.string[match.end() :].lstrip(),
-        )
-        keyword = (
-            before.endswith(("(", ","))
-            and after.startswith("=")
-            and not after.startswith("==")
-        )
         return (
             match.group(0)
-            if match.group(1) or keyword or name in hiding
+            if name in hiding or not _is_alias_reference(match)
             else replacements[name]
         )
 
@@ -1552,7 +1584,18 @@ def _write_out(construct: Base, lines: Sequence[str]) -> list[str]:
             lines[number - 1], lambda code: pattern.sub(replace, code)
         )
 
-    return [write_line(number) for number in range(body_first, body_last + 1)]
+    written: dict[int, str] = {}
+
+    def keep_label(statement: Base) -> None:
+        """Leave a branch target where the original statement stood."""
+        if (label := get_label(statement)) is not None:
+            written[read_line_span(statement)[0]] = f"{label} continue\n"
+
+    keep_label(get_association_header(construct))
+    for number in range(body_first, body_last + 1):
+        written[number] = write_line(number)
+    keep_label(construct.content[-1])
+    return written
 
 
 def _read_body_span(construct: Base) -> tuple[int, int]:
@@ -1561,7 +1604,7 @@ def _read_body_span(construct: Base) -> tuple[int, int]:
     ASSOCIATE and its END ASSOCIATE statement.
     """
     return (
-        read_line_span(_read_opening(construct))[1] + 1,
+        read_line_span(get_association_header(construct))[1] + 1,
         read_line_span(construct.content[-1])[0] - 1,
     )
 
@@ -1569,10 +1612,11 @@ def _read_body_span(construct: Base) -> tuple[int, int]:
 def _list_body(construct: Base) -> list[Base]:
     """
     List the statements, constructs and comments of a construct's body: those
-    between its ASSOCIATE or SELECT TYPE statement and its END statement.
+    between its ASSOCIATE, SELECT TYPE or SELECT RANK and its END statement.
     """
     return construct.content[
-        find_index_of(construct.content, _read_opening(construct)) + 1 : -1
+        find_index_of(construct.content, get_association_header(construct))
+        + 1 : -1
     ]
 
 

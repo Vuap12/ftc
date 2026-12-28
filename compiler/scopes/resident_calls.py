@@ -12,10 +12,9 @@ import re
 from collections.abc import Iterable, Iterator, Sequence
 from typing import NamedTuple
 
-from fparser.two.utils import Base, walk
+from fparser.two.utils import Base
 
 from compiler.frontend.arguments import (
-    Actual,
     MisplacedArgument,
     match_actuals_to_dummies,
 )
@@ -23,7 +22,11 @@ from compiler.frontend.call_bindings import (
     has_separate_shape,
     matches_generic_arguments,
 )
-from compiler.frontend.component_bindings import find_member, find_source_scope
+from compiler.frontend.component_bindings import (
+    find_assumed_rank_reference,
+    find_member,
+    find_source_scope,
+)
 from compiler.frontend.resolver import list_listed_names
 from compiler.frontend.source_effects import (
     Binding,
@@ -64,7 +67,7 @@ from compiler.resident.callees import (
 from compiler.resident.calls import find_reason_in_caller
 from compiler.resident.names import VisibleNames
 from compiler.resident.routines import list_dummy_names, normalize
-from compiler.scopes.reach import compute_closure
+from compiler.scopes.reach import compute_closure, invert_edges
 from compiler.scopes.resident_facts import CallSite, ExportFacts
 from compiler.scopes.resident_records import CallbackTest
 from compiler.scopes.resident_syntax import (
@@ -427,20 +430,30 @@ def calls_pure_scalar_function(
     return True
 
 
+class BoundActual(NamedTuple):
+    """An actual argument and what its corresponding dummy declares."""
+
+    value: Base
+    dummy: Binding | None
+    assumed_rank: bool
+
+
 def bind_actuals(
     callee: Routine | None,
     actuals: Iterable[Base],
     target: Callee | None = None,
-) -> Iterator[Actual[Binding]]:
+) -> Iterator[BoundActual]:
     """Look up each actual argument's dummy binding, including unknown calls."""
     dummies = callee.arguments if callee is not None else ()
     for value, name in pair_call_arguments(dummies, actuals, target):
-        dummy = (
-            callee.scope.bindings.get(name)
-            if callee is not None and name is not None
-            else None
-        )
-        yield Actual(value, dummy)
+        if callee is None or name is None:
+            yield BoundActual(value, None, False)
+        else:
+            yield BoundActual(
+                value,
+                callee.scope.bindings.get(name),
+                name in callee.scope.assumed_rank,
+            )
 
 
 def may_change_actual(
@@ -467,9 +480,9 @@ def list_writable_actuals(
     facts: ExportFacts, callee: Routine | None, actuals: Iterable[Base]
 ) -> Iterator[Base]:
     """Yield actual arguments the callee may change, including unknown calls."""
-    for value, dummy in bind_actuals(callee, actuals):
-        if may_change_actual(facts, callee, dummy):
-            yield value
+    for actual in bind_actuals(callee, actuals):
+        if may_change_actual(facts, callee, actual.dummy):
+            yield actual.value
 
 
 def _list_calls(facts: ExportFacts, name: str, node: Base) -> list[CallSite]:
@@ -517,7 +530,7 @@ def _has_only_direct_calls(
     """Check every reference in the internal routine's lexical host."""
     routine = facts.get_call_model().scopes[name].routine
     short = name.rsplit("::", 1)[-1]
-    for node in walk(routine.hosts[0]):
+    for node in walk_nodes(routine.hosts[0]):
         kind = kind_of(node)
         if kind in {"Entry_Stmt", "Include_Stmt"}:
             return False
@@ -753,9 +766,9 @@ def find_expression_call(
 
 
 def list_callees(
-    facts: ExportFacts, routine: Routine, part: Base
+    facts: ExportFacts, routine: Routine, part: Base | None = None
 ) -> Iterator[str]:
-    """Yield the known source targets of the calls in a statement or loop."""
+    """Yield the known source targets of calls in a Routine or part of it."""
     for site in list_call_sites(facts, routine, part):
         yield from site.list_source_targets()
 
@@ -770,11 +783,37 @@ def list_called(facts: ExportFacts, name: str) -> list[str]:
     routine = facts.analysis.routines.get(name)
     if routine is None or routine.execution is None:
         return []
-    return [
-        callee
-        for site in list_call_sites(facts, routine)
-        for callee in site.list_source_targets()
+    return list(list_callees(facts, routine))
+
+
+def find_rank_dependent_routines(facts: ExportFacts) -> set[str]:
+    """Find Routines that use assumed rank directly or through calls."""
+    analysis = facts.analysis
+    routines = analysis.numerical_helpers
+    direct = [
+        name
+        for name, routine in routines.items()
+        if routine.scope.assumed_rank
+        or (
+            routine.execution is not None
+            and find_assumed_rank_reference(
+                analysis, routine.scope, routine.execution
+            )
+            is not None
+        )
     ]
+    if not direct:
+        return set()
+
+    # Functions as well as subroutines can forward the dependency.
+    callers = invert_edges(
+        {
+            name: list_callees(facts, routine)
+            for name, routine in routines.items()
+            if routine.execution is not None
+        }
+    )
+    return set(compute_closure(direct, lambda name: callers.get(name, ())))
 
 
 def is_followable(analysis: SourceEffects, name: str) -> bool:

@@ -207,6 +207,7 @@ class _Callee:
         }
         if find_part(node, "Internal_Subprogram_Part") is not None or kinds - {
             "Type_Declaration_Stmt",
+            "Contiguous_Stmt",
             "Comment",
             "Implicit_Part",
         }:

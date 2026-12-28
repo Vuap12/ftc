@@ -28,10 +28,12 @@ from fparser.two.utils import Base, walk
 from compiler.frontend.component_bindings import ComponentAccess
 from compiler.frontend.source_effects import Binding, PartRecord
 from compiler.frontend.syntax import (
+    get_first_line,
     get_label,
     kind_of,
     list_children,
     list_source_lines,
+    walk_nodes,
 )
 from compiler.ir import CompilationError
 from compiler.resident.editing import shares_lines
@@ -41,6 +43,7 @@ from compiler.scopes.region_context import collect_entry_nests_context
 from compiler.scopes.regions import (
     IncomingScalarReads,
     ListChosenByHelper,
+    check_assumed_rank,
     extract_entry_nests,
     list_do_line_comments,
 )
@@ -68,7 +71,6 @@ from compiler.scopes.resident_records import (
     EntryNestsRecord,
     HostCode,
     HostStatement,
-    HostUses,
     IncomingReadReason,
     ListChoiceReason,
     ModuleImport,
@@ -137,7 +139,13 @@ _CUT = "..."
 # The constructs whose own statements are host code and whose parts are looked
 # at one by one.
 _OPENED_CONSTRUCTS = frozenset(
-    {"If_Construct", "Associate_Construct", "Block_Construct", "Case_Construct"}
+    {
+        "If_Construct",
+        "Associate_Construct",
+        "Block_Construct",
+        "Case_Construct",
+        "Select_Rank_Construct",
+    }
 )
 
 # The spans of the loops that exported code stands in for, outermost first (see
@@ -291,8 +299,8 @@ class ExportSetting:
     # ``find_launching_routines``).
     launching: Collection[str]
 
-    # The routines whose statements ask the domain where they stand: the
-    # selected and the followed ones.
+    # Selected and followed Routines that handle their own Host access.
+    # A PURE Routine using assumed rank leaves this to its caller.
     asking: Collection[str]
 
     # The routines that a selected or followed routine calls inside a DO loop,
@@ -384,6 +392,7 @@ class _RoutineScan:
         )
         self.routine = self.analysis.routines[qualified]
         self.launching, self.asking = setting.launching, setting.asking
+        self.caller_handles_access = qualified not in setting.asking
         self.found = Exported()
         self.spans = Spans()
 
@@ -432,10 +441,18 @@ class _RoutineScan:
         """
         Scan what stands in a loop that the host runs.
 
-        Its DO statement is recorded as host code, and its body is scanned in
-        its own right.
+        Usually the DO statement is host code and the body is scanned in
+        its own right. DO CONCURRENT forbids the impure calls for Host
+        access and launching Entries, so keep the whole loop together.
         """
-        self.record_host_statements((read_do_statement(loop),), False, outer)
+        statement = read_do_statement(loop)
+        if any(
+            kind_of(item) == "Forall_Header" for item in walk_nodes(statement)
+        ):
+            self.record_host_statements((loop,), False, outer)
+            return
+
+        self.record_host_statements((statement,), False, outer)
         self.scan(tuple(list_loop_body(loop, comments=True)), outer)
 
     def _collect_reached_arrays(
@@ -529,7 +546,7 @@ class _RoutineScan:
             item["object"] = item["name"].rsplit("%", 1)[0]
         return item
 
-    def collect_uses(self, nodes: Sequence[Base]) -> HostUses:
+    def collect_uses(self, nodes: Sequence[Base]) -> HostCode:
         """
         Collect what host code uses.
 
@@ -543,6 +560,16 @@ class _RoutineScan:
         Which of them count is decided where the selected and the kept arrays
         are known.
         """
+        if self.caller_handles_access:
+            # The caller handles all Host access for a PURE Routine.
+            return {
+                "arrays": [],
+                "calls": [],
+                **build_statement_form(
+                    self.facts, self.routine, nodes, conditional_access=False
+                ),
+            }
+
         uses = self._collect_array_uses(nodes)
         records = [
             record
@@ -564,24 +591,72 @@ class _RoutineScan:
         inside = list_fields_inside(
             self.analysis, self.routine, nodes, through.references
         )
-        found: HostUses = {
+
+        # A guard or loop bound may itself need the latest device values.
+        # Keep even inquiries in their original scope, where a rank
+        # associate may have the same name as a runtime import.
+        needs_rank_publication = uses.needs_rank_publication or any(
+            record.get("captures_assumed_rank") for record in records
+        )
+        found: HostCode = {
             "arrays": list_touched_arrays(
                 uses, find_arrays_to_preserve(self.facts, self.routine, uses)
             ),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
+            **build_statement_form(
+                self.facts,
+                self.routine,
+                nodes,
+                conditional_access=not needs_rank_publication,
+            ),
         }
+
+        # A jump to the first statement must enter before Host access.
+        # A DO construct carries its label on the opening statement.
+        if needs_rank_publication or not self.facts.rank_dependent.isdisjoint(
+            uses.calls
+        ):
+            first = self.spans(nodes[0])[0]
+            for item in walk_nodes(nodes[0]):
+                if get_first_line(item) == first:
+                    if (label := get_label(item)) is not None:
+                        found["access_label"] = label
+                    break
+
+        if not needs_rank_publication and (
+            runs := self._write_runs_condition(nodes)
+        ):
+            found["runs"] = runs
+
         if reached:
             found["reached"] = reached
         if through.fields:
             found["through"] = through.fields
         if inside:
             found["inside"] = inside
-        if REENTRANT in uses.calls or any(
-            record["reentrant"] for record in records
+
+        # A standalone CALL can launch an Entry and publish at the next
+        # host statement.
+        # An unsplit loop may read the result in the same span, before
+        # another publication is possible.
+        may_read_after_launch = (
+            needs_rank_publication
+            and not (len(nodes) == 1 and kind_of(nodes[0]) == "Call_Stmt")
+            and any(name in self.launching for name in uses.calls)
+        )
+        if (
+            may_read_after_launch
+            or REENTRANT in uses.calls
+            or any(record["reentrant"] for record in records)
         ):
             found["reentrant"] = True
+
+        # A rank associate can return from a fixed-rank Entry.
+        # Publish before host access here, where the array cannot be
+        # requested by rank, even if the caller took it before the call.
         if (
-            OPAQUE in uses.calls
+            needs_rank_publication
+            or OPAQUE in uses.calls
             or through.changed
             or any(record["opaque"] for record in records)
         ):
@@ -598,15 +673,7 @@ class _RoutineScan:
         that is unknown.
         """
         try:
-            return {
-                **self.collect_uses(nodes),
-                **build_statement_form(self.facts, self.routine, nodes),
-                **(
-                    {"runs": runs}
-                    if (runs := self._write_runs_condition(nodes))
-                    else {}
-                ),
-            }
+            return self.collect_uses(nodes)
         except CompilationError:
             return {}
 
@@ -630,9 +697,11 @@ class _RoutineScan:
             last = max(self.spans(node)[1] for node in nodes)
             text = " ".join(write_text_of(node) for node in nodes)
 
-            # A branch to a label skips code inserted before that label.
+            # A branch to a label left in place skips Host access.
             if used.get("reentrant") and any(
-                get_label(node) is not None for node in nodes
+                (label := get_label(node)) is not None
+                and label != used.get("access_label")
+                for node in nodes
             ):
                 raise ValueError(
                     f"{self.routine.qualified}:{first}: label can bypass Host access "
@@ -649,7 +718,6 @@ class _RoutineScan:
                 else text[: _QUOTED_LENGTH - len(_CUT)] + _CUT,
                 "id": make_host_statement_id(self.routine.qualified, text),
                 **used,
-                **build_statement_form(self.facts, self.routine, nodes),
                 "acknowledged": acknowledged,
             }
 
@@ -674,10 +742,6 @@ class _RoutineScan:
                 kind_of(node) in CONSTRUCT_HEADERS for node in nodes
             ):
                 statement["opens"] = self.spans(nodes[0])[1]
-
-            # Loops that do not run need nothing.
-            if runs := self._write_runs_condition(nodes):
-                statement["runs"] = runs
 
             mark_as_alternative(statement, outer)
             self.found.host_statements.append(statement)
@@ -725,6 +789,14 @@ class _RoutineScan:
                 # A loop around nests, with directives between them or around
                 # them: the host runs it.
                 self.scan_within(nodes[0], outer)
+            elif len(nodes) == 1 and kind_of(nodes[0]) in {
+                "Select_Rank_Stmt",
+                "Select_Rank_Case_Stmt",
+            }:
+                # The selector needs only its descriptor and the guards
+                # are evaluated at compile time.
+                # No Host access can precede a RANK branch.
+                continue
             elif len(nodes) == 1 and kind_of(nodes[0]) in CONSTRUCT_HEADERS:
                 # A statement that opens a part of the construct being looked
                 # into: recorded with the others.
@@ -774,6 +846,47 @@ class _SelectedRoutine(_RoutineScan):
         super().__init__(setting, qualified)
         self.handed = find_handed_parts(self.facts, self.routine)
 
+    def _find_rank_reason(self, node: Base) -> str | None:
+        """Explain direct or indirect assumed-rank access in a host loop."""
+        try:
+            check_assumed_rank(self.analysis, self.routine, (node,))
+        except CompilationError as error:
+            return str(error)
+
+        # A fixed-rank caller can pass data to an assumed-rank Helper
+        # or call one that captures it.
+        for callee in list_callees(self.facts, self.routine, node):
+            if callee in self.facts.rank_dependent:
+                return f"assumed-rank data requires host execution in {callee}"
+
+        return None
+
+    def record_host_statements(
+        self, nodes: Sequence[Base], acknowledged: bool, outer: Outer = ()
+    ) -> None:
+        """Report rank dependencies in labeled DO and other host constructs."""
+        if (
+            len(nodes) == 1
+            and kind_of(nodes[0]).endswith("_Construct")
+            and self.routine.qualified in self.facts.rank_dependent
+            and not acknowledged
+        ):
+            # One Host access covers the construct, so keep it as one
+            # span even where its Nests depend on an assumed-rank array.
+            for node in walk(nodes[0]):
+                if not kind_of(node).endswith("_Do_Construct"):
+                    continue
+
+                reason = self._find_rank_reason(node)
+                if reason is None:
+                    continue
+
+                group = self._make_candidate(nodes, nodes, outer)
+                self._record_rejection(group, reason)
+                return
+
+        super().record_host_statements(nodes, acknowledged, outer)
+
     def record_nests(
         self, nodes: Sequence[Base], sequence: Sequence[Base], outer: Outer = ()
     ) -> None:
@@ -794,6 +907,13 @@ class _SelectedRoutine(_RoutineScan):
             return
 
         group = self._make_candidate(nodes, sequence, outer)
+        if self.caller_handles_access:
+            self._record_rejection(
+                group,
+                "PURE Routine with assumed-rank data requires host execution",
+            )
+            return
+
         if len(group.loops) > 1:
             self.setting.groups.setdefault(
                 _GroupKey(self.routine.qualified, group.first, group.last),
@@ -806,6 +926,14 @@ class _SelectedRoutine(_RoutineScan):
             and is_over_parts_of_nests(self.facts, self.routine, nodes[0])
             and self.descend(nodes[0], outer)
         ):
+            return
+
+        # Check the original Nest before an attempt can take out a
+        # branch that names the rank associate.
+        try:
+            check_assumed_rank(self.analysis, self.routine, group.selected)
+        except CompilationError as error:
+            self._split_or_reject(group, error)
             return
 
         self._attempt(group)
@@ -1114,7 +1242,6 @@ class _SelectedRoutine(_RoutineScan):
         scalars decide; each nest on its own; as a loop that the host runs,
         with what stands in its body looked at in its own right.
         """
-        nodes, outer = group.nodes, group.outer
         if sectioned:
             # The nests may be an entry with the arrays whole.
             self._attempt(group, False, without)
@@ -1131,6 +1258,12 @@ class _SelectedRoutine(_RoutineScan):
                 self._attempt(group, parts, (header,))
                 if len(self.found.entries) > entries:
                     return
+
+        self._split_or_reject(group, error)
+
+    def _split_or_reject(self, group: _Group, error: CompilationError) -> None:
+        """Try independent Nests separately before recording the rejection."""
+        nodes, outer = group.nodes, group.outer
 
         # A larger interface can expose an unsupported association
         # even when its individual source nests remain exportable.
@@ -1162,6 +1295,10 @@ class _SelectedRoutine(_RoutineScan):
         elif isinstance(error, IncomingScalarReads):
             reason = IncomingReadReason(reason)
 
+        self._record_rejection(group, reason)
+
+    def _record_rejection(self, group: _Group, reason: str) -> None:
+        """Record why a span stays on the host and any access it needs."""
         self.found.rejected.append(
             make_rejection(
                 {
@@ -1171,8 +1308,8 @@ class _SelectedRoutine(_RoutineScan):
                     "last_line": group.last,
                     "reason": reason,
                 },
-                outer,
-                self.describe_host_code(nodes),
+                group.outer,
+                self.describe_host_code(group.nodes),
             )
         )
 

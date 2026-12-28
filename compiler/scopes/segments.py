@@ -43,6 +43,7 @@ SEQUENCE_CONSTRUCTS = frozenset(
         "If_Construct",
         "Associate_Construct",
         "Block_Construct",
+        "Select_Rank_Construct",
         "Block_Nonlabel_Do_Construct",
     }
 )

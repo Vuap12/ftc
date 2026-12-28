@@ -60,6 +60,7 @@ from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import map_actual_arguments
 from compiler.frontend.syntax import (
+    collect_other_names,
     find_parent_of_kind,
     find_parent_past,
     find_statement_of,
@@ -103,7 +104,6 @@ from compiler.resident.routines import (
 from compiler.scopes.resident_syntax import (
     INQUIRIES,
     MANY_ASSIGNING,
-    collect_other_names,
     is_whole_axis,
 )
 

@@ -38,6 +38,7 @@ from typing import NamedTuple, Protocol
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.syntax import (
+    ARRAY_ATTRIBUTES,
     find_header,
     find_part,
     get_access_spec,
@@ -83,6 +84,7 @@ _KEPT_NODES = 64
 _LISTING = frozenset(
     {
         "Bind_Stmt",
+        "Contiguous_Stmt",
         "Intent_Stmt",
         "Optional_Stmt",
         "Protected_Stmt",
@@ -98,15 +100,7 @@ _UNDECIDING = frozenset({"Asynchronous_Stmt", "Volatile_Stmt"})
 
 # The statements that give names an array spec or storage, which
 # ``syntax.get_array_specs`` reads.
-SHAPING = frozenset(
-    {
-        "Allocatable_Stmt",
-        "Common_Stmt",
-        "Dimension_Stmt",
-        "Pointer_Stmt",
-        "Target_Stmt",
-    }
-)
+SHAPING = ARRAY_ATTRIBUTES | {"Common_Stmt"}
 
 # The statements whose names are no variables.
 _NO_VARIABLES = frozenset(
@@ -119,13 +113,13 @@ _NO_VARIABLES = frozenset(
     }
 )
 
-# The statements that give names more than a type and a shape.
+# Statements that give names more than a type, shape and contiguity.
 _ATTRIBUTING = frozenset(
     {
         "Data_Stmt",
         "Equivalence_Stmt",
         "Parameter_Stmt",
-        *_LISTING,
+        *(_LISTING - {"Contiguous_Stmt"}),
         *(SHAPING - {"Dimension_Stmt"}),
     }
 )
@@ -485,8 +479,8 @@ class ScopeNames(NamedTuple):
     types: frozenset[str]
 
     # Those of ``named`` that a statement other than a type declaration or a
-    # DIMENSION statement gives an attribute, a value or storage, such as
-    # ``k`` after ``save :: k`` or ``data k /1/``.
+    # DIMENSION or CONTIGUOUS statement gives an attribute, a value or
+    # storage, such as ``k`` after ``save :: k`` or ``data k /1/``.
     attributed: frozenset[str]
 
     # The names that only VOLATILE and ASYNCHRONOUS statements mention: they
