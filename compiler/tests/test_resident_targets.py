@@ -1215,6 +1215,14 @@ class OverloadCase(NamedTuple):
 
 OVERLOADS = (
     OverloadCase("item", "flag", "type(beta) :: flag", "type(alpha)"),
+    OverloadCase("1", "flag", "real, target :: flag"),
+    OverloadCase("1", "flag", "real :: flag; target :: flag"),
+    OverloadCase("inline_target", "flag", "real :: flag"),
+    OverloadCase("separate_target", "flag", "real :: flag"),
+    OverloadCase(
+        "target_array", "flag", "integer :: flag", "integer, dimension(1)"
+    ),
+    OverloadCase("1", "flag", "integer :: flag; target :: flag(1)"),
     OverloadCase("item", "flag", "class(beta) :: flag", "type(alpha)"),
     OverloadCase("child", "flag", "class(beta) :: flag", "class(alpha)"),
     OverloadCase(
@@ -1392,6 +1400,9 @@ def test_generic_callback_excludes_known_argument_mismatch(
         subroutine choose(n)
         type(alpha) :: item,items(1)
         type(extension) :: child
+        integer, target :: inline_target
+        integer :: separate_target,target_array
+        target :: separate_target, target_array(1)
         real, allocatable :: buffer
         real, pointer :: ptr
         real :: other_buffer, other_ptr

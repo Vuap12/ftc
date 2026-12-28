@@ -2147,7 +2147,7 @@ def _find_declaration(
         return None
 
     scope = scopes.names.modules.read_declaring(origin)
-    declared = scope.variables.get(origin.name)
+    declared = scope.find_type_and_shape(origin.name)
     return None if declared is None else _FoundDeclaration(origin, declared)
 
 
@@ -2455,7 +2455,7 @@ def has_type_mismatch(
                     )
                 ):
                     return True
-        dummy = declared.variables.get(name)
+        dummy = declared.find_type_and_shape(name)
         if dummy is None:
             continue
         given = _read_actual_type(value, at, scopes)

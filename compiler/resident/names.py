@@ -442,6 +442,7 @@ class _Scope(NamedTuple):
     # The names it makes arrays: by a type declaration, or by another statement
     # that gives an array spec, such as ``dimension w(8)``.
     arrays: frozenset[str]
+    separate_bounds: Mapping[str, Base]
 
     # The type spec that the type declaration of each name gives, also of a
     # name that ``variables`` tells nothing of.
@@ -474,6 +475,21 @@ class _Scope(NamedTuple):
 
     # A main program or a scope with a SAVE statement.
     saves_all: bool
+
+    def find_type_and_shape(self, name: str) -> Declaration | None:
+        """
+        Read the type and shape for argument matching only.
+
+        A separate TARGET statement can supply bounds without changing
+        the type. For storage decisions, use the stricter variables map.
+        """
+        if name in self.not_variables:
+            return None
+        declared = self.declarations.get(name)
+        bounds = self.separate_bounds.get(name)
+        if declared is not None and bounds is not None:
+            return replace(declared, bounds=normalize(bounds))
+        return declared
 
     def keeps_value(self, declared: Declaration) -> bool:
         """Tell whether this scope or declaration keeps the variable."""
@@ -728,6 +744,12 @@ def _read_scope(node: Base, names: ScopeNames) -> _Scope:
     elsewhere = read_separate_attributes(
         list_specification_statements(node), ELSEWHERE
     )
+    separate_bounds = {
+        name: bounds
+        for name, given in elsewhere.items()
+        for bounds in given.values()
+        if bounds is not None
+    }
     return _Scope(
         saves_all=kind_of(node) == "Main_Program"
         or any(
@@ -753,12 +775,9 @@ def _read_scope(node: Base, names: ScopeNames) -> _Scope:
                 for name, declaration in declared.items()
                 if declaration.bounds is not None
             }
-            | {
-                name
-                for name, given in elsewhere.items()
-                if any(spec is not None for spec in given.values())
-            }
+            | separate_bounds.keys()
         ),
+        separate_bounds=separate_bounds,
         type_specs={
             name: declaration.dtype for name, declaration in declared.items()
         },
