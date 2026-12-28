@@ -139,7 +139,7 @@ from compiler.scopes.segments import (
     write_private_marker,
 )
 
-from .array_statements import write_nest
+from .array_statements import guard_loops, write_nest
 from .associations import Change, Scopes, list_changed_names
 from .change_summaries import (
     ChangeSummaries,
@@ -1277,18 +1277,13 @@ def _lower_array_assignments(
                 if made is None:
                     continue
 
-                # A one-line IF keeps its condition around the nest.
                 numbers.take()
-                nest, variables = made.lines, made.variables
-                if condition is not None:
-                    nest = [
-                        *wrap_statement(f"if ({condition}) then", indent),
-                        *nest,
-                        indent + "end if\n",
-                    ]
-
-                edits.append(Edit(first, last, nest))
-                added += variables
+                edits.append(
+                    Edit(
+                        first, last, guard_loops(made.lines, condition, indent)
+                    )
+                )
+                added += made.variables
 
         rewrite.declare(
             scope.node,
