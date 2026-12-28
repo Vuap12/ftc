@@ -266,14 +266,16 @@ Generated files changed (1):
 
 - **Compared** — Every `.f90`, `.cu` and `.hpp` file under both `preparation/` folders, including copied inputs
   with these suffixes. Other files, such as C sources, JSON records and build options, are not compared.
-  Neither is the [runtime library](../compiler/runtime/), which is not part of a preparation.
+  Neither is the separately built [runtime library](../compiler/runtime/), except the headers that each
+  `runtime.hpp` includes.
 - **Ignored in texts** — The path of the folder that holds `export/` and `preparation/`, also in expansions of `__FILE__`.
   Hashes that the compiler writes in names, paths, trace records and the numerical build contract.
   Graph IDs passed to `fort_scope_graph_enqueue_v1` and `fort_scope_graph_enqueue_members_v1`.
 - **Changed** — Any other difference, including a call that names another Entry than before.
 - **Paths** — Relative to `preparation/`. `old -> new` shows both sides when the hash in the path or the Entry's lines differ.
-- **Pairing** — By the hash in the path. When it differs, Entries pair by equal Nests or code in source order,
-  then by their lines. If one of several identical Entries is missing and the others moved, the report can name another copy.
+- **Pairing** — Copies of a source pair by the path of that source. Entries pair by the hash in their path or,
+  when it differs, by equal Nests or code in source order and then by their lines.
+  If identical Entries moved and one is missing or fully rewritten, the report can name another copy.
 
 ### Shared runs and cache
 
