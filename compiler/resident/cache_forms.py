@@ -75,6 +75,8 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
     find_statement_of,
+    get_construct_name,
+    get_label,
     get_operator,
     get_parent,
     get_reference_name,
@@ -106,6 +108,7 @@ from compiler.resident.routines import (
 from compiler.scopes.resident_syntax import (
     collect_assigned_names,
     find_target_base,
+    leaves_inner_construct,
 )
 from compiler.scopes.segments import (
     PRIVATE_MARKER,
@@ -1069,9 +1072,6 @@ def _join_parity_start(
     ):
         raise Unchanged("the offset must be intrinsic MOD")
 
-    if not means_intrinsic("min", loop.statement, scopes):
-        raise Unchanged("the strip must be clipped by intrinsic MIN")
-
     arguments = map_actual_arguments(
         ("a", "p"), list_actual_arguments(reference)
     )
@@ -1121,8 +1121,9 @@ def _join_parity_start(
     if minimum < 0:
         raise Unchanged("the MOD dividend may be negative")
 
-    # Preserve the grouping and kinds of the original arithmetic. Collecting
-    # constants can overflow a literal even when the source never overflows.
+    # Preserve the grouping and kinds of the original arithmetic.
+    # Collecting constants can overflow a literal even when the source never
+    # overflows.
     spec = _read_integer_counter(strip.variable, loop, scopes)
     literal = _write_first_strip(first, spec)
     replacement = f"({literal})" if first < 0 else literal
@@ -1171,7 +1172,9 @@ def _find_strips(
         )
         node = inner[0]
 
-    if not strips:
+    if not strips or not means_intrinsic(
+        "min", strips[0].loop.statement, scopes
+    ):
         return None
 
     points: list[_Points] = []
@@ -1223,6 +1226,25 @@ def _find_strips(
             return None
 
         node = inner[0] if inner else node
+
+    # Removing a name can orphan END DO, and a branch to a label could
+    # lose its target or skip points in later strips.
+    for item in (*strips, *points):
+        if (
+            get_construct_name(item.loop.statement)
+            or get_label(item.loop.statement) is not None
+            or get_label(item.loop.end) is not None
+        ):
+            return None
+
+    # An EXIT from a points loop must stop at this strip.
+    # An EXIT inside a nested loop can still leave just that loop.
+    innermost = points[-1].loop.node
+    if any(
+        not leaves_inner_construct(statement, innermost)
+        for statement in walk(innermost, Fortran2003.Exit_Stmt)
+    ):
+        return None
 
     conditions = []
     for strip in strips:

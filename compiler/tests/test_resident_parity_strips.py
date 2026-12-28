@@ -257,3 +257,71 @@ def test_step_and_divisor_share_constant_rules(declarations, two):
     )
     _, records = join_strips(serialize(source), ROUTINES)
     assert len(records) == 1
+
+
+UNIT_SWEEP = SWEEP.replace(f"{START}, min(bi+tn-1,n), 2", "bi, min(bi+tn-1,n)")
+
+
+@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
+def test_exit_stops_only_current_strip(tmp_path, sweep):
+    source = sweep.replace("if (t(", "if (i == 1) exit\n              if (t(")
+    text = serialize(source)
+    rewritten, records = join_strips(text, ROUTINES)
+    tiled, joined = run_before_and_after(tmp_path, source, DRIVER, rewritten)
+    assert joined == tiled
+    assert (rewritten, records) == (text, [])
+
+
+@pytest.mark.parametrize(
+    "action", ["cycle", "do\n                exit\n              end do"]
+)
+def test_keep_join_when_control_stays_in_current_point(action):
+    source = SWEEP.replace("if (t(", f"{action}\n              if (t(")
+    _, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+
+
+@pytest.mark.parametrize(
+    ("sweep", "name"),
+    [(SWEEP, "mod"), (SWEEP, "min"), (UNIT_SWEEP, "min")],
+    ids=["mod", "min-parity", "min-unit"],
+)
+def test_associated_array_hides_intrinsic_in_strip_bounds(sweep, name):
+    source = sweep.replace(
+        "  !$omp parallel",
+        dedent(f"""\
+            integer :: data(100,100)
+            data = 0
+            associate({name} => data)
+            !$omp parallel"""),
+    ).replace("end subroutine", "end associate\nend subroutine")
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
+
+
+@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
+@pytest.mark.parametrize("counter", ["i", "j", "bi"])
+def test_keep_named_loop_with_its_end_do(sweep, counter):
+    source = sweep.replace(f"do {counter} =", f"points: do {counter} =")
+    source = replace_closing(source, counter, "end do points")
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
+
+
+def replace_closing(source, counter, replacement):
+    """Select the END DO at the same indentation as the loop header."""
+    opening = next(
+        line for line in source.splitlines() if f"do {counter} =" in line
+    )
+    indent = opening[: len(opening) - len(opening.lstrip())]
+    return source.replace(f"\n{indent}end do", f"\n{indent}{replacement}", 1)
+
+
+@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
+@pytest.mark.parametrize("counter", ["j", "bi"])
+def test_keep_branch_to_end_of_points_or_strip_loop(sweep, counter):
+    source = sweep.replace(
+        "if (t(", "if (i == 1) go to 100\n              if (t("
+    )
+    text = serialize(replace_closing(source, counter, "100 end do"))
+    assert join_strips(text, ROUTINES) == (text, [])

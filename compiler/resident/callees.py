@@ -1770,6 +1770,9 @@ def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
     the name: where no scope names it but by an INTRINSIC statement, and no
     module that no source holds may bring it.
     """
+    if scopes.is_associate_name(name, at):
+        return False
+
     lookup = scopes.names.look_at(at)
     found = lookup.find_meaning(name)
     if found is None:
