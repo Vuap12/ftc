@@ -1266,9 +1266,13 @@ class VisibleNames:
         """Find what this name means here."""
         return self.modules.resolver.find_meaning(self.list_scopes(), name)
 
-    def find_origins(self, name: str) -> Origins | None:
+    def find_origins(
+        self, name: str, *, type_name: bool = False
+    ) -> Origins | None:
         """Find each meaning this name may have here."""
-        return self.modules.resolver.find_origins(self.list_scopes(), name)
+        return self.modules.resolver.find_origins(
+            self.list_scopes(), name, type_name=type_name
+        )
 
     def find_exposure(
         self, name: str, *, include_common: bool = True

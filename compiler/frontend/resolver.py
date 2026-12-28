@@ -1027,11 +1027,13 @@ class Resolver:
             )
         )
 
-    def find_origins(self, chain: Iterable[Base], name: str) -> Origins | None:
+    def find_origins(
+        self, chain: Iterable[Base], name: str, *, type_name: bool = False
+    ) -> Origins | None:
         """
         Find each meaning that the lower-case ``name`` may have in the first
         scope of ``chain`` (see ``Origins``), looked for as ``find_meaning``
-        does.
+        does, also a ``type_name`` (see ``find_in_scope``).
 
         A scope where only modules that no source holds may bring the name
         leaves it to the scopes around: they decide where those modules bring
@@ -1047,7 +1049,7 @@ class Resolver:
         for node in chain:
             names = self.find_scope_names(node)
             own = Declared(module=None, name=name, node=node)
-            found = self._find_origins_in(names, own, type_name=False)
+            found = self._find_origins_in(names, own, type_name=type_name)
             if found is None:
                 return None
 
