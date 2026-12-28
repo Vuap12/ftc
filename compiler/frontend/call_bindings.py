@@ -45,6 +45,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_children,
     list_prefix_specs,
+    list_shape_axes,
     require_header,
     require_part,
 )
@@ -692,6 +693,26 @@ class _OriginalTypes:
                 )
 
 
+def _operand_rank(binding: Binding) -> int:
+    """Include bounds outside the type declaration, even in an expression."""
+    scope = binding.declaring_scope
+    if scope is not None and not binding.rank:
+        shape = _find_separate_shape(scope, binding.name)
+        if shape is not None:
+            return len(list_shape_axes(shape))
+    return binding.rank
+
+
+class _OperandTypes(_OriginalTypes):
+    """Use all declared dimensions before typing an operation like +values."""
+
+    def read_declared_type(
+        self, binding: Binding, *, components: bool = False
+    ) -> OriginalActualType:
+        typed = super().read_declared_type(binding, components=components)
+        return replace(typed, rank=_operand_rank(binding))
+
+
 def find_operand_type(
     analysis: SourceEffects, scope: Scope, operand: Base | Binding
 ) -> OriginalActualType | None:
@@ -701,7 +722,7 @@ def find_operand_type(
     A known function result comes as its binding. A structure constructor
     makes a scalar of the named type. Return None for an unknown expression.
     """
-    types = _OriginalTypes(analysis, scope)
+    types = _OperandTypes(analysis, scope)
     try:
         if not isinstance(operand, Binding) and kind_of(operand) in {
             "Part_Ref",
@@ -714,7 +735,7 @@ def find_operand_type(
                     return OriginalActualType(
                         f"type({name})", None, 0, schema=schema
                     )
-        typed = (
+        return (
             types.read_declared_type(operand, components=True)
             if isinstance(operand, Binding)
             else types.read_actual_type(scope, operand)
@@ -722,22 +743,38 @@ def find_operand_type(
     except CompilationError:
         return None
 
-    # A binding records the rank in the type declaration. DIMENSION may
-    # supply it elsewhere, including for a function result or a dummy.
-    binding = typed.binding
-    if binding is None or binding.declaring_scope is None:
-        return typed
-    shape = _find_separate_shape(binding.declaring_scope, binding.name)
-    if shape is None:
-        return typed
-    if not isinstance(operand, Binding) and kind_of(operand) != "Name":
+
+def matches_assignment(
+    analysis: SourceEffects,
+    callee: Routine | None,
+    operands: Sequence[OriginalActualType | None],
+) -> bool | None:
+    """Match both operands, leaving uncertain overloads undecided."""
+    if callee is None or len(callee.arguments) != 2:
         return None
-    rank = (
-        len(list_children(shape.items[0])) + 1
-        if kind_of(shape) == "Assumed_Size_Spec"
-        else len(list_children(shape))
-    )
-    return replace(typed, rank=rank)
+
+    for actual, name in zip(operands, callee.arguments, strict=True):
+        dummy = callee.scope.bindings.get(name)
+        if dummy is None or actual is None:
+            return None
+        if actual.rank != _operand_rank(dummy):
+            return False
+        if dummy.dtype == "class(*)":
+            continue
+
+        expected = find_operand_type(analysis, callee.scope, dummy)
+        if expected is None:
+            return None
+        if actual.schema is not None and expected.schema is not None:
+            if actual.schema.node is not expected.schema.node:
+                return None if dummy.dtype.startswith("class") else False
+        elif actual.dtype != expected.dtype:
+            return False
+        elif actual.kind is None or expected.kind is None:
+            return None
+        elif actual.kind != expected.kind:
+            return False
+    return True
 
 
 def _find_separate_shape(scope: Scope, name: str) -> Base | None:

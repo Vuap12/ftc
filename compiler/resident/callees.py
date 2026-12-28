@@ -75,6 +75,7 @@ from compiler.frontend.syntax import (
     walk_nodes,
 )
 from compiler.frontend.uses import read_use_statement
+from compiler.ir.intrinsics import INTRINSICS
 from compiler.resident.associations import Scopes, calls_function
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
@@ -1677,6 +1678,23 @@ def _read_result_category(
     if operator in _LOGICAL_OPERATORS and categories == {_Category.LOGICAL}:
         return _Category.LOGICAL
     return None
+
+
+def has_intrinsic_type(operand: Base, scopes: Scopes) -> bool:
+    """Tell whether an operand cannot have a derived type."""
+    value = unwrap_parentheses(operand)
+    if _read_operand_type(value, value, scopes) is not None:
+        return True
+    if kind_of(value) != "Intrinsic_Function_Reference":
+        return False
+
+    # Of the intrinsics in the IR, only MERGE can return a derived type.
+    name = str(get_designator(value)).lower()
+    return (
+        name in INTRINSICS
+        and name != "merge"
+        and means_intrinsic(name, value, scopes)
+    )
 
 
 def _read_operand_type(

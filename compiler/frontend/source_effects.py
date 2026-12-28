@@ -62,6 +62,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_children,
     list_dummy_argument_names,
+    list_shape_axes,
     list_written_in,
     read_entity_name,
     require_header,
@@ -855,11 +856,7 @@ class SourceEffects:
             variable = read_entity_name(entity)
             initializer = find_entity_initializer(entity)
             shape = find_entity_shape(entity, dimension)
-            dimensions = (
-                tuple(list_children(shape.items[0])) + (shape,)
-                if shape is not None and kind_of(shape) == "Assumed_Size_Spec"
-                else tuple(list_children(shape))
-            )
+            dimensions = list_shape_axes(shape)
             lower_nodes = tuple(
                 d.items[1] if kind_of(d) == "Assumed_Size_Spec" else d.items[0]
                 for d in dimensions

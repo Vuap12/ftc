@@ -412,6 +412,7 @@ def write_assignment_interface(name):
     [
         ("other", "type(holder)", "r%c", take("l%c")),
         ("other", "class(holder)", "r%c", take("l%c")),
+        ("other", "class(*)", "1", take("l%c")),
         (
             "make([1, 2])",
             "type(holder), dimension(:)",
@@ -497,15 +498,18 @@ def test_unrelated_defined_assignment_keeps_intrinsic_replacement(
 
 
 @pytest.mark.parametrize("rhs", ["link%ptr", "made()"])
-def test_read_through_pointer_component_takes_old_values(tmp_path, rhs):
+@pytest.mark.parametrize("connect", ["link%ptr => obj", "link = link_t(obj)"])
+def test_read_through_pointer_component_takes_old_values(
+    tmp_path, rhs, connect
+):
     extra = dedent("""\
         type link_t
           type(holder), pointer :: ptr
         end type
         type(link_t) :: link""")
-    routines = dedent("""\
+    routines = dedent(f"""\
         subroutine connect()
-          link%ptr => obj
+          {connect}
         end subroutine
         function made() result(to)
           type(holder) :: to
@@ -517,6 +521,7 @@ def test_read_through_pointer_component_takes_old_values(tmp_path, rhs):
             f"obj = {rhs}",
             array="obj%c",
             extra=extra,
+            before_loop="call connect()",
             routines=routines,
         )
     )
@@ -631,7 +636,9 @@ def test_bound_calls_operator_reading_old_values(tmp_path, extent):
 
 
 @pytest.mark.parametrize("separate", [False, True])
-@pytest.mark.parametrize("rhs", ["values", "make()", "other"])
+@pytest.mark.parametrize(
+    "rhs", ["values", "+values", "values + 1", "make()", "other"]
+)
 def test_array_operand_of_defined_assignment(tmp_path, rhs, separate):
     declaration = "integer :: values(2)"
     if separate:
@@ -669,3 +676,30 @@ def test_array_operand_of_defined_assignment(tmp_path, rhs, separate):
     else:
         assert "resident%" not in caller
         assert callee.index(take("l%c")) < callee.index("l%c=l%c+r(1)")
+
+
+@pytest.mark.parametrize("target", ["obj", "out%in"])
+@pytest.mark.parametrize("arrow", ["=>", " => "])
+def test_type_bound_assignment_of_whole_object(tmp_path, target, arrow):
+    bindings = dedent(f"""\
+        contains
+        procedure :: add_to
+        generic :: assignment(=){arrow}add_to""")
+    routine = dedent("""\
+        subroutine add_to(l, r)
+          class(holder), intent(inout) :: l
+          type(holder), intent(in) :: r
+          l%c = l%c + r%c
+        end subroutine""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            f"{target} = other",
+            array=f"{target}%c",
+            bindings=bindings,
+            routines=routine,
+        )
+    )
+    caller, callee = host.split("subroutineadd_to(l,r)")
+    assert "resident%" not in caller
+    assert callee.index(take("l%c")) < callee.index("l%c=l%c+r%c")

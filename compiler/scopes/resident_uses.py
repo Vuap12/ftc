@@ -28,6 +28,7 @@ from compiler.frontend.call_bindings import (
     OriginalActualType,
     find_operand_type,
     has_separate_shape,
+    matches_assignment,
 )
 from compiler.frontend.changed_references import (
     ChangeKind,
@@ -56,7 +57,6 @@ from compiler.frontend.syntax import (
     get_actual_value,
     get_assignment_target,
     get_assignment_value,
-    get_designator,
     get_namelist_group,
     get_result_name,
     get_specifier,
@@ -71,12 +71,11 @@ from compiler.frontend.syntax import (
     unwrap_substring,
 )
 from compiler.ir import CompilationError
-from compiler.ir.intrinsics import INTRINSICS
 from compiler.resident.callees import (
     INTRINSIC,
     INTRINSIC_ROUTINES,
     Callee,
-    means_intrinsic,
+    has_intrinsic_type,
 )
 from compiler.resident.names import Variable
 from compiler.scopes.associate_names import (
@@ -722,52 +721,6 @@ class _ArrayUses:
         scope = find_source_scope(self.analysis, value, self.routine.scope)
         return find_operand_type(self.analysis, scope, value)
 
-    def _matches_assignment(
-        self, routine: str, operands: Sequence[OriginalActualType | None]
-    ) -> bool | None:
-        """Match both operands, leaving uncertain overloads undecided."""
-        callee = find_routine(self.analysis, routine)
-        if callee is None or len(callee.arguments) != 2:
-            return None
-
-        for actual, name in zip(operands, callee.arguments, strict=True):
-            dummy = callee.scope.bindings.get(name)
-            if dummy is None or actual is None:
-                return None
-
-            expected = find_operand_type(self.analysis, callee.scope, dummy)
-            if expected is None:
-                return None
-            if actual.rank != expected.rank:
-                return False
-            if actual.schema is not None and expected.schema is not None:
-                if actual.schema.node is not expected.schema.node:
-                    return None if dummy.dtype.startswith("class") else False
-            elif actual.dtype != expected.dtype:
-                return False
-            elif actual.kind is None or expected.kind is None:
-                return None
-            elif actual.kind != expected.kind:
-                return False
-        return True
-
-    def _has_intrinsic_result(self, value: Base) -> bool:
-        """Tell whether the value must be of intrinsic type."""
-        value = unwrap_parentheses(value)
-        if kind_of(value) != "Intrinsic_Function_Reference":
-            return False
-        name = str(get_designator(value)).lower()
-        # MERGE can return a derived type.
-        return (
-            name in INTRINSICS
-            and name != "merge"
-            and means_intrinsic(
-                name,
-                value,
-                self.facts.get_call_model().scopes[self.routine.qualified],
-            )
-        )
-
     def _note_call(self, site: CallSite) -> None:
         """Note the effects of every possible target, including unknown ones."""
         call = site.call
@@ -778,12 +731,23 @@ class _ArrayUses:
                 operands = list_operands(site.node)
                 types = [self._find_operand_type(value) for value in operands]
                 matches = {
-                    item: self._matches_assignment(item.routine, types)
+                    item: matches_assignment(
+                        self.analysis,
+                        find_routine(self.analysis, item.routine),
+                        types,
+                    )
                     for item in found.routines
                 }
+                # A scalar object cannot take a numeric or logical value by
+                # intrinsic assignment, even if its exact kind is unknown.
                 if True in matches.values() or (
                     None in matches.values()
-                    and self._has_intrinsic_result(operands[1])
+                    and has_intrinsic_type(
+                        get_assignment_value(site.node),
+                        self.facts.get_call_model().scopes[
+                            self.routine.qualified
+                        ],
+                    )
                 ):
                     self.defined_assignment_targets.add(id(target))
                     # Both operands are explicit even for a type-bound
@@ -900,6 +864,10 @@ class _ArrayUses:
             if member is None:
                 return False
 
+            # A structure constructor can associate a pointer component
+            # without a pointer assignment anywhere in the sources.
+            if self.checking_reads and "pointer" in member.flags:
+                return True
             name = str(find_leading_name(part))
             if may_point_at_kept(member, name, self.facts.assigned_pointers):
                 return True

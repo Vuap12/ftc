@@ -247,7 +247,20 @@ class _KeepingIncludeLines(FortranReaderBase):
         if ignore_comments is None:
             ignore_comments = self._ignore_comments
         try:
-            return self._next(ignore_comments)
+            item = self._next(ignore_comments)
+            # fparser skips one character after => in a generic binding.
+            # Supply a space so it keeps the first letter of the name.
+            if (
+                isinstance(item, Line)
+                and "=>" in item.line
+                and re.match(
+                    r"(?i)generic\s*(?:,\s*(?:public|private)\s*)?::", item.line
+                )
+            ):
+                spaced = re.sub(r"=>(?=\w)", "=> ", item.line, count=1)
+                if spaced != item.line:
+                    return item.copy(spaced)
+            return item
         except StopIteration:
             raise
         except Exception as error:
@@ -1289,6 +1302,13 @@ def find_entity_shape(entity: Base, dimension: Base | None) -> Base | None:
     if own is not None or dimension is None:
         return own
     return dimension.items[1]
+
+
+def list_shape_axes(shape: Base | None) -> tuple[Base, ...]:
+    """Read each dimension, including the final * of an assumed-size array."""
+    if shape is not None and kind_of(shape) == "Assumed_Size_Spec":
+        return tuple(list_children(shape.items[0])) + (shape,)
+    return tuple(list_children(shape))
 
 
 def list_entity_names(statement: Base) -> list[str]:
