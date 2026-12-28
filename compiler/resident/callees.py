@@ -1876,7 +1876,7 @@ class OperandRanks(NamedTuple):
         )
 
     def infer_rank(self, argument: Base) -> OperandRank:
-        """Keep unknown rank distinct from scalar in a RESHAPE shape."""
+        """Infer the rank, or a lower bound when some axes are unknown."""
         argument = unwrap_parentheses(argument)
         typed = _read_operand_type(argument, argument, self.scopes)
         if typed is not None:
