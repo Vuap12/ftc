@@ -38,7 +38,6 @@ from compiler.frontend.syntax import (
     list_declared_names,
     list_operands,
     list_reference_parts,
-    parse_fortran,
     read_base_name,
     walk_ancestors,
 )
@@ -95,6 +94,7 @@ class TargetSource(NamedTuple):
     text: str
     tree: Base
     name_line: Callable[[int], str]
+    ordinary: "TargetSource | None" = None
 
 
 class _Name(NamedTuple):
@@ -798,7 +798,14 @@ class _Targets:
         """A missing pointer interface here means a known implicit one."""
         target = self.resolve_designator(lookup, value, node, scopes)
         if target is None:
-            return
+            # CALL can establish an external target without EXTERNAL.
+            # An unseen USE association may supply an explicit interface.
+            if (
+                kind_of(value) != "Name"
+                or lookup.find_meaning(str(value).lower()) is not None
+            ):
+                return
+            target = _Interface(None)
 
         if target.body is None:
             if pointer is not None:
@@ -1174,7 +1181,6 @@ def _read_targets(
 def find_required_targets(
     sources: Sequence[TargetSource],
     outside_code: Sequence[str],
-    original_texts: Sequence[str],
 ) -> dict[int, set[str]]:
     """
     Find required dummy arguments by scope identity in the expanded sources.
@@ -1183,16 +1189,8 @@ def find_required_targets(
     can describe different dummy arguments.
     """
     targets = _read_targets(sources, outside_code)
-    original = [
-        source
-        if source.text == text
-        else TargetSource(text, parse_fortran(text), source.name_line)
-        for source, text in zip(sources, original_texts, strict=True)
-    ]
-    if any(
-        normal is not active
-        for normal, active in zip(original, sources, strict=True)
-    ):
+    original = [source.ordinary or source for source in sources]
+    if any(source.ordinary for source in sources):
         other = _read_targets(original, outside_code)
         targets.include_alternative(other, sources, original)
 

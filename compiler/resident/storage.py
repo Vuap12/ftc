@@ -997,8 +997,43 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     return write_targets(text, parse_fortran(text), own=own, required=None)
 
 
+def _promote_targets(
+    lines: Sequence[str], scope: Base, required: set[str]
+) -> Iterator[Edit]:
+    """Make an OpenMP-only TARGET unconditional for a shared binding."""
+    for statement in _list_statements(scope):
+        if kind_of(statement) != "Target_Stmt":
+            continue
+        first, last = get_item_span(statement)
+        if not OPENMP_ONLY_LINE.match(lines[first - 1]):
+            continue
+        specs = get_array_specs(statement)
+        names = [name for name in specs if name in required]
+        if not names:
+            continue
+
+        # A dummy eligible in the ordinary source already has its shape.
+        replacement = wrap_statement(f"TARGET :: {', '.join(names)}", "")
+        remaining = [
+            name if bounds is None else f"{name}({bounds})"
+            for name, bounds in specs.items()
+            if name not in required
+        ]
+        if remaining:
+            conditional = wrap_statement(
+                f"TARGET :: {', '.join(remaining)}", ""
+            )
+            replacement.extend("!$ " + line for line in conditional)
+        yield Edit(first, last, replacement)
+
+
 def write_targets(
-    text: str, tree: Base, *, own: bool, required: Mapping[int, set[str]] | None
+    text: str,
+    tree: Base,
+    *,
+    own: bool,
+    required: Mapping[int, set[str]] | None,
+    ordinary: Base | None = None,
 ) -> str:
     """Add TARGET for required dummy arguments and eligible own arrays."""
     lines = text.splitlines(keepends=True)
@@ -1038,5 +1073,20 @@ def write_targets(
             changes[index] = change._replace(
                 lines=["!$ " + line for line in change.lines]
             )
+
+    if ordinary is not None and required:
+        # A conditional TARGET statement can hide a missing attribute
+        # on the declaration seen by a build without OpenMP.
+        shared = {
+            get_item_span(read_header(body)): collect_dummy_targets(body)
+            & required[id(body)]
+            for body in walk(ordinary)
+            if id(body) in required and kind_of(body) in _WITH_DUMMIES
+        }
+        for scope in scopes.values():
+            if kind_of(scope) not in _WITH_DUMMIES:
+                continue
+            if names := shared.get(get_item_span(read_header(scope))):
+                changes.extend(_promote_targets(lines, scope, names))
 
     return "".join(apply_edits(lines, changes, ties_by_text=True))

@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from typing import Literal, NamedTuple
 
 from fparser.two.Fortran2003 import Data_Ref, Expr, Intrinsic_Type_Spec
@@ -45,7 +46,6 @@ from compiler.frontend.syntax import (
     find_character_length,
     find_entity_length,
     find_header,
-    find_kind_selector,
     find_part,
     find_result_type_spec,
     get_actual_value,
@@ -84,6 +84,7 @@ from compiler.frontend.syntax import (
     read_character_literal,
     read_constant_definitions,
     read_generic_binding,
+    read_intrinsic_selector,
     read_specific_binding,
     require_part,
     unwrap_parentheses,
@@ -214,13 +215,12 @@ _CATEGORIES = (
     (re.compile(r"character(?![a-z0-9_])(?!.*kind)"), _Category.CHARACTER),
 )
 
-# The category of each kind of literal constant.
-_LITERAL_CATEGORIES = {
-    "Int_Literal_Constant": _Category.NUMERIC,
-    "Real_Literal_Constant": _Category.NUMERIC,
-    "Complex_Literal_Constant": _Category.COMPLEX,
-    "Logical_Literal_Constant": _Category.LOGICAL,
-    "Char_Literal_Constant": _Category.CHARACTER,
+_LITERAL_TYPES = {
+    "Int_Literal_Constant": "integer",
+    "Real_Literal_Constant": "real",
+    "Complex_Literal_Constant": "complex",
+    "Logical_Literal_Constant": "logical",
+    "Char_Literal_Constant": "character",
 }
 
 # The intrinsic functions whose result is a scalar of one category, by
@@ -1916,6 +1916,13 @@ def _read_operation_type(
         _read_operand_type(operand, at, scopes)
         for operand in list_operands(operation)
     ]
+    return _combine_operand_types(operation, operands)
+
+
+def _combine_operand_types(
+    operation: Base, operands: Sequence[_OperandType | None]
+) -> _OperandType | None:
+    """Apply the intrinsic operator rules once its operands are known."""
     if None in operands:
         return None
 
@@ -1983,10 +1990,11 @@ def _read_operand_type(
         return _read_operation_type(operand, at, scopes)
     if kind == "Intrinsic_Function_Reference":
         return _read_intrinsic_result(operand, at, scopes)
-    if kind in _LITERAL_CATEGORIES:
+    if base := _LITERAL_TYPES.get(kind):
         if kind == "Char_Literal_Constant" and get_literal_kind(operand):
             return None
-        return _OperandType(_LITERAL_CATEGORIES[kind], 0)
+        category = _categorize(base)
+        return _OperandType(category, 0) if category else None
 
     reference = _read_reference_type(operand, at, scopes)
     if reference is None:
@@ -2156,35 +2164,38 @@ class _IntrinsicType(NamedTuple):
     kind: int | None
 
 
+class _TypeSelector(NamedTuple):
+    base: str
+    kind: int | str
+
+
+@lru_cache(maxsize=256)
+def _parse_type_selector(dtype: str) -> _TypeSelector | None:
+    """Cache only the written type, since kind names depend on scope."""
+    try:
+        spec = parse_alone(Intrinsic_Type_Spec, dtype)
+    except NoMatchError:
+        return None
+    base, selector = read_intrinsic_selector(spec)
+    if isinstance(selector, int):
+        return _TypeSelector(base, selector)
+    # The legacy star form gives the size of both parts of a complex.
+    if normalize(dtype).startswith("complex*") and str(selector).isdigit():
+        return _TypeSelector(base, int(str(selector)) // 2)
+    return _TypeSelector(base, str(selector))
+
+
 def _read_intrinsic_type(
     dtype: str, lookup: VisibleNames | None
 ) -> _IntrinsicType | None:
     """Keep the intrinsic type even where its kind is unknown."""
-    spec = normalize(dtype)
-    if spec.startswith("character"):
-        selector = find_kind_selector(parse_alone(Intrinsic_Type_Spec, dtype))
-        kind = (
-            CHARACTER_KIND
-            if selector is None
-            else _evaluate_selector(str(selector), lookup)
-        )
-        return _IntrinsicType("character", kind)
-    if spec == "doubleprecision":
-        return _IntrinsicType("real", DOUBLE_KIND)
-    if spec == "doublecomplex":
-        return _IntrinsicType("complex", DOUBLE_KIND)
-    match = re.fullmatch(
-        r"(integer|logical|real|complex)(?:\((?:kind=)?(.+)\)|\*(\d+))?", spec
-    )
-    if match is None:
+    written = _parse_type_selector(dtype)
+    if written is None:
         return None
-    base = match[1]
-    if match[3] is not None:
-        size = int(match[3])
-        return _IntrinsicType(base, size // 2 if base == "complex" else size)
-    if match[2] is None:
-        return _IntrinsicType(base, DEFAULT_KIND)
-    return _IntrinsicType(base, _evaluate_selector(match[2], lookup))
+    kind = written.kind
+    if isinstance(kind, str):
+        kind = _evaluate_selector(kind, lookup)
+    return _IntrinsicType(written.base, kind)
 
 
 class _ActualType(NamedTuple):
@@ -2200,23 +2211,25 @@ def _read_actual_type(
     """Read the type and rank of a reference or a signed literal."""
     value = unwrap_parentheses(value)
     if kind_of(value) in _INTRINSIC_OPERATIONS:
-        result = _read_operation_type(value, at, scopes)
+        operands = []
+        known = []
+        for part in list_operands(value):
+            arg = _read_actual_type(part, at, scopes)
+            if arg is None or arg.intrinsic is None:
+                return None
+            category = _categorize(arg.intrinsic.base)
+            if category is None or (
+                category == _Category.CHARACTER
+                and arg.intrinsic.kind != CHARACTER_KIND
+            ):
+                return None
+            operands.append(_OperandType(category, arg.rank))
+            known.append(arg.intrinsic)
+
+        result = _combine_operand_types(value, operands)
         if result is None:
             return None
-        arguments = [
-            _read_actual_type(operand, at, scopes)
-            for operand in list_operands(value)
-        ]
-        known = [
-            arg.intrinsic
-            for arg in arguments
-            if arg is not None and arg.intrinsic
-        ]
-        if (
-            len(known) == len(arguments)
-            and len(set(known)) == 1
-            and get_operator(value) in _ARITHMETIC | {"//"}
-        ):
+        if len(set(known)) == 1 and get_operator(value) in _ARITHMETIC | {"//"}:
             return _ActualType(result.rank, known[0])
         if result.category == _Category.LOGICAL:
             return _ActualType(result.rank, _IntrinsicType("logical", None))
@@ -2251,13 +2264,7 @@ def _read_actual_type(
                 kind = operand.intrinsic.kind
         base = "integer" if conversion == "int" else conversion
         return _ActualType(operand.rank, _IntrinsicType(base, kind))
-    base = {
-        "Int_Literal_Constant": "integer",
-        "Real_Literal_Constant": "real",
-        "Logical_Literal_Constant": "logical",
-        "Char_Literal_Constant": "character",
-        "Complex_Literal_Constant": "complex",
-    }.get(kind_of(value))
+    base = _LITERAL_TYPES.get(kind_of(value).removeprefix("Signed_"))
     if base is None:
         reference = _read_reference_type(value, at, scopes)
         if reference is None:
@@ -2276,7 +2283,18 @@ def _read_actual_type(
     elif base == "character":
         kind = CHARACTER_KIND
     elif base == "complex":
-        kind = None
+        # Only the real parts select the kind, defaulting when both
+        # parts are integers.
+        real_kinds = []
+        for part in list_children(value):
+            component = _read_actual_type(part, at, scopes)
+            if component is None or component.intrinsic is None:
+                return _ActualType(0, _IntrinsicType("complex", None))
+            if component.intrinsic.base == "real":
+                if component.intrinsic.kind is None:
+                    return _ActualType(0, _IntrinsicType("complex", None))
+                real_kinds.append(component.intrinsic.kind)
+        kind = max(real_kinds, default=DEFAULT_KIND)
     else:
         kind = DEFAULT_KIND
     return _ActualType(0, _IntrinsicType(base, kind))

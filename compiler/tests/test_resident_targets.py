@@ -26,7 +26,7 @@ def check_syntax(
 
     units.extend(dependencies)
     build = directory / "build"
-    build.mkdir()
+    build.mkdir(parents=True)
     for name, text in texts.items():
         path = build / name
         path.write_text(text)
@@ -107,7 +107,9 @@ def test_entry_requires_target_only_on_matching_interface(tmp_path, target):
     check_syntax(tmp_path, texts, project["entries"])
 
 
-@pytest.mark.parametrize("external", ["external :: z", "procedure() :: z"])
+@pytest.mark.parametrize(
+    "external", ["external :: z", "procedure() :: z", "call z([1,2,3])"]
+)
 def test_shared_interface_reports_binding_and_implicit_external(
     tmp_path, external
 ):
@@ -555,8 +557,11 @@ def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
     check_syntax(tmp_path, texts)
 
 
-def test_field_registration_keeps_object_array_addressable(tmp_path):
-    module = dedent("""\
+@pytest.mark.parametrize(
+    "attribute", ["", "!$ target :: x", "!$ target :: x, y"]
+)
+def test_field_registration_keeps_object_array_addressable(tmp_path, attribute):
+    module = dedent(f"""\
         module m
         type :: point
           real :: value
@@ -564,14 +569,22 @@ def test_field_registration_keeps_object_array_addressable(tmp_path):
         contains
         subroutine work(x)
         type(point), intent(in) :: x(:)
+        type(point) :: y
+        {attribute}
         !$fort observe(x(:)%value)
         end subroutine
         end module
         """)
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
     assert "c_loc(x(" in texts["m.f90"]
-    assert "TARGET :: x(:)" in texts["m.f90"]
-    check_syntax(tmp_path, texts)
+    if attribute:
+        assert "\nTARGET :: x\n" in texts["m.f90"]
+        if "y" in attribute:
+            assert "!$ TARGET :: y" in texts["m.f90"]
+        check_syntax(tmp_path, texts, flags=["-fopenmp"])
+    else:
+        assert "TARGET :: x(:)" in texts["m.f90"]
+    check_syntax(tmp_path / "ordinary", texts)
 
 
 @pytest.mark.parametrize(
@@ -922,6 +935,9 @@ OVERLOADS = (
     OverloadCase(
         "logical(kind=8,l=.true.)", "flag", "logical(4) :: flag", "logical(8)"
     ),
+    OverloadCase("(1d0,2d0)", "flag", "complex(4) :: flag", "complex(8)"),
+    OverloadCase("(1.,2.)", "flag", "complex(8) :: flag", "complex(4)"),
+    OverloadCase("(1,-2._8)", "flag", "complex(4) :: flag", "complex(8)"),
     OverloadCase("1+2", "flag", "real :: flag"),
     OverloadCase("int(1.)", "flag", "real :: flag"),
     OverloadCase(

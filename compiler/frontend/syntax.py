@@ -2044,14 +2044,28 @@ def get_intrinsic_type_spec(
     Without a selector the kind is the default kind. The selector of a
     CHARACTER gives its length, and its kind only where it names one.
     """
+    base, kind = read_intrinsic_selector(spec)
+    return base, kind if isinstance(kind, int) else kinds.evaluate_constant(
+        kind, location
+    )
+
+
+class IntrinsicSelector(NamedTuple):
+    """An intrinsic type and its implicit kind or written selector."""
+
+    base: str
+    kind: int | Base
+
+
+def read_intrinsic_selector(spec: Base) -> IntrinsicSelector:
+    """Read the type and selector before resolving any named constants."""
     base = str(spec.items[0]).lower()
     if base in _DOUBLE:
-        return _DOUBLE[base], DOUBLE_KIND
-
+        return IntrinsicSelector(_DOUBLE[base], DOUBLE_KIND)
     kind = find_kind_selector(spec)
     if kind is None:
-        return base, CHARACTER_KIND if base == "character" else DEFAULT_KIND
-    return base, kinds.evaluate_constant(kind, location)
+        kind = CHARACTER_KIND if base == "character" else DEFAULT_KIND
+    return IntrinsicSelector(base, kind)
 
 
 def find_character_length(spec: Base) -> Base | None:

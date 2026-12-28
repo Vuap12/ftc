@@ -2572,13 +2572,18 @@ def _write_sources(
         # Include calls and pointer assignments that only OpenMP compiles.
         # Removing the sentinel for analysis keeps original line locations.
         active = write_openmp_source(text) or text
+        locate = name_lines(path, text)
+        ordinary = (
+            None
+            if active == text
+            else TargetSource(text, parse_fortran(text), locate)
+        )
         sources[path] = TargetSource(
-            active, parse_fortran(active), name_lines(path, text)
+            active, parse_fortran(active), locate, ordinary
         )
     required = find_required_targets(
         list(sources.values()),
         project.selection.outside_code,
-        [text for text, _ in expanded.values()],
     )
     for original, (text, found) in expanded.items():
         own = (
@@ -2586,8 +2591,13 @@ def _write_sources(
             or original in bindable_sources
             or original.name in bindable_sources
         )
+        source = sources[original]
         bound = write_targets(
-            text, sources[original].tree, own=own, required=required
+            text,
+            source.tree,
+            own=own,
+            required=required,
+            ordinary=source.ordinary.tree if source.ordinary else None,
         )
         bound = finish(original, bound)
         directives += len(found)
