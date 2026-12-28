@@ -1881,10 +1881,17 @@ def excludes_scalar_object(
             return 2
         if name == "reshape":
             for value, key in pair_actuals(("source", "shape"), actuals):
-                if key == "shape" and kind_of(value) == "Array_Constructor":
-                    axes = list_constructor_values(value)
+                if key != "shape":
+                    continue
+                shape = unwrap_parentheses(value)
+                if kind_of(shape) == "Array_Constructor":
+                    axes = list_constructor_values(
+                        shape, ignore_conversion=True
+                    )
                     if all(
-                        kind_of(axis) == "Int_Literal_Constant" for axis in axes
+                        kind_of(unwrap_parentheses(axis))
+                        == "Int_Literal_Constant"
+                        for axis in axes
                     ):
                         return len(axes)
             return 1

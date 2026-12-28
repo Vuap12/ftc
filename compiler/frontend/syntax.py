@@ -716,9 +716,15 @@ def get_assignment_target(statement: Base) -> Base:
     return statement.items[0]
 
 
-def list_constructor_values(node: Base) -> Sequence[Base]:
-    """Read the values of an array constructor, such as x and y in [x, y]."""
+def list_constructor_values(
+    node: Base, *, ignore_conversion: bool = False
+) -> Sequence[Base]:
+    """Read the values in [x, y]. Keep a type conversion intact by default."""
     listed = node.items[1]
+    if ignore_conversion and kind_of(listed) == "Ac_Spec":
+        listed = listed.items[1]
+        if listed is None:
+            return ()
     return (
         list_children(listed)
         if kind_of(listed) == "Ac_Value_List"
