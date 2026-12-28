@@ -89,6 +89,24 @@ This Nest updates scalars only. Look under `reductions` for `compiled` or a refu
 FTC supports additions, subtractions, `MIN`, `MAX`, logical `.AND.` and `.OR.`, and constant logical assignments,
 including conditional updates and function results. Accumulators must have no other use inside the Nest.
 
+**Updates beside a reduction.** With a reduction clause or `!$fort reduction`, FTC splits a Nest that also
+assigns other values into two Nests. A `split` record names the accumulated scalars.
+
+```fortran
+!$omp parallel do reduction(max:s)
+do i = 1, size(x)
+  s = max(s, abs(x(i)))
+  if (x(i) > 0) x(i) = x(i) + 1
+end do
+```
+
+Here the accumulation runs first, since it reads `x(i)` before the update. If the update came first, so would
+its Nest. The original Nest stays whole when:
+
+- **Another iteration's element** is read, such as `x(i+1)` beside a write to `x(i)`.
+- **Both values** of an element are read, before and after its write.
+- **A scalar** can keep its value from an earlier iteration, such as `p` after `if (x(i) > 0) p = x(i)`.
+
 **Order matters for REAL sums.** Permit reordering with an OpenMP reduction clause,
 `!$fort reduction(+: s)` or the description's `reorder_sums`. Fixed device order can still differ
 from a serial host sum in the low bits. Integer sums, extrema and logical accumulations generally
