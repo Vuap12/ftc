@@ -3,10 +3,14 @@ Array assignments outside loops are written as the nests they stand for.
 """
 
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
-from compiler.resident.array_statements import lower_array_statements
+from compiler.resident.array_statements import (
+    lower_array_statements,
+    lower_section_operations,
+)
 from compiler.tests.resident_application_support import (
     build_programs,
     prepare_sources,
@@ -652,3 +656,162 @@ def test_assignment_that_may_allocate_its_array_anew_is_entry_where_shape_holds(
         ("p = z", ["p", "z"]),
         ("phi = stages(:, :, :, stage)", ["phi", "stages"]),
     ]
+
+
+CONSTRUCTS_SOURCE = RESIDENT / "array_statements/constructs.f90"
+CONSTRUCTS = CONSTRUCTS_SOURCE.read_text()
+
+IN_WHERE = "it stands in a WHERE construct, which allows no loop"
+IN_FORALL = "it stands in a FORALL construct, which allows no loop"
+IN_FORALL_STATEMENT = "it stands in a FORALL statement, which allows no loop"
+
+
+class KeptAssignment(NamedTuple):
+    """An assignment that a WHERE or FORALL in `constructs` keeps."""
+
+    routine: str
+    line: int
+    reason: str
+
+    def write_record(self):
+        """Write the record that a pass makes of the assignment."""
+        return {
+            "routine": f"constructs::{self.routine}",
+            "line": self.line,
+            "reason": self.reason,
+        }
+
+
+ARRAY_STATEMENTS = [
+    KeptAssignment("where_construct", 8, IN_WHERE),
+    KeptAssignment("elsewhere_branches", 16, IN_WHERE),
+    KeptAssignment("elsewhere_branches", 17, IN_WHERE),
+    KeptAssignment("elsewhere_branches", 20, IN_WHERE),
+    KeptAssignment("elsewhere_branches", 22, IN_WHERE),
+    KeptAssignment("where_in_if", 31, IN_WHERE),
+    KeptAssignment("forall_construct", 41, IN_FORALL),
+    KeptAssignment("forall_statement", 49, IN_FORALL_STATEMENT),
+    KeptAssignment("forall_statement_in_if", 56, IN_FORALL_STATEMENT),
+    KeptAssignment("where_in_forall", 65, IN_WHERE),
+    KeptAssignment("where_in_forall", 67, IN_FORALL),
+    KeptAssignment("statements_in_constructs", 76, IN_WHERE),
+    KeptAssignment("statements_in_constructs", 79, IN_FORALL_STATEMENT),
+    KeptAssignment("reductions_in_where", 87, IN_WHERE),
+    KeptAssignment("reductions_in_where", 88, IN_WHERE),
+    KeptAssignment("reduction_in_forall_statement", 97, IN_FORALL_STATEMENT),
+    KeptAssignment("beside_nest", 109, IN_WHERE),
+    KeptAssignment("beside_nest", 112, IN_WHERE),
+    KeptAssignment("beside_nest_and_call", 130, IN_WHERE),
+]
+
+# The assignments whose reductions or sections `lower_section_operations`
+# records.
+SECTION_OPERATIONS = [
+    KeptAssignment("reductions_in_where", 87, IN_WHERE),
+    KeptAssignment(
+        "reductions_in_where",
+        89,
+        "sum with DIM or KIND gives no scalar of its own type",
+    ),
+    KeptAssignment("beside_nest", 115, IN_WHERE),
+]
+
+
+def test_where_and_forall_keep_array_assignments_with_reason():
+    text, operations = lower_section_operations(CONSTRUCTS, ["constructs::*"])
+    text, statements = lower_array_statements(text, ["constructs::*"])
+    assert operations == [kept.write_record() for kept in SECTION_OPERATIONS]
+    assert statements == [kept.write_record() for kept in ARRAY_STATEMENTS]
+
+    # Neither a loop nor a declaration is added.
+    assert text == CONSTRUCTS
+
+
+def test_preparation_records_assignments_that_where_and_forall_keep(tmp_path):
+    prepared, texts = prepare_sources(
+        tmp_path, (CONSTRUCTS_SOURCE,), ("constructs::*",)
+    )
+    source = {"source": str(CONSTRUCTS_SOURCE)}
+    assert prepared["section_operations"] == [
+        {**kept.write_record(), **source} for kept in SECTION_OPERATIONS
+    ]
+    assert prepared["array_statements"] == [
+        {**kept.write_record(), **source} for kept in ARRAY_STATEMENTS
+    ]
+
+    # Only the two loops over k are Nests.
+    row = prepared["selection"]
+    assert (row["entries"], row["nests"], row["rejected"]) == (2, 2, [])
+    assert "fort_arr" not in texts["constructs.f90"]
+    assert "fort_aop" not in texts["constructs.f90"]
+    assert CONSTRUCTS_SOURCE.read_text() == CONSTRUCTS
+
+
+def test_kept_construct_leaves_lowering_around_it_unchanged(tmp_path):
+    source = dedent("""\
+        module work
+          implicit none
+        contains
+          subroutine step(a, b, n)
+            integer, intent(in) :: n, b(n, n)
+            integer, intent(inout) :: a(n, n)
+            a(1, 1) = sum(b)
+            a = a - b
+            where (b > 0)
+              a = b
+            end where
+            where (b < 0) a = 2 * b
+          end subroutine step
+        end module work
+        """)
+    prepared, _ = prepare_sources(
+        tmp_path, {"work.f90": source}, ("work::step",)
+    )
+    assert [
+        (record["line"], record["loops"])
+        for record in prepared["section_operations"]
+    ] == [(7, ["sum"])]
+
+    # The loops of the sum move the lines below it.
+    # The records still name Original lines.
+    assert [
+        (record["line"], record.get("lowered", record.get("reason")))
+        for record in prepared["array_statements"]
+    ] == [(8, True), (10, IN_WHERE), (12, True)]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "forall (j = 1:n) a(j, 1) = b(j, 1)",
+        """\
+forall (j = 1:n)
+  a(j, 1) = b(j, 1)
+end forall""",
+        """\
+real(8) :: own(3, 3)
+where (own > w)
+  own = w
+end where
+forall (j = 1:3) own(1:3, j) = w""",
+        """\
+do j = 1, n
+  where (b(:, j) > w)
+    a(:, j) = b(:, j)
+  end where
+end do""",
+    ],
+    ids=["element", "element_in_construct", "working_array", "in_nest"],
+)
+def test_where_and_forall_record_only_array_assignments_outside_nests(
+    statement,
+):
+    source = HEAD + statement + "\n" + TAIL
+    assert lower_array_statements(source, ["work::step"]) == (source, [])
+
+
+def test_unselected_routine_keeps_constructs_without_record():
+    assert lower_array_statements(CONSTRUCTS, ["constructs::negate"]) == (
+        CONSTRUCTS,
+        [],
+    )
