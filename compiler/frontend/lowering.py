@@ -50,6 +50,7 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_written_in,
     open_file_reader,
+    read_entity_name,
     read_implicit_types,
     require_header,
     run_parser,
@@ -1096,10 +1097,11 @@ class _Lowerer:
 
         `arguments` holds the routine's dummy argument names, such as
         `{"a", "x"}`.
-        Anything else in the part is rejected, except IMPLICIT NONE and the USE
-        of an intrinsic module, such as `use iso_fortran_env`.
+        Also accept CONTIGUOUS statements, IMPLICIT NONE and USE of an
+        intrinsic module, such as `use iso_fortran_env`.
         """
         declarations: list[_Declaration] = []
+        contiguous = collect_contiguous_names(node)
         for child in node.content:
             kind = kind_of(child)
             if kind == "Type_Declaration_Stmt":
@@ -1132,7 +1134,7 @@ class _Lowerer:
                     continue
 
                 declarations.extend(
-                    self.read_declaration(child, arguments, kinds)
+                    self.read_declaration(child, arguments, kinds, contiguous)
                 )
             elif kind == "Use_Stmt" and (
                 use := read_use_statement(child)
@@ -1157,14 +1159,14 @@ class _Lowerer:
                     child,
                 )
 
-        contiguous = collect_contiguous_names(node)
-        for declaration in declarations:
-            if declaration.name in contiguous and not declaration.rank:
-                raise self.make_error("CONTIGUOUS requires an array", node)
         return declarations
 
     def read_declaration(
-        self, node: Base, arguments: set[str], kinds: KindScope
+        self,
+        node: Base,
+        arguments: set[str],
+        kinds: KindScope,
+        contiguous: set[str],
     ) -> list[_Declaration]:
         """
         Read one type declaration statement into one record per declared name.
@@ -1185,7 +1187,15 @@ class _Lowerer:
         )
 
         return [
-            self.build_declared_name(node, entity, attributes, arguments, kinds)
+            self.build_declared_name(
+                node,
+                entity,
+                replace(attributes, contiguous=True)
+                if contiguous and read_entity_name(entity) in contiguous
+                else attributes,
+                arguments,
+                kinds,
+            )
             for entity in entities.items
         ]
 

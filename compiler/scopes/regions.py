@@ -96,6 +96,7 @@ from compiler.scopes.region_rewrite import (
     write_type_spec,
 )
 from compiler.scopes.resident_records import EntryNestsRecord, ResourceRecord
+from compiler.scopes.resident_syntax import collect_other_names
 from compiler.scopes.segments import (
     GROUP_CONSTRUCTS,
     IF_BRANCHES,
@@ -822,6 +823,27 @@ class _Selection:
         return read_statement_span(self.loops[0])[0], read_statement_span(
             self.loops[-1]
         )[1]
+
+
+def _check_assumed_rank(
+    analysis: SourceEffects, routine: Routine, nodes: Sequence[Base]
+) -> None:
+    """Reject Nests that use an assumed-rank dummy or its rank associate."""
+    for node in nodes:
+        scope = find_source_scope(analysis, node, routine.scope)
+        if not scope.has_assumed_rank():
+            continue
+
+        others = collect_other_names(node)
+        for name in _walk_variable_names(node):
+            if id(name) in others:
+                continue
+
+            local = find_source_scope(analysis, name, scope)
+            if analysis.assumed_rank.resolve(local, str(name).lower()):
+                raise CompilationError(
+                    f"assumed-rank data requires host execution: {name}"
+                )
 
 
 def _check_routine(analysis: SourceEffects, routine: Routine) -> None:
@@ -2381,19 +2403,7 @@ def extract_entry_nests(
     Raises an error where the loops cannot be an entry. The ordinary frontend
     still has to accept the entry that is returned.
     """
-    if (
-        node
-        and find_source_scope(
-            analysis, node[0], routine.scope
-        ).has_assumed_rank()
-    ):
-        for name in _walk_variable_names(node):
-            scope = find_source_scope(analysis, name, routine.scope)
-            if analysis.assumed_rank.resolve(scope, str(name).lower()):
-                raise CompilationError(
-                    f"assumed-rank data requires host execution: {name}"
-                )
-
+    _check_assumed_rank(analysis, routine, node)
     _check_routine(analysis, routine)
     selection = _select(routine, node, spans)
     loops = selection.loops

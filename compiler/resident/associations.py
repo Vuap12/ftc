@@ -92,6 +92,7 @@ from compiler.frontend.syntax import (
     get_keyword_argument,
     get_namelist_group,
     get_reference_name,
+    get_select_association,
     is_inside,
     kind_of,
     list_actual_arguments,
@@ -349,7 +350,7 @@ def write_out_association(
 def _list_associations(construct: Base) -> list[tuple[Base, Base]]:
     """
     List the ``(associate name, selector)`` pairs of an ASSOCIATE or a SELECT
-    TYPE construct.
+    TYPE or SELECT RANK construct.
 
     For ``associate(p => points(j), w => a(j))`` these are ``(p, points(j))``
     and ``(w, a(j))``. ``select type (shape)`` gives the name of its selector
@@ -359,13 +360,9 @@ def _list_associations(construct: Base) -> list[tuple[Base, Base]]:
 
 
 def _pair_associations(opening: Base) -> list[tuple[Base, Base]]:
-    """
-    List the ``(associate name, selector)`` pairs of an ASSOCIATE or a SELECT
-    TYPE statement, as ``_list_associations`` does for its construct.
-    """
+    """List the associate names and selectors of one opening statement."""
     if kind_of(opening) in {"Select_Type_Stmt", "Select_Rank_Stmt"}:
-        name, selector = opening.items
-        return [(selector if name is None else name, selector)]
+        return [get_select_association(opening)]
     return [
         (item.items[0], item.items[2])
         for item in list_children(opening.items[1])
@@ -382,7 +379,7 @@ def list_associate_names(construct: Base) -> list[str]:
 
 def _read_opening(construct: Base) -> Base:
     """
-    Read the ASSOCIATE or SELECT TYPE statement of a construct.
+    Read the statement that introduces the associate names.
 
     It need not be the first node: comments before it belong to the construct
     too.

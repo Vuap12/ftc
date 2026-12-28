@@ -10,6 +10,12 @@ from fparser.two.utils import FortranSyntaxError
 from compiler.frontend import lower_file
 from compiler.frontend.source_effects import SourceEffects
 from compiler.frontend.syntax import parse_fortran
+from compiler.ir import CompilationError
+from compiler.resident.routines import (
+    list_routines,
+    map_units,
+    read_declarations,
+)
 from compiler.tests.frontend_support import write_module
 from compiler.tests.resident_application_support import (
     prepare_sources,
@@ -18,14 +24,16 @@ from compiler.tests.resident_application_support import (
 
 
 @pytest.mark.parametrize(
-    ("statement", "second"),
+    ("statement", "b_is_contiguous"),
     [
         ("contiguous :: a", False),
         ("contiguous a", False),
         ("contiguous A, b", True),
     ],
 )
-def test_contiguous_applies_only_to_listed_names(tmp_path, statement, second):
+def test_contiguous_applies_only_to_listed_names(
+    tmp_path, statement, b_is_contiguous
+):
     path = write_module(
         tmp_path,
         dedent(f"""\
@@ -46,7 +54,7 @@ def test_contiguous_applies_only_to_listed_names(tmp_path, statement, second):
     fill = routines["example::fill"]
     assert not fill.issues
     assert fill.scope.bindings["a"].contiguous
-    assert fill.scope.bindings["b"].contiguous is second
+    assert fill.scope.bindings["b"].contiguous is b_is_contiguous
     assert not routines["example::other"].scope.bindings["a"].contiguous
     lower_file(path, "fill")
 
@@ -87,8 +95,8 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
           a(i) = a(i) + 1
         end do
         end subroutine
-        subroutine update(x)
-        real :: x(..)
+        subroutine update(x, v)
+        real, intent(inout) :: x(..), v(:)
         integer :: i
         select rank ({selector})
         rank (1)
@@ -136,7 +144,13 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
 
 @pytest.mark.parametrize(
     "declaration",
-    ["real :: x(..)", "real, dimension(..) :: x", "real :: x\ndimension x(..)"],
+    [
+        "real :: x(..)",
+        "real, dimension(..) :: x",
+        dedent("""\
+            real :: x
+            dimension x(..)"""),
+    ],
 )
 def test_assumed_rank_inquiry_keeps_only_dependent_nest_on_host(
     tmp_path, declaration
@@ -194,11 +208,6 @@ def test_named_select_rank_survives_submodule_round_trip():
         "implicit none (external,)",
         "real :: x(..,:)",
         "type(**) :: x",
-        "select rank (=> x)\nend select",
-        "select rank (x)\nrank ()\nend select",
-        "select rank (x)\nrank ( )\nend select",
-        "select rank (x)\nrank (1, 2)\nend select",
-        "select rank (x)\ncontinue\nend select",
     ],
 )
 def test_malformed_statements_fail_parsing(statement):
@@ -209,3 +218,87 @@ def test_malformed_statements_fail_parsing(statement):
         """).format(statement=statement)
     with pytest.raises(FortranSyntaxError):
         parse_fortran(source)
+
+
+def test_component_named_like_assumed_rank_dummy_still_gets_entry(tmp_path):
+    source = dedent("""\
+        module m
+        type :: cell
+          real :: x
+        end type
+        contains
+        subroutine fill(x, cells)
+        real :: x(..)
+        type(cell), intent(inout) :: cells(:)
+        integer :: i
+        do i = 1, 10
+          cells(i)%x = cells(i)%x + 1
+        end do
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 1
+
+
+def test_separate_module_body_inherits_contiguity_per_dummy():
+    tree = parse_fortran(
+        dedent("""\
+        module m
+        interface
+          module subroutine fill(a, b)
+            real :: a(:), b(:)
+            contiguous :: a
+          end subroutine
+        end interface
+        end module
+        submodule (m) impl
+        contains
+          module procedure fill
+          end procedure
+        end submodule
+        """)
+    )
+    (routine,) = list_routines(tree, map_units([tree]))
+    declared = read_declarations(routine.node)
+    assert declared["a"].attributes == "contiguous"
+    assert declared["b"].attributes == ""
+
+
+@pytest.mark.parametrize(
+    ("opening", "guard"),
+    [
+        ("selectrank (x)", "rank (1)"),
+        ("select rank (=> x)", "rank (1)"),
+        ("select rank (x)", "rank ()"),
+        ("select rank (x)", "rank ( )"),
+        ("select rank (x)", "rank (1, 2)"),
+        ("select rank (x)", "continue"),
+    ],
+)
+def test_malformed_select_rank_fails_parsing(opening, guard):
+    source = dedent(f"""\
+        subroutine read_values(x)
+        real :: x(..)
+        {opening}
+        {guard}
+        end select
+        end subroutine
+        """)
+    with pytest.raises(FortranSyntaxError):
+        parse_fortran(source)
+
+
+@pytest.mark.parametrize(
+    ("attribute", "statement"),
+    [(", contiguous", ""), ("", "contiguous :: x")],
+)
+def test_lowering_rejects_contiguous_scalar(tmp_path, attribute, statement):
+    routine = dedent(f"""\
+        subroutine fill(x)
+        real{attribute} :: x
+        {statement}
+        end subroutine
+        """)
+    with pytest.raises(CompilationError, match="CONTIGUOUS requires an array"):
+        lower_file(write_module(tmp_path, routine), "fill")

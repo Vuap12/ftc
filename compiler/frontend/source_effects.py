@@ -447,8 +447,7 @@ class SourceEffects:
         )
         self.derived_types = make_schema_lookup(self.resolver, self.modules)
 
-        # The scope of each statement of a BLOCK or ASSOCIATE construct, by the
-        # identity of its node.
+        # The enclosing scope of each statement, by the identity of its node.
         self._source_scopes: dict[int, Scope] = {}
 
         # The routine each resolved CALL statement calls, by the identity of its
@@ -458,7 +457,7 @@ class SourceEffects:
         inputs = SourceInputs(paths)
         self.sources = inputs.sources
 
-        # BLOCK and ASSOCIATE scopes belong to individual nodes.
+        # Construct scopes belong to individual nodes.
         # The resident resolver must read the same trees as the export.
         self.texts = tuple(inputs.texts.values())
         self.trees: list[Base] = []

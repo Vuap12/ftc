@@ -263,7 +263,7 @@ def collect_other_names(node: Base) -> set[int]:
     scope.
 
     They are components, such as ``x`` in ``p%x``, the names of type-bound
-    routines and the keywords of arguments.
+    routines, keywords of arguments and names introduced by SELECT RANK.
     """
     found: set[int] = set()
     for item in walk(node):
@@ -275,7 +275,7 @@ def collect_other_names(node: Base) -> set[int]:
             )
         elif kind == "Procedure_Designator":
             found.add(id(item.items[2]))
-        elif kind in {"Actual_Arg_Spec", "Component_Spec"}:
+        elif kind in {"Actual_Arg_Spec", "Component_Spec", "Select_Rank_Stmt"}:
             found.add(id(item.items[0]))
     return found
 

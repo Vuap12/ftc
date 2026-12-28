@@ -34,6 +34,7 @@ from compiler.frontend.syntax import (
     find_part,
     get_extended_type,
     get_intrinsic_type_spec,
+    get_select_association,
     kind_of,
     list_children,
     list_declared_names,
@@ -1103,8 +1104,8 @@ def find_source_scope(
     Find the scope that a node of a routine's execution part, or a tuple or
     list of such nodes, stands in.
 
-    It is the scope of the innermost BLOCK or ASSOCIATE construct around the
-    node, or that of the routine. Returns ``default`` for a node that
+    Use the innermost BLOCK, ASSOCIATE or SELECT RANK around the node,
+    or the routine itself. Returns ``default`` for a node that
     ``register_associates`` has not indexed.
     """
     registered = analysis._source_scopes.get(id(node))
@@ -1113,8 +1114,7 @@ def find_source_scope(
 
 class _ConstructScopes:
     """
-    Gives the statements of a routine the scopes of the BLOCK and ASSOCIATE
-    constructs they stand in.
+    Give each statement the scope of its enclosing construct or Routine.
     """
 
     def __init__(self, analysis: SourceEffects, routine: Routine):
@@ -1144,19 +1144,13 @@ class _ConstructScopes:
             "Associate_Construct",
             "Select_Rank_Construct",
         }:
-            if kind_of(node) == "Select_Rank_Construct":
-                header = require_part(node, "Select_Rank_Stmt")
-                alias, selector = header.items
-                child = Scope(
-                    scope.module, scope.path, node, scope, kinds=scope.kinds
-                )
-                child.qualified = (
-                    self.routine.qualified + "$rank:" + ".".join(map(str, path))
-                )
-                child.assumed_rank.add(str(alias or selector).lower())
-            else:
-                header = require_part(node, "Associate_Stmt")
-                child = self.build_association_scope(node, header, scope, path)
+            header = require_part(
+                node,
+                "Select_Rank_Stmt"
+                if kind_of(node) == "Select_Rank_Construct"
+                else "Associate_Stmt",
+            )
+            child = self.build_association_scope(node, header, scope, path)
             for index, item in enumerate(list_children(node)):
                 # Selector expressions execute in the enclosing scope.
                 self.visit(
@@ -1192,8 +1186,9 @@ class _ConstructScopes:
         self, node: Base, header: Base, scope: Scope, path: tuple[int, ...]
     ) -> Scope:
         """
-        Build the scope of an ASSOCIATE construct, whose aliases are bound to
-        what they stand for.
+        Build the scope of ASSOCIATE or SELECT RANK.
+
+        A rank associate keeps the selector's assumed-rank dependency.
 
         In ``associate (w => object%width)`` the alias ``w`` is bound to the
         component ``object%width``.
@@ -1207,6 +1202,12 @@ class _ConstructScopes:
         child.qualified = (
             self.routine.qualified + "$associate:" + ".".join(map(str, path))
         )
+        if kind_of(header) == "Select_Rank_Stmt":
+            child.assumed_rank.add(
+                str(get_select_association(header).name).lower()
+            )
+            return child
+
         try:
             for association in list_children(header.items[1]):
                 alias, _, selector = association.items
@@ -1261,7 +1262,7 @@ class _ConstructScopes:
 
 def register_associates(analysis: SourceEffects, routine: Routine) -> None:
     """
-    Index the scopes of the BLOCK and ASSOCIATE constructs of a routine.
+    Index the BLOCK, ASSOCIATE and SELECT RANK scopes of a Routine.
 
     The aliases of an ASSOCIATE with a selector that is not a plain scalar
     variable are bound to nothing.

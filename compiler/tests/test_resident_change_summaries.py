@@ -4698,8 +4698,9 @@ def test_interface_keywords_identify_written_argument(arguments, bound):
 def test_host_implicit_typing_controls_possible_host_writes(
     module_typing, host_typing, known
 ):
-    # The host mentions k as a keyword. Only implicit typing could make
-    # an undeclared name of the host a variable shared with inner.
+    # The host mentions k as a keyword.
+    # Only implicit typing could make an undeclared name of the host
+    # a variable shared with inner.
     source = dedent(f"""\
         module m
         {module_typing}

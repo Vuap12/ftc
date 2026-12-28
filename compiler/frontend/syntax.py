@@ -53,9 +53,6 @@ from fparser.two.Fortran2003 import (
     Subroutine_Subprogram,
     add_comments_includes_directives,
 )
-from fparser.two.Fortran2003 import (
-    Implicit_Stmt as F2003Implicit,
-)
 from fparser.two.Fortran2008.intrinsics_f08 import Intrinsic_Name
 from fparser.two.parser import ParserFactory
 from fparser.two.symbol_table import SYMBOL_TABLES, SymbolTable
@@ -175,13 +172,26 @@ def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
         return ([*content, *leading],)
 
 
+class SelectAssociation(NamedTuple):
+    """The name and selector introduced by SELECT RANK or SELECT TYPE."""
+
+    name: Base
+    selector: Base
+
+
+def get_select_association(statement: Base) -> SelectAssociation:
+    """Read the association, using the selector itself for SELECT RANK (x)."""
+    name, selector = statement.items
+    return SelectAssociation(selector if name is None else name, selector)
+
+
 class Select_Rank_Stmt(StmtBase):
     """Select the rank of a Dummy argument, optionally under another name."""
 
     @staticmethod
     def match(string: str):
         match = re.fullmatch(
-            r"select\s*rank\s*\(\s*(?:(\w+)\s*=>\s*)?(\w+)\s*\)", string, re.I
+            r"select\s+rank\s*\(\s*(?:(\w+)\s*=>\s*)?(\w+)\s*\)", string, re.I
         )
         if match:
             return Name(match[1]) if match[1] else None, Name(match[2])
@@ -271,7 +281,7 @@ class Assumed_Rank_Spec(Base):
         return ".."
 
 
-class Implicit_Stmt(F2003Implicit):
+class Implicit_Stmt(StmtBase):
     """Match the Fortran 2018 list after IMPLICIT NONE."""
 
     @staticmethod
@@ -284,7 +294,10 @@ class Implicit_Stmt(F2003Implicit):
         specs = [item.strip() for item in text.split(",")] if text else []
         if set(specs) - {"TYPE", "EXTERNAL"} or len(specs) != len(set(specs)):
             return None
-        return (f"NONE ({', '.join(specs)})",)
+        return (tuple(specs),)
+
+    def tostr(self) -> str:
+        return f"IMPLICIT NONE ({', '.join(self.items[0])})"
 
 
 class Contiguous_Stmt(StmtBase):
@@ -1376,8 +1389,10 @@ def read_implicit_types(statement: Base) -> dict[str, str] | None:
     forbidden, an empty mapping when only EXTERNAL is required.
     """
     specs = statement.items[0]
+    if isinstance(statement, Implicit_Stmt):
+        return {} if specs == ("EXTERNAL",) else None
     if isinstance(specs, str):
-        return {} if specs == "NONE (EXTERNAL)" else None
+        return None
 
     types: dict[str, str] = {}
     for spec in list_children(specs):
@@ -1751,7 +1766,12 @@ def _inherit_declarations(header: Base) -> Iterator[Base]:
             "External_Stmt",
         }:
             declared = list_declared_names(statement)
-        elif kind in {"Intent_Stmt", "Value_Stmt", "Optional_Stmt"}:
+        elif kind in {
+            "Contiguous_Stmt",
+            "Intent_Stmt",
+            "Value_Stmt",
+            "Optional_Stmt",
+        }:
             declared = list_entity_names(statement)
         elif kind in {
             "Dimension_Stmt",
