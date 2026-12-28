@@ -822,8 +822,9 @@ def test_split_copies_each_commented_statement_once():
             ("    end do\n    bnorm", "    end do planes\n    bnorm"),
         ],
         [("          t = abs", "       10 t = abs")],
+        [("    end do\n    bnorm", " 10 end do\n    bnorm")],
     ],
-    ids=["construct name", "label"],
+    ids=["construct name", "label", "label of end"],
 )
 def test_nest_whose_copies_would_repeat_name_or_label_is_not_split(edits):
     assert not _is_split(_edit(RESIDUAL, edits))
@@ -837,7 +838,7 @@ STEP = dedent("""\
       subroutine step(x, y, s)
         real(8), contiguous, intent(inout) :: x(:), y(:)
         real(8), intent(inout) :: s
-        real(8) :: p
+        real(8) :: p, z(5)
         integer :: i
         !$fort reduction(max: s) private(i, p)
         do i = 1, size(x)
@@ -1179,6 +1180,23 @@ def _run_step(directory: Path, text: str) -> str:
         """\
         s = max(s, abs(x(i)) + maxval(x))
         x(i) = x(i) + 1
+        """,
+        # The i of the implied DO is another variable: x(i) is an element that
+        # other iterations write.
+        """\
+        s = max(s, sum([(x(i), i=1,2)]))
+        x(i) = x(i) + 1
+        """,
+        # Every iteration writes the whole array, and one element after that.
+        """\
+        z = y(i)
+        z(i) = x(i)
+        s = max(s, z(i))
+        """,
+        """\
+        z = y(i)
+        if (x(i) > 0) z(i) = x(i)
+        s = max(s, z(i))
         """,
         # Every iteration writes one element.
         """\

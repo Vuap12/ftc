@@ -2845,6 +2845,9 @@ def _count_element_reads(part: Base, element: str) -> int:
     """
     Count the references to one element of an array, as ``normalize`` writes
     it: ``x(i)``, but not the component ``x(i)`` of ``cell%x(i)``.
+
+    Those in an implied DO are left out: its ``i``, in ``[(x(i), i=1,3)]``, may
+    be another variable than the loop's.
     """
     return sum(
         1
@@ -2854,6 +2857,7 @@ def _count_element_reads(part: Base, element: str) -> int:
             find_parent_of_kind(node, "Data_Ref") is None
             or find_parent_begun_by(node, "Data_Ref") is not None
         )
+        and not is_inside(node, {"Ac_Implied_Do"}, part)
     )
 
 
@@ -2899,7 +2903,11 @@ class _SplitBody(NamedTuple):
         """Copies must count alike and only accumulations may carry values."""
         names = calls.scopes.names
         return (
-            not any(_has_name_or_label(loop.statement) for loop in self.chain)
+            not any(
+                _has_name_or_label(statement)
+                for loop in self.chain
+                for statement in (loop.statement, loop.end)
+            )
             and _loops_count_alike(self.chain, self.statements, calls)
             and not _carries_scalars(
                 self.body, self.computed.difference(accumulating)
@@ -2954,9 +2962,13 @@ class _SplitBody(NamedTuple):
         reads ``x`` goes first; for the opposite order of the two, the nest
         that writes it. Without such reads, that is also the order.
         None where an iteration may read an element of another one, or reads
-        elements both before and after it writes them.
+        elements both before and after it writes them; so also where it reads an
+        array that it assigns as a whole too: ``z = 0`` before ``z(i) = 1``.
         """
         read = {name for part in taken for name in _list_names_read(part)}
+        if read & self.arrays & self.computed:
+            return None
+
         orders = {
             self.find_array_order(array, taken, calls)
             for array in self.arrays & read
