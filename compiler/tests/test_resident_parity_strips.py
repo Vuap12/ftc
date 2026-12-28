@@ -145,16 +145,7 @@ def test_negative_remainder_visits_point_twice(tmp_path):
     text = serialize(source)
     assert join_strips(text, ROUTINES) == (text, [])
     # At (j,k) = (6,1) the second strip starts at 4 + mod(-1,2) = 3.
-    main = dedent("""\
-        program count
-          use m
-          integer :: t(6,6,6)
-          real(8) :: x(0:7,0:7,0:7), u(0:7,0:7,0:7)
-          x = 0
-          call sweep(6, 3, x, u, t)
-          print *, int(x(3,6,1))
-        end program
-        """)
+    main = RESIDENT / "cache_forms/count_visits.f90"
     single_strip = source.replace("n, tn\n", "n, n\n").replace("+tn-", "+n-")
     assert run_before_and_after(tmp_path, source, main, single_strip) == [
         ["2"],
@@ -267,13 +258,17 @@ def sweep(request):
     return request.param
 
 
-def test_exit_stops_only_current_strip(tmp_path, sweep):
-    source = sweep.replace("if (t(", "if (i == 1) exit\n              if (t(")
+def assert_sweep_stays_tiled(tmp_path, source):
     text = serialize(source)
     rewritten, records = join_strips(text, ROUTINES)
     tiled, joined = run_before_and_after(tmp_path, source, DRIVER, rewritten)
     assert joined == tiled
     assert (rewritten, records) == (text, [])
+
+
+def test_exit_stops_only_current_strip(tmp_path, sweep):
+    source = sweep.replace("if (t(", "if (i == 1) exit\n              if (t(")
+    assert_sweep_stays_tiled(tmp_path, source)
 
 
 @pytest.mark.parametrize(
@@ -360,11 +355,7 @@ def test_keep_subscript_order_when_max_is_associated_array(tmp_path, sweep):
         .replace("bi = 1, n, tn", "bi = 1, max(n,1), tn")
         .replace("bi+tn-1,n", "bi+tn-1,max(n,1)")
     )
-    text = serialize(source)
-    rewritten, records = join_strips(text, ROUTINES)
-    tiled, joined = run_before_and_after(tmp_path, source, DRIVER, rewritten)
-    assert joined == tiled
-    assert (rewritten, records) == (text, [])
+    assert_sweep_stays_tiled(tmp_path, source)
 
 
 @pytest.mark.parametrize("call", ["f()", "f(n)"])
@@ -385,3 +376,23 @@ def test_keep_function_call_in_unread_assignment(sweep):
     )
     text = serialize(source)
     assert join_strips(text, ROUTINES) == (text, [])
+
+
+@pytest.mark.parametrize("last", ["len('a b c ')", "n+iachar('A')-65"])
+def test_keep_spaces_and_case_in_strip_limits(sweep, last):
+    source = sweep.replace("bi = 1, n, tn", f"bi = 1, {last}, tn").replace(
+        "bi+tn-1,n", f"bi+tn-1,{last}"
+    )
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
+
+
+def test_implicitly_typed_statement_function_hides_mod(tmp_path):
+    source = SWEEP.replace("implicit none", "").replace(
+        "  !$omp parallel",
+        dedent("""\
+            integer :: a, b
+            mod(a,b) = 0
+            !$omp parallel"""),
+    )
+    assert_sweep_stays_tiled(tmp_path, source)

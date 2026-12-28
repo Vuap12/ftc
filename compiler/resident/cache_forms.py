@@ -75,6 +75,7 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
     find_statement_of,
+    get_assignment_target,
     get_construct_name,
     get_label,
     get_operator,
@@ -1132,19 +1133,22 @@ def _join_parity_start(
     return f"{literal}+mod({joined},{normalize(divisor)})"
 
 
-def _may_call_function(statement: Base, scopes: Scopes) -> bool:
+def _can_simplify(statement: Base, scopes: Scopes) -> bool:
     """
-    Check for calls that joining could drop or repeat.
-    Form also sorts arguments of MIN and MAX, so require any apparent
-    intrinsic to have its intrinsic meaning.
+    Guard against dropping or repeating calls when joining strips.
+    Form sorts arguments of MIN and MAX, so require any apparent intrinsic
+    to have its intrinsic meaning.
     """
     for node in walk(statement):
+        # Normalization removes spaces and folds case even inside quotes.
+        if kind_of(node) == "Char_Literal_Constant":
+            return False
         if kind_of(node) == "Intrinsic_Function_Reference":
             if not means_intrinsic(get_reference_name(node), statement, scopes):
-                return True
+                return False
         elif calls_function(node, statement, scopes):
-            return True
-    return False
+            return False
+    return True
 
 
 def _find_strips(
@@ -1176,7 +1180,7 @@ def _find_strips(
         if counter.step is None or len(inner) != 1 or kind_of(inner[0]) != LOOP:
             break
 
-        if _may_call_function(loop.statement, scopes):
+        if not _can_simplify(loop.statement, scopes):
             return None
 
         strips.append(
@@ -1204,7 +1208,7 @@ def _find_strips(
 
         loop = Loop(node)
         counter = _require_counter(loop)
-        if _may_call_function(loop.statement, scopes):
+        if not _can_simplify(loop.statement, scopes):
             return None
         step = evaluate_step(loop, scopes)
         start = unwrap_parentheses(counter.lower)
@@ -1282,17 +1286,16 @@ def _list_unread_assignments(
         if kind_of(name) == "Name"
         and not (
             kind_of(find_statement_of(name)) == "Assignment_Stmt"
-            and find_statement_of(name).items[0] is name
+            and get_assignment_target(find_statement_of(name)) is name
         )
     }
     return [
         item
-        for item in walk(top)
-        if kind_of(item) == "Assignment_Stmt"
-        and kind_of(item.items[0]) == "Name"
-        and str(item.items[0]).lower() in private - read
-        and scopes.names.is_own_scalar(str(item.items[0]).lower())
-        and not _may_call_function(item, scopes)
+        for item in walk(top, Fortran2003.Assignment_Stmt)
+        if kind_of(target := get_assignment_target(item)) == "Name"
+        and (name := normalize(target)) in private - read
+        and scopes.names.is_own_scalar(name)
+        and _can_simplify(item, scopes)
     ]
 
 
