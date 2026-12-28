@@ -638,6 +638,7 @@ def _bind_field(
         tuple(lowers),
         tuple(axis.items[0] for axis in axes),
         axes,
+        declaring_scope=schema.scope,
     )
     binding.component_object = getattr(parent, "component_object", parent)
     return binding, schema.scope

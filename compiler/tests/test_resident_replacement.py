@@ -7,6 +7,33 @@ import pytest
 
 from compiler.tests.resident_application_support import prepare_sources
 
+ALLOCATABLE = "real(8), allocatable :: c(:)"
+
+
+def write_declarations(component=ALLOCATABLE, bindings=""):
+    """Declare arrays and nested objects in the module that owns them."""
+    return dedent(f"""\
+        real(8), allocatable :: a(:), b(:)
+        type holder
+          {component}
+          {bindings}
+        end type
+        type outer_t
+          type(holder) :: in
+        end type
+        type(outer_t) :: out
+        type(holder), target :: obj, other
+        """)
+
+
+def write_increment(array, update_b=False):
+    """Write the loop selected as an Entry."""
+    return dedent(f"""\
+        do i = 1, n
+          {array}(i) = {array}(i) + 1
+          {"b(i) = b(i) + 1" if update_b else ""}
+        end do""")
+
 
 def prepare_step(
     tmp_path,
@@ -19,28 +46,15 @@ def prepare_step(
     entry=None,
     update_b=False,
     bindings="",
-    component="real(8), allocatable :: c(:)",
+    component=ALLOCATABLE,
 ):
     """Prepare an Entry that changes the array before the host statement."""
     if entry is None:
-        entry = dedent(f"""\
-            do i = 1, n
-              {array}(i) = {array}(i) + 1
-              {"b(i) = b(i) + 1" if update_b else ""}
-            end do""")
+        entry = write_increment(array, update_b)
     source = dedent(f"""\
         module m
         implicit none
-        real(8), allocatable :: a(:), b(:)
-        type holder
-          {component}
-          {bindings}
-        end type
-        type outer_t
-          type(holder) :: in
-        end type
-        type(outer_t) :: out
-        type(holder), target :: obj, other
+        {write_declarations(component, bindings)}
         {extra}
         contains
         subroutine step(n)
@@ -77,6 +91,15 @@ def observe(array):
     return f"callresident%observe([resident%held({array})])"
 
 
+def check_access_before(host, statement, array, access):
+    """Check the access and rule out a conflicting release or download."""
+    assert host.index(access(array)) < host.index(statement.replace(" ", ""))
+    if access == release:
+        assert take(array) not in host
+    else:
+        assert release(array) not in host
+
+
 REPLACEMENTS = [
     ("a", "deallocate(a)"),
     ("a", "call move_alloc(b, a)"),
@@ -99,8 +122,7 @@ def test_conditional_replacement_takes_before_test(
 ):
     statement = f"{label}if ({guard.format(x=array)}) {action}"
     host = extract_host_code(prepare_step(tmp_path, statement, array=array))
-    assert host.index(take(array)) < host.index(statement.replace(" ", ""))
-    assert release(array) not in host
+    check_access_before(host, statement, array, take)
 
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
@@ -111,8 +133,7 @@ def test_conditional_replacement_takes_before_test(
 def test_replacement_when_allocated_releases(tmp_path, array, action, guard):
     statement = f"if ({guard.format(x=array)}) {action}" if guard else action
     host = extract_host_code(prepare_step(tmp_path, statement, array=array))
-    assert host.index(release(array)) < host.index(statement.replace(" ", ""))
-    assert take(array) not in host
+    check_access_before(host, statement, array, release)
 
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
@@ -204,11 +225,7 @@ def test_deallocate_two_arrays(tmp_path, conditional):
     host = extract_host_code(prepare_step(tmp_path, statement, update_b=True))
     for array in ("a", "b"):
         access = take if conditional else release
-        assert host.index(access(array)) < host.index(
-            statement.replace(" ", "")
-        )
-        if conditional:
-            assert release(array) not in host
+        check_access_before(host, statement, array, access)
 
 
 @pytest.mark.parametrize("array", ["a", "obj%c"])
@@ -221,11 +238,9 @@ def test_move_preserves_source(tmp_path, array, arguments, conditional):
         prepare_step(tmp_path, statement, array=array, update_b=True)
     )
     access = take if conditional else release
-    assert host.index(access(array)) < host.index(statement.replace(" ", ""))
+    check_access_before(host, statement, array, access)
     assert "resident%held(b)" not in host
     assert release("b") not in host
-    if conditional:
-        assert release(array) not in host
 
 
 @pytest.mark.parametrize(("array", "action"), REPLACEMENTS)
@@ -262,39 +277,51 @@ GET_SIZE = dedent("""\
       getsize = int(obj%c(1))
     end function""")
 
-POINTER = dedent("""\
+LINK_POINTER = dedent("""\
     subroutine link()
       ptr => obj
     end subroutine""")
 
-MADE = dedent("""\
-    function made() result(to)
-      type(holder) :: to
-      to%c = obj%c * 2
-    end function""")
+SCALE_POINTER = dedent(f"""\
+    {LINK_POINTER}
+    {SCALE}""")
+
+
+def write_made(expression):
+    return dedent(f"""\
+        function made() result(to)
+          type(holder) :: to
+          to%c = {expression}
+        end function""")
+
+
+MAKE_FROM_MODULE_OBJECT = write_made("obj%c * 2")
 
 
 @pytest.mark.parametrize(
-    ("rhs", "routines"),
+    ("rhs", "routines", "setup"),
     [
-        ("holder(obj%c * 2)", ""),
-        ("holder(c=obj%c * 2)", ""),
-        ("scaled(obj)", SCALE),
-        ("scaled(from=obj)", SCALE),
-        ("obj", ""),
-        ("made()", MADE),
-        ("ptr", POINTER),
-        ("scaled(ptr)", POINTER + "\n" + SCALE),
+        ("holder(obj%c * 2)", "", ""),
+        ("holder(c=obj%c * 2)", "", ""),
+        ("scaled(obj)", SCALE, ""),
+        ("scaled(from=obj)", SCALE, ""),
+        ("obj", "", ""),
+        ("made()", MAKE_FROM_MODULE_OBJECT, ""),
+        ("ptr", LINK_POINTER, "call link()"),
+        ("scaled(ptr)", SCALE_POINTER, "call link()"),
     ],
 )
 @pytest.mark.parametrize("conditional", [False, True])
-def test_assignment_reads_old_values(tmp_path, rhs, routines, conditional):
+def test_assignment_reads_old_values(
+    tmp_path, rhs, routines, setup, conditional
+):
     guard = "if (n > 3) " if conditional else ""
     text = prepare_step(
         tmp_path,
         f"{guard}obj = {rhs}",
         array="obj%c",
         extra="type(holder), pointer :: ptr",
+        before_loop=setup,
         routines=routines,
     )
     host = extract_host_code(text)
@@ -311,7 +338,7 @@ def test_assignment_reads_old_values(tmp_path, rhs, routines, conditional):
         ("holder(b * size(obj%c))", ""),
         ("holder(b * size(dim=1, array=obj%c))", ""),
         ("holder(b * sum(shape(source=obj%c)))", ""),
-        ("made()", MADE.replace("obj%c * 2", "[1.0d0]")),
+        ("made()", write_made("[1.0d0]")),
     ],
 )
 def test_assignment_without_value_read_releases(tmp_path, rhs, routines):
@@ -339,9 +366,7 @@ def test_constant_size_component(tmp_path, statement, access):
             routines=SCALE,
         )
     )
-    assert host.index(access("obj%c")) < host.index(statement.replace(" ", ""))
-    if access == take:
-        assert release("obj%c") not in host
+    check_access_before(host, statement, "obj%c", access)
 
 
 @pytest.mark.parametrize(
@@ -359,11 +384,7 @@ def test_nested_object_access(tmp_path, statement, access):
     host = extract_host_code(
         prepare_step(tmp_path, statement, array="out%in%c", routines=SCALE)
     )
-    assert host.index(access("out%in%c")) < host.index(
-        statement.replace(" ", "")
-    )
-    if access != release:
-        assert release("out%in%c") not in host
+    check_access_before(host, statement, "out%in%c", access)
 
 
 def test_nested_object_releases_inside_if(tmp_path):
@@ -443,6 +464,24 @@ def write_assignment_interface(name):
         end interface""")
 
 
+ASSIGN_NUMBER = dedent("""\
+    subroutine assign_number(l, r)
+      type(holder), intent(out) :: l
+      integer, intent(in) :: r
+      l%c = [real(r, 8)]
+    end subroutine""")
+
+
+def write_add_to(left, right, value="r%c"):
+    """Read the old component through a defined assignment."""
+    return dedent(f"""\
+        subroutine add_to(l, r)
+          {left}, intent(inout) :: l
+          {right}, intent(in) :: r
+          l%c = l%c + {value}
+        end subroutine""")
+
+
 def write_assignment_bindings(arrow=" => ", passed=None):
     """Expose add_to through a type-bound generic assignment."""
     attribute = f", pass({passed})" if passed else ""
@@ -510,12 +549,9 @@ def test_defined_assignment_leaves_access_to_callee(
     )
     interface = "" if arrow else write_assignment_interface("add_to")
     bindings = write_assignment_bindings(arrow) if arrow else ""
+    left = "class(holder)" if arrow else "type(holder)"
     add_to = dedent(f"""\
-        subroutine add_to(l, r)
-          {"class" if arrow else "type"}(holder), intent(inout) :: l
-          {case.dtype}, intent(in) :: r
-          l%c = l%c + {case.value}
-        end subroutine
+        {write_add_to(left, case.dtype, case.value)}
         elemental function make(k) result(res)
           integer, intent(in) :: k
           type(holder) :: res
@@ -526,7 +562,9 @@ def test_defined_assignment_leaves_access_to_callee(
             tmp_path,
             statement,
             array=f"{target}%c",
-            extra=EXTENSION + "\n" + interface,
+            extra=dedent(f"""\
+                {EXTENSION}
+                {interface}"""),
             bindings=bindings,
             routines=add_to,
         )
@@ -549,19 +587,15 @@ def test_unrelated_defined_assignment_keeps_intrinsic_replacement(
     tmp_path, rhs, access
 ):
     interface = write_assignment_interface("assign_number")
-    assign = dedent("""\
-        subroutine assign_number(l, r)
-          type(holder), intent(out) :: l
-          integer, intent(in) :: r
-          l%c = [real(r, 8)]
-        end subroutine""")
     host = extract_host_code(
         prepare_step(
             tmp_path,
             f"obj = {rhs}",
             array="obj%c",
             extra=interface,
-            routines=assign + "\n" + SCALE,
+            routines=dedent(f"""\
+                {ASSIGN_NUMBER}
+                {SCALE}"""),
         )
     )
     assert host.index(access("obj%c")) < host.index("obj=")
@@ -613,8 +647,7 @@ def test_status_subscript_reads_old_values(tmp_path, statement):
     host = extract_host_code(
         prepare_step(tmp_path, statement, extra="integer :: errors(20)")
     )
-    assert release("a") not in host
-    assert host.index(take("a")) < host.index(statement.replace(" ", ""))
+    check_access_before(host, statement, "a", take)
 
 
 @pytest.mark.parametrize(
@@ -743,7 +776,9 @@ def test_array_operand_of_defined_assignment(tmp_path, rhs, defined, separate):
             "call assign()",
             array="obj%c",
             extra=write_assignment_interface("add_to"),
-            routines=assign + "\n" + routines,
+            routines=dedent(f"""\
+                {assign}
+                {routines}"""),
         )
     )
     _, body = host.split("subroutineassign()")
@@ -797,8 +832,7 @@ def test_failed_deallocation_can_leave_another_array_allocated(
 ):
     statement = f"deallocate({objects}, stat=ierr)"
     host = extract_host_code(prepare_step(tmp_path, statement))
-    assert host.index(take("a")) < host.index(statement.replace(" ", ""))
-    assert release("a") not in host
+    check_access_before(host, statement, "a", take)
 
 
 @pytest.mark.parametrize(
@@ -824,7 +858,9 @@ def test_dummy_target_can_alias_module_object(
             tmp_path,
             "call repl(obj)",
             array="obj%c",
-            routines=MADE + "\n" + routine,
+            routines=dedent(f"""\
+                {MAKE_FROM_MODULE_OBJECT}
+                {routine}"""),
         )
     )
     _, body = host.split("subroutinerepl(x)")
@@ -834,12 +870,10 @@ def test_dummy_target_can_alias_module_object(
 
 @pytest.mark.parametrize("passed", ["l", "r"])
 def test_outer_assignment_calls_component_assignment(tmp_path, passed):
-    routine = dedent(f"""\
-        subroutine add_to(l, r)
-          {"class" if passed == "l" else "type"}(holder), intent(inout) :: l
-          {"class" if passed == "r" else "type"}(holder), intent(in) :: r
-          l%c = l%c + r%c
-        end subroutine""")
+    routine = write_add_to(
+        "class(holder)" if passed == "l" else "type(holder)",
+        "class(holder)" if passed == "r" else "type(holder)",
+    )
     host = extract_host_code(
         prepare_step(
             tmp_path,
@@ -906,19 +940,11 @@ def test_assignment_reads_passed_object(tmp_path, target, component):
 @pytest.mark.parametrize("explicit_call", [False, True])
 def test_assignment_of_extended_type(tmp_path, rhs, explicit_call):
     statement = f"call add_to(ext, {rhs})" if explicit_call else f"ext = {rhs}"
-    routine = dedent("""\
-        subroutine add_to(l, r)
-          class(holder), intent(inout) :: l
-          class(holder), intent(in) :: r
-          l%c = l%c + r%c
-        end subroutine""")
-    extra = "\n".join(
-        (
-            EXTENSION,
-            "type(extended) :: ext_other",
-            write_assignment_interface("add_to"),
-        )
-    )
+    routine = write_add_to("class(holder)", "class(holder)")
+    extra = dedent(f"""\
+        {EXTENSION}
+        type(extended) :: ext_other
+        {write_assignment_interface("add_to")}""")
     host = extract_host_code(
         prepare_step(
             tmp_path, statement, array="ext%c", extra=extra, routines=routine
@@ -943,6 +969,39 @@ def test_shadowed_inquiry_reads_component(tmp_path):
     assert host.index(take("obj%c")) < host.index("obj=holder(")
 
 
+def prepare_imported_step(
+    tmp_path,
+    imports,
+    array,
+    statement,
+    *,
+    interface="",
+    routines="",
+    modules="",
+):
+    """Update an imported array before the host statement."""
+    source = dedent(f"""\
+        module data
+          {write_declarations()}
+          {interface}
+          {routines}
+        end module
+        {modules}
+        module m
+          {imports}
+          implicit none
+        contains
+          subroutine step(n)
+            integer, intent(in) :: n
+            integer :: i
+            {write_increment(array)}
+            {statement}
+          end subroutine
+        end module""")
+    _, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::step",))
+    return extract_host_code(texts["m.f90"].lower())
+
+
 @pytest.mark.parametrize(
     "action", ["deallocate(alias)", "call move_alloc(b, alias)"]
 )
@@ -951,25 +1010,71 @@ def test_shadowed_inquiry_reads_component(tmp_path):
 )
 def test_guard_uses_array_alias(tmp_path, action, guard, access):
     statement = f"if ({guard}) {action}"
-    source = dedent(f"""\
-        module data
-          real(8), allocatable :: a(:), b(:)
-        end module
-        module m
-          use data, only: a, alias => a, b
-          implicit none
+    host = prepare_imported_step(
+        tmp_path, "use data, only: a, alias => a, b", "a", statement
+    )
+    check_access_before(host, statement, "alias", access)
+
+
+@pytest.mark.parametrize("imports", ["use data", "use data, only: out, other"])
+@pytest.mark.parametrize(
+    ("statement", "access"),
+    [
+        ("out%in = other", release),
+        ("other = out%in", observe),
+        ("out%in = out%in", take),
+    ],
+)
+def test_nested_object_uses_declaring_scope(
+    tmp_path, imports, statement, access
+):
+    host = prepare_imported_step(tmp_path, imports, "out%in%c", statement)
+    check_access_before(host, statement, "out%in%c", access)
+
+
+@pytest.mark.parametrize(
+    ("use", "visibility", "access"),
+    [
+        ("", "", release),
+        ("use arithmetic, only: add_to", "", release),
+        ("use arithmetic, only: assignment(=)", "", None),
+        ("use arithmetic", "", None),
+        ("use arithmetic", "private :: assignment(=)", release),
+        (
+            "use arithmetic",
+            dedent("""\
+            private
+            public :: assignment(=)"""),
+            None,
+        ),
+    ],
+)
+def test_assignment_uses_visible_interfaces(tmp_path, use, visibility, access):
+    routines = dedent(f"""\
         contains
-          subroutine step(n)
-            integer, intent(in) :: n
-            integer :: i
-            do i = 1, n
-              a(i) = a(i) + 1
-            end do
-            {statement}
-          end subroutine
+        {ASSIGN_NUMBER}""")
+    modules = dedent(f"""\
+        module arithmetic
+          use data, only: holder
+          {visibility}
+          {write_assignment_interface("add_to")}
+        contains
+          {write_add_to("type(holder)", "type(holder)")}
         end module""")
-    _, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::step",))
-    host = extract_host_code(texts["m.f90"].lower())
-    assert host.index(access("alias")) < host.index(statement.replace(" ", ""))
-    if access == take:
-        assert release("alias") not in host
+    imports = dedent(f"""\
+        use data
+        {use}""")
+    statement = "obj = other"
+    host = prepare_imported_step(
+        tmp_path,
+        imports,
+        "obj%c",
+        statement,
+        interface=write_assignment_interface("assign_number"),
+        routines=routines,
+        modules=modules,
+    )
+    if access is None:
+        assert "resident%" not in host
+    else:
+        check_access_before(host, statement, "obj%c", access)

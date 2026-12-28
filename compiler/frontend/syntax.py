@@ -1080,7 +1080,7 @@ def get_access_spec(statement: Base) -> str:
 
 def list_access_names(statement: Base) -> list[str] | None:
     """
-    List the lower-case names that a PUBLIC or PRIVATE statement names.
+    Read names and generic specs in a PUBLIC or PRIVATE statement.
 
     ``["a", "b"]`` for ``private :: a, b``; None for a bare ``private``.
     """
@@ -1089,7 +1089,9 @@ def list_access_names(statement: Base) -> list[str] | None:
         return None
 
     return [
-        str(item).lower() for item in walk(named) if kind_of(item) == "Name"
+        str(item).lower()
+        for item in walk(named)
+        if kind_of(item) in {"Name", "Generic_Spec"}
     ]
 
 

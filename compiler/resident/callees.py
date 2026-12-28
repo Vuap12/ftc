@@ -162,6 +162,9 @@ _INTRINSIC_OPERATIONS = frozenset(
 )
 
 
+# The generic spec of a defined assignment.
+_ASSIGNMENT = "assignment(=)"
+
 # Operations whose operands a Routine can receive as Actual arguments.
 OPERATIONS = DEFINED_OPERATIONS | _INTRINSIC_OPERATIONS | {"Assignment_Stmt"}
 
@@ -749,6 +752,10 @@ class SourceRoutines(NamedTuple):
     # generic bindings in the sources.
     operators: Mapping[str, Callees] = {}
 
+    # Assignment interfaces by declaring scope, and type-bound assignments
+    # under None: the latter travel with the object.
+    assignments: Mapping[int | None, Callees] = {}
+
     # Whether a polymorphic object may have a type with a FINAL binding that
     # no scope around it shows: one that extends another, or any where a
     # source declares ``class(*)``.
@@ -854,6 +861,7 @@ def _read_derived_types(
     bound: dict[str, list[Callees]] = {}
     generic: dict[str, set[str]] = {}
     operators: dict[str, list[Callees]] = {}
+    assignments: dict[int | None, list[Callees]] = {}
     pointer_components: set[str] = set()
     pointer_targets: set[str] = set()
 
@@ -914,19 +922,21 @@ def _read_derived_types(
                 for spec in read_generic_specs(
                     str(require_part(item, "Interface_Stmt"))
                 ):
-                    operators.setdefault(spec, []).append(
-                        join_callees(
-                            _resolve_name(name, lookup, known, specific=True)
-                            for name in list_specific_names(item)
-                        )
+                    targets = join_callees(
+                        _resolve_name(name, lookup, known, specific=True)
+                        for name in list_specific_names(item)
                     )
+                    operators.setdefault(spec, []).append(targets)
+                    if spec == _ASSIGNMENT:
+                        owner = lookup.list_scopes()[0]
+                        assignments.setdefault(id(owner), []).append(targets)
 
     bindings = {name: join_callees(found) for name, found in bound.items()}
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
         if read_generic_specs(name):
             # The operands of an operation go to the routine by position.
-            operators.setdefault(name, []).extend(
+            targets = join_callees(
                 callees._replace(
                     routines=tuple(
                         Callee(callee.routine) for callee in callees.routines
@@ -934,6 +944,9 @@ def _read_derived_types(
                 )
                 for callees in found
             )
+            operators.setdefault(name, []).append(targets)
+            if name == _ASSIGNMENT:
+                assignments.setdefault(None, []).append(targets)
         else:
             bindings[name] = join_callees(
                 [bindings.get(name, Callees()), *found]
@@ -953,6 +966,9 @@ def _read_derived_types(
         ),
         operators={
             spec: join_callees(found) for spec, found in operators.items()
+        },
+        assignments={
+            key: join_callees(group) for key, group in assignments.items()
         },
         defines_final=finalizes,
         # A polymorphic object of a type without FINAL may be of an
@@ -1458,6 +1474,39 @@ def list_lifetime_and_io_sites(
             yield node
 
 
+def _resolve_visible_assignments(
+    statement: Base, scopes: Scopes, routines: SourceRoutines
+) -> Callees:
+    """Collect assignment generics in scope, including USE associations."""
+    # A match from an unrelated module cannot rule out intrinsic assignment.
+    visible = scopes.names.look_at(statement)
+    resolver = visible.modules.resolver
+    pending = list(visible.list_scopes())
+    seen: set[int] = set()
+    targets = [routines.assignments.get(None, Callees())]
+    while pending:
+        owner = pending.pop()
+        if id(owner) in seen:
+            continue
+        seen.add(id(owner))
+        if id(owner) in routines.assignments:
+            targets.append(routines.assignments[id(owner)])
+        for item in list_children(find_part(owner, "Specification_Part")):
+            if kind_of(item) != "Use_Stmt":
+                continue
+            used = read_use_statement(item)
+            if used.only and not any(
+                entry.local == _ASSIGNMENT for entry in used.items
+            ):
+                continue
+            module = resolver.find_used(used)
+            if module is not None and resolver.is_exported(
+                used.module, _ASSIGNMENT
+            ):
+                pending.append(module)
+    return join_callees(targets)
+
+
 def list_hidden_calls(
     statement: Base,
     parts: Iterable[Base],
@@ -1504,7 +1553,7 @@ def list_hidden_calls(
         target = get_assignment_target(statement)
         value = get_assignment_value(statement)
         if not _is_intrinsic_assignment(target, value, statement, scopes):
-            operations.append((statement, frozenset({"assignment(=)"})))
+            operations.append((statement, frozenset({_ASSIGNMENT})))
 
     def resolve_operations(specs: Iterable[str]) -> Callees:
         return join_callees(
@@ -1516,7 +1565,9 @@ def list_hidden_calls(
     if operations_only:
         return [
             Call(
-                resolve_operations(applicable),
+                _resolve_visible_assignments(statement, scopes, routines)
+                if _ASSIGNMENT in applicable
+                else resolve_operations(applicable),
                 [],
                 implicit_binding=True,
                 operation=node,
