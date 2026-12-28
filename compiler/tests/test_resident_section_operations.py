@@ -3,6 +3,7 @@ In a nest, an array operation of run-time extent becomes the loops it stands
 for.
 """
 
+from operator import itemgetter
 from textwrap import dedent
 
 import pytest
@@ -445,19 +446,30 @@ MASKED_ASSIGNMENTS = [
         ("forall_sum", 45, "FORALL"),
         ("forall_section", 56, "FORALL"),
         ("forall_where", 68, "WHERE"),
+        ("where_outside", 127, "WHERE"),
+        ("forall_outside", 136, "FORALL"),
+        ("where_beside_nest", 150, "WHERE"),
     )
 ]
 
 # The assignments under a block IF and a one-line IF.
 CONDITIONAL_ASSIGNMENTS = [
-    {"routine": f"masked::{routine}", "line": line, "loops": ["assignment"]}
-    for routine, line in (("if_construct", 109), ("if_statement", 119))
+    {"routine": f"masked::{routine}", "line": line, "loops": loops}
+    for routine, line, loops in (
+        ("if_construct", 109, ["assignment"]),
+        ("if_statement", 119, ["assignment"]),
+        ("if_outside", 159, ["sum"]),
+    )
 ]
+
+MASKED_RECORDS = sorted(
+    MASKED_ASSIGNMENTS + CONDITIONAL_ASSIGNMENTS, key=itemgetter("line")
+)
 
 
 def test_where_and_forall_constructs_keep_their_assignments(tmp_path):
     text, records = lower_section_operations(MASKED, ["masked::*"])
-    assert records == MASKED_ASSIGNMENTS + CONDITIONAL_ASSIGNMENTS
+    assert records == MASKED_RECORDS
 
     # Neither a loop nor a declaration is added.
     # One-line forms and whole sections without a reduction stay too, without a
@@ -469,6 +481,9 @@ def test_where_and_forall_constructs_keep_their_assignments(tmp_path):
         "forall_sum",
         "forall_section",
         "forall_where",
+        "where_outside",
+        "forall_outside",
+        "where_beside_nest",
         "where_statement",
         "forall_statement",
         "where_whole",
@@ -500,8 +515,7 @@ def test_where_and_forall_constructs_keep_their_assignments(tmp_path):
 def test_preparation_completes_with_where_and_forall_constructs(tmp_path):
     prepared, _ = prepare_sources(tmp_path, (MASKED_SOURCE,), ("masked::*",))
     assert prepared["section_operations"] == [
-        {**record, "source": str(MASKED_SOURCE)}
-        for record in MASKED_ASSIGNMENTS + CONDITIONAL_ASSIGNMENTS
+        {**record, "source": str(MASKED_SOURCE)} for record in MASKED_RECORDS
     ]
 
 

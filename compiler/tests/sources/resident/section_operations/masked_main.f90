@@ -44,4 +44,16 @@ program main
   a = 1000
   call if_statement(a, b, n)
   print *, a
+  a = 1000
+  call where_outside(a, b, n)
+  print *, a
+  a = 1000
+  call forall_outside(a, b, n)
+  print *, a
+  a = 1000
+  call where_beside_nest(a, b, n)
+  print *, a
+  a = 1000
+  call if_outside(a, b, n)
+  print *, a
 end program main

@@ -119,4 +119,49 @@ contains
       if (b(1, j) > 0) a(1:n, j) = b(1:n, j)
     end do
   end subroutine if_statement
+
+  subroutine where_outside(a, b, n)
+    integer, intent(in) :: n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    where (b > 0)
+      a = b * sum(b)
+    end where
+  end subroutine where_outside
+
+  subroutine forall_outside(a, b, n)
+    integer, intent(in) :: n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    integer :: i
+    forall (i = 1:n)
+      a(i, 1) = sum(b(:, i))
+    end forall
+  end subroutine forall_outside
+
+  subroutine where_beside_nest(a, b, n)
+    integer, intent(in) :: n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    integer :: i, j
+    do j = 1, n
+      call negate(a(1, j))
+      do i = 2, n
+        a(i, j) = b(i, j)
+      end do
+      where (b(:, j) > 0)
+        a(:, j) = a(:, j) + sum(b(:, j))
+      end where
+    end do
+  end subroutine where_beside_nest
+
+  subroutine if_outside(a, b, n)
+    integer, intent(in) :: n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    if (b(1, 1) > 0) then
+      a(1, 1) = sum(b)
+    end if
+  end subroutine if_outside
+
+  subroutine negate(value)
+    integer, intent(inout) :: value
+    value = -value
+  end subroutine negate
 end module masked

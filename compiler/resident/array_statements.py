@@ -910,22 +910,28 @@ class _Assignment(NamedTuple):
     statement: Base
 
 
-def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
+def _list_outside_nests(nodes: Iterable[Base]) -> Iterator[Base]:
     """
-    List the assignments that stand in no nest.
+    List the statements and constructs that stand in no nest.
 
     Those are the ones outside every loop, in IF branches too, and those in the
     body of a loop that holds a nest beside other statements: such a loop
     runs around nests, and an array assignment in its body is one more of them.
     """
     for node in nodes:
+        if kind_of(node) == "If_Construct":
+            yield from _list_outside_nests(node.content)
+        elif (loop := Loop.match(node)) is None:
+            yield node
+        elif loop.runs_around_nests():
+            yield from _list_outside_nests(node.content)
+
+
+def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
+    """List the assignments that stand in no nest."""
+    for node in _list_outside_nests(nodes):
         kind = kind_of(node)
-        if kind == "If_Construct":
-            yield from _list_assignments(node.content)
-        elif (loop := Loop.match(node)) is not None:
-            if loop.runs_around_nests():
-                yield from _list_assignments(node.content)
-        elif kind == "If_Stmt" and kind_of(node.items[1]) == "Assignment_Stmt":
+        if kind == "If_Stmt" and kind_of(node.items[1]) == "Assignment_Stmt":
             yield _Assignment(node, node.items[0], node.items[1])
         elif kind in {"Assignment_Stmt", "Where_Stmt"}:
             yield _Assignment(node, None, node)
@@ -1802,11 +1808,14 @@ def lower_section_operations(
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
 
-        # The statements that stand in no nest, by their ids.
+        # The statements that stand in no nest, by their ids, with those of
+        # WHERE and FORALL constructs there.
         outside = {
             id(item)
-            for found in _list_assignments(execution.content)
-            for item in (found.node, found.statement)
+            for node in _list_outside_nests(execution.content)
+            for item in (
+                walk(node) if kind_of(node) in MANY_ASSIGNING else [node]
+            )
         }
         integers: list[str] = []
         declarations: list[str] = []
