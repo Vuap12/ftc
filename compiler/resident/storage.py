@@ -814,8 +814,8 @@ def _read_variables(
         }
         types.update(_read_result_type(scope))
 
-        # An included file may declare the name otherwise, so other variables
-        # stay out.
+        # An included file may declare the name otherwise, so variables other
+        # than dummy arguments stay out.
         # A dummy argument has to agree with interfaces that show its type.
         # Few arrays are of a type that no domain binds.
         if any(
@@ -954,9 +954,11 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     Each variable is judged alone, by its type and the attributes that all
     statements of its scope give it: ``intent(in) :: a`` says what an inline
     INTENT(IN) does. A function's **Header** or an IMPLICIT statement, of a
-    host too, may give the type. An interface and the routines that conform to
-    it must agree, and they share the INTENT, so TARGET for a dummy argument
-    depends on nothing else but whether the routine is an external definition.
+    host too, may give the type. Beside an INCLUDE line, which may give
+    another, only dummy arguments are judged without a type declaration. An
+    interface and the routines that conform to it must agree, and they share
+    the INTENT, so TARGET for a dummy argument depends on nothing else but
+    whether the routine is an external definition.
 
     An ordinary interface body may describe an external routine or only serve
     as a template for ``procedure(work_i)``, so every body follows the rule for

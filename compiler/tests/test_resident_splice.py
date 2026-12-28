@@ -866,7 +866,11 @@ def test_untyped_array_beside_include_line_is_left_alone(
     tmp_path, own, included
 ):
     # The included file may declare the array otherwise.
-    text = f"module m\n{own}\nend module\n"
+    text = dedent("""\
+        module m
+        {own}
+        end module
+        """).format(own=own)
     assert make_arrays_addressable(text) == text
     (tmp_path / "d.inc").write_text(included + "\n")
     check_syntax(tmp_path, {"m.f90": text})
@@ -883,6 +887,36 @@ def test_include_line_of_host_can_change_implicit_types():
         end program
         """)
     assert make_arrays_addressable(text) == text
+
+
+def test_include_line_that_opens_unnamed_main_program_leaves_untyped_array():
+    text = dedent("""\
+        include 'd.inc'
+        dimension q(3)
+        end
+        """)
+    assert make_arrays_addressable(text) == text
+
+
+def test_routine_before_unnamed_main_program_agrees_with_its_interface(
+    tmp_path,
+):
+    text = dedent("""\
+        module m
+        contains
+        subroutine work(a, n)
+        integer, intent(in) :: n, a(:)
+        end subroutine
+        end module
+        use m
+        {interface}
+        procedure(work_i), pointer :: callback
+        callback => work
+        end
+        """).format(interface=write_interface("work_i", INTENT_FORMS["inline"]))
+    prepared = make_arrays_addressable(text)
+    assert prepared.count("TARGET :: a(:)") == 2
+    check_syntax(tmp_path, {"p.f90": prepared})
 
 
 def test_untyped_dummy_beside_include_line_still_agrees(tmp_path):
