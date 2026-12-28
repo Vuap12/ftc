@@ -257,10 +257,16 @@ def counts_by_one(loop: Loop, scopes: Scopes) -> bool:
     if loop.counter is None:
         return False
 
-    step = loop.step
-    if step is None:
-        return True
+    return (
+        loop.step is None
+        or evaluate_integer_constant(loop.step, loop, scopes) == 1
+    )
 
+
+def evaluate_integer_constant(
+    expression: Base, loop: Loop, scopes: Scopes
+) -> int | None:
+    """Evaluate an integer constant in a loop bound or step, if known."""
     # Resolve each initializer where it was declared.
     # Cancelling terms in a form could hide a run-time name or a call.
     location = SourceLocation(FileLine(scopes.routine.qualified), ())
@@ -314,14 +320,13 @@ def counts_by_one(loop: Loop, scopes: Scopes) -> bool:
         return kinds.evaluate_constant(expression, location)
 
     try:
-        return (
-            evaluate(
-                step, scopes.routine.list_scopes_at(loop.statement), frozenset()
-            )
-            == 1
+        return evaluate(
+            expression,
+            scopes.routine.list_scopes_at(loop.statement),
+            frozenset(),
         )
     except CompilationError:
-        return False
+        return None
 
 
 @lru_cache(maxsize=_KEPT_FORMS)

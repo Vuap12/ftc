@@ -1,0 +1,193 @@
+"""Join OpenMP strips that visit one colour of a red-black sweep."""
+
+import re
+from textwrap import dedent
+
+import pytest
+
+from compiler.resident.cache_forms import join_strips
+from compiler.tests.resident_application_support import (
+    build_and_run,
+    count_launches,
+    prepare_sources,
+    read_execution_plans,
+    run_before_and_after,
+)
+from compiler.tests.source_paths import RESIDENT
+from compiler.tests.test_resident_cache_forms import serialize
+
+ROUTINES = ("m::sweep",)
+SWEEP = (RESIDENT / "cache_forms/sweep.f90").read_text()
+DRIVER = RESIDENT / "cache_forms/check_sweep.f90"
+START = "bi+mod(bi+j+k-1,2)"
+VALUE = "2d0 * u(i,j,k)"
+NEIGHBOURS = "u(i+1,j,k)+u(i-1,j,k)+u(i,j+1,k)+u(i,j-1,k)+u(i,j,k+1)+u(i,j,k-1)"
+IN_PLACE = NEIGHBOURS.replace("u(", "x(")
+
+
+@pytest.mark.parametrize("value", [VALUE, NEIGHBOURS, IN_PLACE])
+@pytest.mark.parametrize("combined", [True, False])
+def test_prepare_one_entry_for_each_sweep(tmp_path, value, combined):
+    source = SWEEP.replace(VALUE, value)
+    if not combined:
+        source = source.replace(
+            "parallel do private(i,j,k,p)",
+            "parallel private(i,j,k,p)\n  !$omp do",
+        ).replace("end parallel do", "end do\n  !$omp end parallel")
+
+    text, records = join_strips(serialize(source), ROUTINES)
+    assert records == [
+        {"routine": "m::sweep", "line": 9 if combined else 10, "loops": 3}
+    ]
+    assert "do k = 1, n  !$fort private(i, j, k, p) collapse(3)" in text
+    assert "do j = 1, n" in text
+    assert "do i = 1+mod(j+k,2), n, 2" in text
+
+    project, texts = prepare_sources(tmp_path, {"m.f90": source}, ROUTINES)
+    (plan,) = read_execution_plans(project)
+    host = texts["m.f90"].split("call resident_require(fort_device_run(")[0]
+    assert "if (tn >= 1) then" in host
+    assert re.findall(r"do (\w+) =", host) == (
+        ["k", "j"] if value == IN_PLACE else []
+    )
+    if value == IN_PLACE:
+        assert "fastest-first [i]" in plan
+    else:
+        assert "fastest-first [j,k]" in plan
+        assert "sequential loops: 1" in plan
+
+
+@pytest.mark.parametrize("step", ["1+1", "two"])
+def test_join_equivalent_integer_expressions(step):
+    source = SWEEP.replace(
+        "integer :: n", "integer, parameter :: two = 2\n  integer :: n"
+    )
+    source = source.replace(START, "mod((k+j)+bi-1,two) + bi").replace(
+        "n), 2", f"n), {step}"
+    )
+    text, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+    assert "do i = 1+mod(j+k,2), n, 2" in text
+
+
+@pytest.mark.parametrize("width", ["3", "two"])
+def test_constant_width_needs_no_guard(width):
+    source = SWEEP.replace(
+        "integer :: n", "integer, parameter :: two = 2\n  integer :: n"
+    )
+    source = (
+        source.replace("bi = 1", "bi = 2")
+        .replace("n, tn\n", f"n, {width}\n")
+        .replace("+tn-", f"+{width}-")
+    )
+    text, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+    assert "do i = 2+mod(j+k+1,2), n, 2" in text
+    assert ">= 1" not in text
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("n), 2", "n), 3"),
+        ("n), 2", "n), n"),
+        ("-1,2)", "-1,3)"),
+        ("-1,2)", "-1,n)"),
+        ("-1,2)", "-1,n-n+2)"),
+        (START, "bi"),
+        (START, "bi+1+mod(bi+j+k-1,2)"),
+        (START, "mod(bi+j+k-1,2)"),
+        (START, "bi+mod(j+k,2)"),
+        ("integer :: n", "integer, external :: mod\n  integer :: n"),
+        ("integer :: n", "integer :: mod(100,2)\n  integer :: n"),
+        ("j+k-1", "bj+j"),
+        ("j+k-1", "n"),
+        ("j+k-1", "k-j"),
+        ("j+k-1", "j+k-4"),
+        ("j+k-1", "j+k+f()-f()"),
+        ("!$omp parallel do private(i,j,k,p) collapse(3)", ""),
+        ("collapse(3)", "collapse(2)"),
+        ("bi+tn-1", "bi+tn"),
+        ("= p\n", "= p+bi\n"),
+    ],
+)
+def test_keep_unproven_strips(old, new):
+    assert old in SWEEP
+    source = serialize(SWEEP.replace(old, new))
+    assert join_strips(source, ROUTINES) == (source, [])
+
+
+def test_keep_colour_that_reads_assigned_scalar():
+    source = (
+        SWEEP.replace("bi, bj, bk", "bi, bj, bk, c")
+        .replace("j+k-1", "j+k+c")
+        .replace("p = 2d0", "c = i\n                p = 2d0")
+    )
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
+
+
+@pytest.mark.parametrize("colour", ["j+k-3", "j+k-1", "j+k"])
+def test_each_point_visited_once_or_skipped(tmp_path, colour):
+    source = SWEEP.replace("j+k-1", colour).replace(VALUE, "x(i,j,k)+1")
+    text, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+    tiled, joined = run_before_and_after(tmp_path, source, DRIVER, text)
+    assert tiled == joined
+    assert set(joined) == {"-1", "0"}
+
+
+def test_negative_remainder_visits_point_twice(tmp_path):
+    source = (
+        SWEEP.replace("j+k-1", "k-j")
+        .replace(VALUE, "x(i,j,k)+1")
+        .replace("t(i,j,k) <= 0", ".true.")
+    )
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
+    # At (j,k) = (6,1) the second strip starts at 4 + mod(-1,2) = 3.
+    main = dedent("""\
+        program count
+          use m
+          integer :: t(6,6,6)
+          real(8) :: x(0:7,0:7,0:7), u(0:7,0:7,0:7)
+          x = 0
+          call sweep(6, 3, x, u, t)
+          print *, int(x(3,6,1))
+        end program
+        """)
+    single_strip = source.replace("n, tn\n", "n, n\n").replace("+tn-", "+n-")
+    assert run_before_and_after(tmp_path, source, main, single_strip) == [
+        ["2"],
+        ["1"],
+    ]
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("value", [VALUE, NEIGHBOURS])
+@pytest.mark.parametrize("colour", [0, 1])
+def test_gpu_updates_only_unmasked_points_of_one_colour(
+    tmp_path, resident_builder, value, colour
+):
+    source = SWEEP.replace(VALUE, value).replace("j+k-1", f"j+k-{colour}")
+    device, native = build_and_run(
+        tmp_path, resident_builder, source, DRIVER, *ROUTINES
+    )
+    assert count_launches(device.trace) == 4
+    assert device.output == native.output
+    values = list(map(int, device.output.split()))
+    assert len(values) == 4 * 6**3
+    for index, result in enumerate(values):
+        i, j, k = (index // stride % 6 + 1 for stride in (1, 6, 36))
+        assert (result == -1) == (i == 2 or (i + j + k) % 2 != colour)
+
+
+def test_named_constants_bound_dividend_at_zero():
+    source = SWEEP.replace(
+        "integer :: n",
+        "integer, parameter :: one = 1, three = 3\n  integer :: n",
+    )
+    source = source.replace("bi = 1", "bi = one").replace("j+k-1", "j+k-three")
+    text, records = join_strips(serialize(source), ROUTINES)
+    assert len(records) == 1
+    assert "do i = 1+mod(j+k-2,2), n, 2" in text
