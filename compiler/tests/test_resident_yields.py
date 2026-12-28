@@ -10,9 +10,6 @@ import pytest
 
 from compiler.resident.__main__ import main
 from compiler.resident.application import load, prepare
-from compiler.resident.comparison import (
-    count_entry_keys,
-)
 from compiler.resident.yields import (
     AddedEntry,
     Comparison,
@@ -27,7 +24,6 @@ from compiler.resident.yields import (
     compare,
     compare_entries,
     compute_yield,
-    list_added_entries,
 )
 from compiler.tests.resident_application_support import (
     require_fortran,
@@ -349,8 +345,7 @@ def test_leave_or_publish_in_gather_routine_is_worse_even_with_added_entry():
         before,
         found,
         {},
-        before_entries={},
-        found_entries={EntryKey("m::ib", ((10, 12),)): [0]},
+        entries=compare_entries({}, {EntryKey("m::ib", ((10, 12),)): [0]}),
     )
 
     assert comparison.worse == [
@@ -384,10 +379,6 @@ def make_entry(routine, *spans, directory="/out"):
     }
 
 
-def count_entries(packages):
-    return count_entry_keys(collect_entry_sequential(packages))
-
-
 def test_entries_compare_by_routine_key_and_spans_without_paths():
     before = [
         {
@@ -406,9 +397,9 @@ def test_entries_compare_by_routine_key_and_spans_without_paths():
         {"entries": [make_entry("m::step", (10, 20), directory="/other")]},
     ]
     assert compare_entries(
-        count_entries(before),
-        count_entries(elsewhere),
-    ) == ([], [])
+        collect_entry_sequential(before),
+        collect_entry_sequential(elsewhere),
+    ) == ([], [], [])
 
     # As many nests in the routine as before, in other entries.
     split = [
@@ -421,11 +412,15 @@ def test_entries_compare_by_routine_key_and_spans_without_paths():
         }
     ]
     assert compare_entries(
-        count_entries(before),
-        count_entries(split),
+        collect_entry_sequential(before),
+        collect_entry_sequential(split),
     ) == (
-        [EntryKey("m::walls", ((5, 8),)), EntryKey("m::walls", ((9, 12),))],
+        [
+            AddedEntry(EntryKey("m::walls", ((5, 8),)), 0),
+            AddedEntry(EntryKey("m::walls", ((9, 12),)), 0),
+        ],
         [EntryKey("m::walls", ((5, 8), (9, 12)))],
+        [],
     )
     assert (
         EntryKey("m::walls", ((5, 8), (9, 12))).format()
@@ -438,18 +433,20 @@ def test_entry_that_appears_more_often_is_added():
     twice = [{"entries": [make_entry("m::step", (10, 20))] * 2}]
 
     assert compare_entries(
-        count_entries(once),
-        count_entries(twice),
+        collect_entry_sequential(once),
+        collect_entry_sequential(twice),
     ) == (
-        [EntryKey("m::step", ((10, 20),))],
+        [AddedEntry(EntryKey("m::step", ((10, 20),)), 0)],
+        [],
         [],
     )
     assert compare_entries(
-        count_entries(twice),
-        count_entries(once),
+        collect_entry_sequential(twice),
+        collect_entry_sequential(once),
     ) == (
         [],
         [EntryKey("m::step", ((10, 20),))],
+        [],
     )
 
 
@@ -506,7 +503,7 @@ def test_added_entry_with_sequential_loops_and_gather_is_not_worse():
     before = read_yield(before_packages)
     found = read_yield(found_packages, found_audit)
 
-    assert list_added_entries(before.entries, found.entries) == [
+    assert compare_entries(before.entries, found.entries).added == [
         AddedEntry(EntryKey("m::ib", ((10, 14),)), 1),
         AddedEntry(EntryKey("m::ib", ((20, 24),)), 2),
     ]
@@ -516,8 +513,7 @@ def test_added_entry_with_sequential_loops_and_gather_is_not_worse():
         found.yields,
         {},
         gather_statements=collect_gather_statements(found_audit),
-        before_entries=before.entries,
-        found_entries=found.entries,
+        entries=compare_entries(before.entries, found.entries),
     )
     assert comparison.worse == []
     assert comparison.better == []
@@ -550,8 +546,7 @@ def test_matched_entry_sequential_increase_is_worse_beside_added_entry():
         before.yields,
         found.yields,
         {},
-        before_entries=before.entries,
-        found_entries=found.entries,
+        entries=compare_entries(before.entries, found.entries),
     )
     assert comparison.worse == [
         "ib: entries run 2 loops one iteration after another, 0 before"
@@ -576,8 +571,7 @@ def test_routine_with_removed_and_added_entries_falls_back_to_routine_total():
         before.yields,
         found.yields,
         {},
-        before_entries=before.entries,
-        found_entries=found.entries,
+        entries=compare_entries(before.entries, found.entries),
     )
     assert comparison.worse == [
         "ib: entries run 1 loops one iteration after another, 0 before"
@@ -602,7 +596,7 @@ def test_duplicate_entry_key_matches_base_multiplicity_and_treats_surplus_as_add
 
     assert found.yields["compiled"] == {"ib": 2}
     assert found.yields["sequential"] == {"ib": 3}
-    assert list_added_entries(before.entries, found.entries) == [
+    assert compare_entries(before.entries, found.entries).added == [
         AddedEntry(EntryKey("m::ib", ((1, 4),)), 3)
     ]
 
@@ -610,8 +604,7 @@ def test_duplicate_entry_key_matches_base_multiplicity_and_treats_surplus_as_add
         before.yields,
         found.yields,
         {},
-        before_entries=before.entries,
-        found_entries=found.entries,
+        entries=compare_entries(before.entries, found.entries),
     )
     assert comparison.worse == []
     assert comparison.added_sequential == [
@@ -644,8 +637,7 @@ def test_gather_increase_without_added_entry_in_same_routine_is_worse():
         found.yields,
         {},
         gather_statements=collect_gather_statements(found_audit),
-        before_entries=before.entries,
-        found_entries=found.entries,
+        entries=compare_entries(before.entries, found.entries),
     )
     assert comparison.worse == [
         "ib: gather runs 1 host statements taking arrays from the device, "
@@ -824,7 +816,6 @@ def test_compare_allows_added_entry_sequential_loops_and_falls_back_without_pack
 ):
     shutil.copytree(ROOT / "benchmarks/cdu", tmp_path / "cdu")
     source = tmp_path / "cdu/src/cdu.f90"
-    changed_app = load(tmp_path / "cdu/cdu.toml")
     baseline, _ = prepare_cdu
 
     anchor = indent(
@@ -850,39 +841,82 @@ def test_compare_allows_added_entry_sequential_loops_and_falls_back_without_pack
             """),
         "  ",
     )
-    source.write_text(source.read_text().replace(anchor, replacement, 1))
+    source.write_text(
+        "! Move the first nest too.\n"
+        + source.read_text().replace(anchor, replacement, 1)
+    )
+
+    def run_compare(earlier, output):
+        main(
+            [
+                str(tmp_path / "cdu/cdu.toml"),
+                "--compare",
+                str(earlier),
+                "--output",
+                str(tmp_path / output),
+                "--fortran",
+                require_fortran(),
+                "--prepare-only",
+                "--jobs",
+                "1",
+            ]
+        )
 
     capsys.readouterr()
-    prepare(
-        changed_app,
-        {},
-        tmp_path / "with_packages",
-        variant="default",
-        fortran=require_fortran(),
-        earlier=baseline,
-    )
+    run_compare(baseline, "with_packages")
     out = capsys.readouterr().out
-    # The new nest also moves the three entries that follow it.
-    assert "Entries added (4):" in out
-    assert "  momentumadvection::set, lines 30-36 (1 sequential loop)" in out
-    assert "Entries removed (3):" in out
+    assert "Entries added (1):" in out
+    assert "  momentumadvection::set, lines 31-37 (1 sequential loop)" in out
+    assert "Entries moved (4):" in out
+    assert "  momentumadvection::set, lines 21-27 -> 22-28" in out
+    assert "Entries removed" not in out
 
     # Without packages.json in the earlier preparation, comparison falls back
     # to routine-level sequential totals and catches the increase.
     old = shutil.copytree(baseline, tmp_path / "base")
     (old / "packages.json").unlink()
-    with pytest.raises(
-        ValueError,
-        match="set: entries run 1 loops one iteration after another, 0 before",
-    ):
-        prepare(
-            changed_app,
-            {},
-            tmp_path / "without_packages",
-            variant="default",
-            fortran=require_fortran(),
-            earlier=old,
+    with pytest.raises(SystemExit) as failure:
+        run_compare(old, "without_packages")
+    assert failure.value.code == 1
+    assert (
+        "set: entries run 1 loops one iteration after another, 0 before"
+        in capsys.readouterr().err
+    )
+
+    # Model an earlier compiler mapping the inner loop of the same nest.
+    # Give both sources the dependency but keep the earlier execution record.
+    def add_dependency(text):
+        return text.replace(
+            "arr(i,j,k) = val\n", "arr(i,j,k) = val + arr(i-1,j,k)\n", 1
         )
+
+    source.write_text(add_dependency(source.read_text()))
+    packages = json.loads((baseline / "packages.json").read_text())
+    for package in packages:
+        for entry in package["entries"]:
+            nests = entry["entry_nests"]
+            if nests["routine"] == "momentumadvection::set":
+                previous = tmp_path / "previous.f90"
+                previous.write_text(
+                    add_dependency(Path(nests["source"]).read_text())
+                )
+                nests["source"] = str(previous)
+    (old / "packages.json").write_text(json.dumps(packages))
+
+    with pytest.raises(SystemExit) as failure:
+        run_compare(old, "lost_parallelism")
+    assert failure.value.code == 1
+    result = capsys.readouterr()
+    assert (
+        "set: entries run 1 loops one iteration after another, 0 before"
+        in result.err
+    )
+    assert "Entries added (1):" in result.out
+    assert (
+        "  momentumadvection::set, lines 31-37 (1 sequential loop)"
+        in result.out
+    )
+    assert "  momentumadvection::set, lines 21-27 -> 22-28" in result.out
 
 
 def test_conditional_exit_that_becomes_unconditional_is_worse():

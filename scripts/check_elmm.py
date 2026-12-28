@@ -31,8 +31,8 @@ of the **Nests** they cover on each revision, then:
 - how many host statements end the stay on the device or bring every value
   back on each side, and how many of them do so unconditionally; then, by
   routine, those that changed, each with its file, lines and condition;
-- the **Entries** that the head has and the base has not, and the reverse, each
-  by the **Routine key** of its routine and the lines of its **Nests**;
+- added, removed and moved **Entries** by **Routine key** and the lines of
+  their **Nests**, with both sets of lines for moves;
 - the **Nests** on the host of each routine where they differ, on both sides,
   with their reasons. A head **Nest** that lies inside one base **Nest**, and
   overlaps no other, says so.
@@ -456,7 +456,7 @@ def compare_preparations(
         print(f"{head} yields less than {base}.")
         return WORSE
 
-    if before.entries != found.entries:
+    if comparison.entries_changed:
         print(f"{head} yields no less than {base}, with other entries.")
         return OTHER_ENTRIES
 

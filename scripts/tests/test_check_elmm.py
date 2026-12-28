@@ -65,7 +65,7 @@ def make_entry(routine, *spans, directory="/out", sequential=0):
     }
 
 
-def write_preparation(folder, entries, rejected=(), audit=()):
+def write_preparation(folder, entries, rejected=(), audit=(), *, source=None):
     """
     Write the records of a preparation of `entries` into `folder`, where
     `rejected` are the routines of **Nests** that stay on the host, or their
@@ -74,7 +74,14 @@ def write_preparation(folder, entries, rejected=(), audit=()):
     Returns the side whose preparation it is.
     """
     side = Side(folder.name, "0" * 40, folder)
-    packages = [{"entries": entries}]
+    packages = [{"entries": [entry]} for entry in entries]
+    if source is not None:
+        path = side.preparation / "step.f90"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+        for entry in entries:
+            entry["entry_nests"]["source"] = str(path)
+
     selection = {
         "rejected": [
             {"routine": nest, "reason": "Cannot parallelize"}
@@ -151,6 +158,161 @@ def test_comparison_keeps_entries_read_before_reusing_directory(
     assert "head: 1 entries covering 1 nests" in out
     assert "Entries removed (1):" in out
     assert "m::walls, lines 5-8, 9-12" in out
+
+
+FIRST = "do i=1,n; x(i)=1; end do\n"
+SECOND = "do i=1,n; y(i)=2; end do\n"
+THIRD = "do i=1,n; z(i)=0; end do\n"
+
+
+@pytest.mark.parametrize(
+    ("sequential", "status"), [(0, OTHER_ENTRIES), (1, WORSE)]
+)
+def test_added_loop_is_separate_from_moved_entry_at_reused_range(
+    tmp_path, capsys, sequential, status
+):
+    base = write_preparation(
+        tmp_path / "base",
+        [make_entry("m::step", (1, 1)), make_entry("m::step", (2, 2))],
+        source=FIRST + SECOND,
+    )
+    head = write_preparation(
+        tmp_path / "head",
+        [
+            make_entry("m::step", (1, 1), sequential=1),
+            make_entry("m::step", (2, 2), sequential=sequential),
+            make_entry("m::step", (3, 3)),
+        ],
+        source=THIRD + FIRST + SECOND,
+    )
+
+    assert compare_sides(base, head) == status
+    out = capsys.readouterr().out
+    assert "Entries added (1):\n  m::step, lines 1-1 (1 sequential loop)" in out
+    assert (
+        "Entries moved (2):\n  m::step, lines 1-1 -> 2-2\n  m::step, lines 2-2 -> 3-3"
+        in out
+    )
+    assert "Entries removed" not in out
+    if sequential:
+        assert (
+            "step: entries run 1 loops one iteration after another, 0 before"
+            in out
+        )
+
+
+def test_moves_pair_repeated_nests_in_source_order_when_directory_is_reused(
+    tmp_path, capsys
+):
+    # The second copy takes the first copy's lines. Packages arrive in
+    # reverse order in the head preparation.
+    pair = FIRST + SECOND
+    base = write_preparation(
+        tmp_path,
+        [
+            make_entry("m::step", (3, 3), (4, 4)),
+            make_entry("m::step", (5, 5), (6, 6)),
+            make_entry("m::step", (7, 7)),
+        ],
+        source="\n\n" + pair * 2 + THIRD,
+    )
+    before = read_preparation(base)
+    head = write_preparation(
+        tmp_path,
+        [
+            make_entry("m::step", (5, 5)),
+            make_entry("m::step", (3, 3), (4, 4)),
+            make_entry("m::step", (1, 1), (2, 2)),
+        ],
+        source=pair * 2 + THIRD,
+    )
+
+    assert (
+        compare_preparations("base", before, "head", read_preparation(head))
+        == SAME
+    )
+    assert (
+        "Entries moved (3):\n"
+        "  m::step, lines 3-3, 4-4 -> 1-1, 2-2\n"
+        "  m::step, lines 5-5, 6-6 -> 3-3, 4-4\n"
+        "  m::step, lines 7-7 -> 5-5\n"
+    ) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("before", "now", "source"),
+    [
+        ([(1,)], [(3,), (4,)], THIRD + THIRD + FIRST + FIRST),
+        ([(1, 2)], [(3,), (4,)], THIRD + THIRD + FIRST + SECOND),
+        ([(1,), (2,)], [(3, 4)], THIRD + THIRD + FIRST + SECOND),
+        ([(1, 2)], [(3, 4)], THIRD + THIRD + SECOND + FIRST),
+        ([(1,)], [(3,)], None),
+        ([(1,)], [(3,)], THIRD),
+    ],
+    ids=["ambiguous", "split", "merge", "reordered", "missing", "truncated"],
+)
+def test_unresolved_removal_charges_added_loop_to_routine(
+    tmp_path, capsys, before, now, source
+):
+    def make_entries(groups):
+        return [
+            make_entry("m::step", *((line, line) for line in group))
+            for group in groups
+        ]
+
+    base = write_preparation(
+        tmp_path / "base", make_entries(before), source=FIRST + SECOND
+    )
+    head = write_preparation(
+        tmp_path / "head",
+        [make_entry("m::step", (2, 2), sequential=1), *make_entries(now)],
+        source=source,
+    )
+
+    assert compare_sides(base, head) == WORSE
+    out = capsys.readouterr().out
+    assert (
+        "step: entries run 1 loops one iteration after another, 0 before" in out
+    )
+    assert "Entries removed" in out
+    assert "Entries moved" not in out
+
+
+def test_missing_copy_cannot_prove_move(tmp_path, capsys):
+    base = write_preparation(
+        tmp_path / "base", [make_entry("m::step", (1, 1))], source=FIRST
+    )
+    # The source stops before line 3. That nest could be another copy.
+    head = write_preparation(
+        tmp_path / "head",
+        [
+            make_entry("m::step", (2, 2)),
+            make_entry("m::step", (3, 3), sequential=1),
+        ],
+        source=SECOND + FIRST,
+    )
+
+    assert compare_sides(base, head) == WORSE
+    assert "Entries moved" not in capsys.readouterr().out
+
+
+def test_same_named_routines_cannot_exchange_entries(tmp_path, capsys):
+    base = write_preparation(
+        tmp_path / "base", [make_entry("m::step", (1, 1))], source=FIRST
+    )
+    head = write_preparation(
+        tmp_path / "head",
+        [
+            make_entry("other::step", (2, 2)),
+            make_entry("m::step", (1, 1), sequential=1),
+        ],
+        source=SECOND + FIRST,
+    )
+
+    assert compare_sides(base, head) == WORSE
+    out = capsys.readouterr().out
+    assert "Entries moved" not in out
+    assert "Entries removed (1):\n  m::step, lines 1-1" in out
 
 
 def test_same_counts_in_other_entries_exit_2(tmp_path, capsys):
@@ -290,13 +452,17 @@ def test_removed_and_added_entry_with_sequential_increase_exits_1(
     )
 
 
+@pytest.mark.parametrize("line", [1, 2])
 def test_gather_increase_without_added_entry_exits_1_with_statements(
-    tmp_path, capsys
+    tmp_path, capsys, line
 ):
-    base = write_preparation(tmp_path / "base", [make_entry("m::ib", (1, 4))])
+    base = write_preparation(
+        tmp_path / "base", [make_entry("m::ib", (1, 1))], source=FIRST
+    )
     head = write_preparation(
         tmp_path / "head",
-        [make_entry("m::ib", (1, 4))],
+        [make_entry("m::ib", (line, line))],
+        source="\n" * (line - 1) + FIRST,
         audit=[
             {
                 "routine": "m::ib::fort_gath1",
@@ -606,7 +772,7 @@ def test_commit_with_itself_exits_0_and_working_folder_stays(
 
 
 @needs_fortran
-def test_selected_head_with_moved_nests_exits_2_with_entries_listed(
+def test_selected_head_with_moved_nests_exits_0_with_moves_listed(
     repository, tmp_path
 ):
     repository.replace(
@@ -639,12 +805,12 @@ def test_selected_head_with_moved_nests_exits_2_with_entries_listed(
         str(tmp_path / "report"),
     )
 
-    assert result.returncode == OTHER_ENTRIES, result.stdout + result.stderr
+    assert result.returncode == SAME, result.stdout + result.stderr
     assert f"Base {base}: {base}\nHead {head}: {head}\n" in result.stdout
-    assert "Entries added (4):\n" in result.stdout
-    assert "\n  momentumadvection::set, lines 22-28\n" in result.stdout
-    assert "Entries removed (4):\n" in result.stdout
-    assert "\n  momentumadvection::set, lines 21-27\n" in result.stdout
+    assert "Entries moved (4):\n" in result.stdout
+    assert "  momentumadvection::set, lines 21-27 -> 22-28\n" in result.stdout
+    assert "Entries added" not in result.stdout
+    assert "Entries removed" not in result.stdout
 
 
 @needs_fortran
