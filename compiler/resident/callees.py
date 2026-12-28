@@ -1250,7 +1250,7 @@ def resolve_c_binding(
 
 
 def _evaluate_selector(text: str, lookup: VisibleNames | None) -> int | None:
-    """Evaluate a kind or length in the scope that declares it."""
+    """Evaluate an integer expression in its declaring scope."""
     if text.isdigit():
         return int(text)
     if lookup is None:

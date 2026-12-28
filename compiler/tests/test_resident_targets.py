@@ -221,12 +221,18 @@ def test_unprepared_callback_interface_accepts_unbound_routine(
     check_syntax(tmp_path, texts, dependencies=[API])
 
 
-def check_client(tmp_path, module):
-    """Compile the client with its matching interface and return its source."""
+def prepare_client(tmp_path, module):
+    """Prepare a client whose work routine must match the API interface."""
     _, texts = prepare_sources(
         tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
     )
     assert "TARGET :: a(3)" in texts["api.f90"]
+    return texts
+
+
+def check_client(tmp_path, module):
+    """Compile the client with its matching interface and return its source."""
+    texts = prepare_client(tmp_path, module)
     check_syntax(tmp_path, texts)
     return texts["client.f90"]
 
@@ -1726,10 +1732,7 @@ def test_rank_guard_excludes_incompatible_callback(
         end subroutine
         end module
         """).format(work=WORK)
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
+    texts = prepare_client(tmp_path, module)
     assert "TARGET :: b(3)" not in texts["client.f90"]
     # GNU Fortran through 16 rejects a parenthesized expression in RANK.
     if guard != "-(1 - 2)":
@@ -2347,10 +2350,7 @@ def test_unprepared_import_can_supply_explicit_interface(tmp_path, imports):
         {"other.f90": other, "client.f90": module},
         dependencies=[API],
     )
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
+    texts = prepare_client(tmp_path, module)
     check_syntax(
         tmp_path,
         {
@@ -2465,10 +2465,7 @@ def test_openmp_type_keeps_shared_dummy_addressable(tmp_path, conditional):
         end subroutine
         end module
         """)
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
+    texts = prepare_client(tmp_path, module)
     check_syntax(tmp_path, texts)
     check_syntax(tmp_path / "openmp", texts, flags=["-fopenmp"])
 
