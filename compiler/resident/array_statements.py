@@ -375,6 +375,30 @@ def _write_position(variable: str, target: _Section, source: _Section) -> str:
     return f"({source.first}) + {steps} * ({source.step or 1})"
 
 
+def _find_assigned_array(target: Base, names: Names) -> str | None:
+    """
+    Find the lower-case name of the array that ``target`` assigns.
+
+    It is ``a`` for the whole array ``a`` and for a section such as
+    ``A(1:n, j)``.
+    Returns None for a scalar, an element or a component, for an array that
+    the sources do not declare, and for working storage of the routine (see
+    ``Names.is_private``).
+    """
+    kind = kind_of(target)
+    if kind == "Part_Ref":
+        if not any(
+            kind_of(item) == "Subscript_Triplet"
+            for item in list_subscripts(target)
+        ):
+            return None
+    elif kind != "Name":
+        return None
+
+    name = str(target if kind == "Name" else target.items[0]).lower()
+    return name if names.is_array(name) and not names.is_private(name) else None
+
+
 def write_nest(
     statement: Base,
     names: Names,
@@ -419,8 +443,8 @@ def write_nest(
     of the assigned array runs where the two sections share no element (see
     ``_write_apart_condition``).
 
-    Returns None when the statement assigns no array that the sources declare,
-    or one that is working storage of the routine (see ``Names.is_private``).
+    Returns None when the statement assigns no array (see
+    ``_find_assigned_array``).
     Raises ``Unchanged``, with the reason, for an array assignment that a nest
     would not repeat exactly.
     Without ``otherwise`` that includes the two cases above.
@@ -430,21 +454,8 @@ def write_nest(
         mask, statement = statement.items
 
     target, _, value = statement.items
-    kind = kind_of(target)
-    if kind == "Name":
-        if not names.is_array(str(target)):
-            return None
-    elif kind == "Part_Ref":
-        if not names.is_array(str(target.items[0])) or not any(
-            kind_of(item) == "Subscript_Triplet"
-            for item in list_subscripts(target)
-        ):
-            return None
-    else:
-        return None
-
-    name = str(target if kind == "Name" else target.items[0]).lower()
-    if names.is_private(name):
+    name = _find_assigned_array(target, names)
+    if name is None:
         return None
 
     _collect_operands(target, names, [])
@@ -457,7 +468,7 @@ def write_nest(
     if mask is not None:
         _collect_operands(mask, names, masking, scalar_arrays)
 
-    whole = kind == "Name"
+    whole = kind_of(target) == "Name"
 
     # An element of the target, read anywhere in the value or the mask, a
     # subscript included, would be read after the nest has changed it.
