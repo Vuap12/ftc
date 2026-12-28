@@ -417,6 +417,15 @@ class Comparison(NamedTuple):
     # nothing.
     host_nests: list[str]
 
+    entries: EntryChanges | None = None
+
+    @property
+    def entries_changed(self) -> bool:
+        """A move alone leaves the set of **Entries** unchanged."""
+        return self.entries is not None and bool(
+            self.entries.added or self.entries.removed
+        )
+
 
 def _drop_module(routine: str) -> str:
     """
@@ -608,7 +617,8 @@ def _collect_access_statements(
         if gather != (owner is not None):
             continue
 
-        key = owner if owner is not None else routine
+        # Keep the module on the owner until we know which entries it gained.
+        key = finding["routine"].rsplit("::", 1)[0] if gather else routine
         statements.setdefault(key, []).append(" ".join(finding["text"].split()))
 
     return statements
@@ -624,7 +634,7 @@ def collect_statements(
 def collect_gather_statements(
     audit: Iterable[Mapping[str, Any]],
 ) -> dict[str, list[str]]:
-    """Collect host statements in gathers by the routine that owns them."""
+    """Collect gather statements by their owner's full **Routine key**."""
     return _collect_access_statements(audit, gather=True)
 
 
@@ -635,8 +645,7 @@ def compare(
     statements: Mapping[str, list[str]] = MappingProxyType({}),
     *,
     gather_statements: Mapping[str, list[str]] = MappingProxyType({}),
-    before_entries: Mapping[EntryKey, Sequence[int]] | None = None,
-    found_entries: Mapping[EntryKey, Sequence[int]] | None = None,
+    entries: EntryChanges | None = None,
 ) -> Comparison:
     """
     Compare a yield with the one ``before`` it.
@@ -718,27 +727,21 @@ def compare(
 
     # A loop that no longer runs its iterations at once costs time and nothing
     # else: no nest is lost.
-    if before_entries is not None and found_entries is not None:
-        routines_with_added_entry = _find_routines_with_more_entries(
-            found_entries, before_entries
-        )
-        compared_sequential = _compare_entry_sequential(
-            before["sequential"],
-            found["sequential"],
-            before_entries,
-            found_entries,
-        )
-        now_sequential = compared_sequential.now
-        earlier_sequential = compared_sequential.earlier
-        added_sequential = compared_sequential.added_sequential
-    else:
-        routines_with_added_entry = set()
-        now_sequential = found["sequential"]
-        earlier_sequential = before["sequential"]
+    now_sequential = Counter(found["sequential"])
+    added_owners: set[str] = set()
+    if entries is not None:
+        # Without a partner for every earlier entry, compare routine totals.
+        removed = {_drop_module(key.routine) for key in entries.removed}
+        for entry in entries.added:
+            routine = _drop_module(entry.key.routine)
+            added_owners.add(entry.key.routine)
+            if entry.sequential_loops and routine not in removed:
+                now_sequential[routine] -= entry.sequential_loops
+                added_sequential.append(entry.format())
 
     compare_counts(
         now_sequential,
-        earlier_sequential,
+        before["sequential"],
         "entries run {now} loops one iteration after another, {earlier} before",
         lambda _routine: "",
     )
@@ -749,12 +752,22 @@ def compare(
         lambda routine: format_statements(statements, routine),
     )
 
+    # Yields combine same-named routines.
+    # A gather in one module cannot claim an addition in another as its cost.
+    gather_cost_in = {_drop_module(owner) for owner in added_owners}
+    gathers: dict[str, list[str]] = {}
+    for owner, lines in gather_statements.items():
+        routine = _drop_module(owner)
+        gathers.setdefault(routine, []).extend(lines)
+        if owner not in added_owners:
+            gather_cost_in.discard(routine)
+
     compare_counts(
         found["gather_accesses"],
         before["gather_accesses"],
         "gather runs {now} host statements taking arrays from the device, {earlier} before",
-        lambda routine: format_statements(gather_statements, routine),
-        gather_cost_in=routines_with_added_entry,
+        lambda routine: format_statements(gathers, routine),
+        gather_cost_in=gather_cost_in,
     )
 
     for key, effect in _EFFECTS.items():
@@ -794,6 +807,7 @@ def compare(
         added_sequential,
         host_code,
         _list_host_nests(before["rejected"], found["rejected"]),
+        entries,
     )
 
 
@@ -812,18 +826,30 @@ class EntryKey(NamedTuple):
 
     def format(self) -> str:
         """Write the key as ``flow::step, lines 10-20, 22-30``."""
-        lines = ", ".join(f"{first}-{last}" for first, last in self.spans)
-        return f"{self.routine}, lines {lines}"
+        return f"{self.routine}, lines {self.format_spans()}"
+
+    def format_spans(self) -> str:
+        """List the lines of the **Entry nests** in order."""
+        return ", ".join(f"{first}-{last}" for first, last in self.spans)
+
+
+class MovedEntry(NamedTuple):
+    """Where the same **Entry nests** stood in each preparation."""
+
+    before: EntryKey
+    now: EntryKey
+
+    def format(self) -> str:
+        """Show both sets of lines beside their **Routine key**."""
+        return f"{self.before.format()} -> {self.now.format_spans()}"
 
 
 class EntryChanges(NamedTuple):
-    """
-    The **Entries** of one preparation that another has not, each as often
-    as it has more of them, sorted.
-    """
+    """Changes to **Entries**, counting each occurrence once."""
 
-    added: list[EntryKey]
+    added: list[AddedEntry]
     removed: list[EntryKey]
+    moved: list[MovedEntry]
 
 
 class AddedEntry(NamedTuple):
@@ -846,45 +872,12 @@ class AddedEntry(NamedTuple):
         )
 
 
-class _MatchedEntryCounts(NamedTuple):
-    """Matched sequential-loop counts for one **EntryKey**, plus extras."""
-
-    matched_before: list[int]
-    matched_found: list[int]
-    extra: list[int]
-
-
-def _read_entry_key(item: Mapping[str, Any]) -> EntryKey:
+def read_entry_key(item: Mapping[str, Any]) -> EntryKey:
     """Read the ``EntryKey`` of one package entry item."""
     nests = item["entry_nests"]
     routine = nests["routine"]
     spans = tuple((first, last) for first, last in nests["source_loop_spans"])
     return EntryKey(routine, spans)
-
-
-def _match_entry_counts(
-    before: Sequence[int], found: Sequence[int]
-) -> _MatchedEntryCounts:
-    """
-    Pair occurrences of one **EntryKey** without depending on input order.
-
-    Identical counts match first; remaining occurrences pair smallest to
-    smallest up to the base multiplicity, leaving surplus counts in ``extra``.
-    """
-    before_counts = Counter(before)
-    found_counts = Counter(found)
-    common = before_counts & found_counts
-    matched_before = sorted(common.elements())
-    matched_found = list(matched_before)
-
-    rem_before = sorted((before_counts - common).elements())
-    rem_found = sorted((found_counts - common).elements())
-    paired = min(len(rem_before), len(rem_found))
-    matched_before.extend(rem_before[:paired])
-    matched_found.extend(rem_found[:paired])
-    return _MatchedEntryCounts(
-        matched_before, matched_found, rem_found[paired:]
-    )
 
 
 def collect_entry_sequential(
@@ -898,7 +891,7 @@ def collect_entry_sequential(
     counts: dict[EntryKey, list[int]] = {}
     for package in packages:
         for item in package["entries"]:
-            key = _read_entry_key(item)
+            key = read_entry_key(item)
             loops = sum(
                 region["sequential_loops"]
                 for region in item["entry"]["region_execution"]
@@ -908,124 +901,84 @@ def collect_entry_sequential(
     return {key: sorted(loops) for key, loops in counts.items()}
 
 
-def list_added_entries(
-    before: Mapping[EntryKey, Sequence[int]],
-    found: Mapping[EntryKey, Sequence[int]],
-) -> list[AddedEntry]:
-    """
-    List **Entries** added in ``found`` with their sequential loop counts.
+class EntryText(NamedTuple):
+    """The **Routine key** and exact text of each **Nest**, in order."""
 
-    When an ``EntryKey`` appears more times in ``found`` than in ``before``,
-    unchanged occurrences match first and the surplus entries are added.
-    """
-    added: list[AddedEntry] = []
-    for key in sorted(found):
-        matched = _match_entry_counts(before.get(key, ()), found[key])
-        for loops in matched.extra:
-            added.append(AddedEntry(key, loops))
-
-    return added
+    routine: str
+    nests: tuple[str, ...]
 
 
-class _SequentialComparison(NamedTuple):
-    """Per-routine sequential totals for comparison, plus added-entry notes."""
+class EntryRecords(NamedTuple):
+    """Loop counts and available **Entry nests** of one preparation."""
 
-    earlier: dict[str, int]
-    now: dict[str, int]
-    added_sequential: list[str]
+    sequential: Mapping[EntryKey, Sequence[int]]
+    text: Mapping[EntryKey, EntryText] = MappingProxyType({})
 
+    def find_incomplete_routines(self) -> set[str]:
+        """Missing text could hide another copy anywhere in this routine."""
+        return {key.routine for key in self.sequential if key not in self.text}
 
-def _find_routines_with_more_entries(
-    more: Mapping[EntryKey, Sequence[int]],
-    fewer: Mapping[EntryKey, Sequence[int]],
-) -> set[str]:
-    """
-    Find unqualified **Routine** names where ``more`` has higher multiplicity
-    than ``fewer`` for at least one ``EntryKey``.
-    """
-    return {
-        _drop_module(key.routine)
-        for key, loops in more.items()
-        if len(loops) > len(fewer.get(key, ()))
-    }
-
-
-def _group_keys_by_routine(
-    entries: Mapping[EntryKey, Sequence[int]],
-) -> dict[str, list[EntryKey]]:
-    """
-    Group ``EntryKey`` values by the unqualified name of their **Routine**.
-    """
-    grouped: dict[str, list[EntryKey]] = {}
-    for key in entries:
-        grouped.setdefault(_drop_module(key.routine), []).append(key)
-    return grouped
+    def group_by_text(
+        self, incomplete: set[str]
+    ) -> dict[EntryText, list[EntryKey]]:
+        """List each copy in source order, independent of package order."""
+        groups: dict[EntryText, list[EntryKey]] = {}
+        for key in sorted(self.text):
+            if key.routine not in incomplete:
+                groups.setdefault(self.text[key], []).extend(
+                    [key] * len(self.sequential[key])
+                )
+        return groups
 
 
-def _compare_entry_sequential(
-    before_totals: Mapping[str, int],
-    found_totals: Mapping[str, int],
-    before_entries: Mapping[EntryKey, Sequence[int]],
-    found_entries: Mapping[EntryKey, Sequence[int]],
-) -> _SequentialComparison:
-    """
-    Build per-routine sequential totals for matched **Entries**, falling back to
-    routine totals when a routine lost at least one **Entry**.
-    """
-    before_by_routine = _group_keys_by_routine(before_entries)
-    found_by_routine = _group_keys_by_routine(found_entries)
-    routines_with_removed_entry = _find_routines_with_more_entries(
-        before_entries, found_entries
+def compare_entries(before: EntryRecords, found: EntryRecords) -> EntryChanges:
+    """Match **Entries** by their **Nests** before comparing line ranges."""
+    earlier = dict(before.sequential)
+    now = dict(found.sequential)
+    moved: list[MovedEntry] = []
+
+    incomplete = (
+        before.find_incomplete_routines() | found.find_incomplete_routines()
     )
-
-    now: dict[str, int] = {}
-    earlier: dict[str, int] = {}
-    routines = sorted(
-        {
-            *before_totals,
-            *found_totals,
-            *before_by_routine,
-            *found_by_routine,
-        }
-    )
-    for routine in routines:
-        if routine in routines_with_removed_entry or (
-            routine not in before_by_routine and routine not in found_by_routine
-        ):
-            now[routine] = found_totals.get(routine, 0)
-            earlier[routine] = before_totals.get(routine, 0)
+    old_groups = before.group_by_text(incomplete)
+    new_groups = found.group_by_text(incomplete)
+    for text, keys in old_groups.items():
+        copies = new_groups.get(text, [])
+        if len(keys) != len(copies):
             continue
 
-        matched_now = 0
-        matched_earlier = 0
-        for key in before_by_routine.get(routine, ()):
-            matched = _match_entry_counts(
-                before_entries[key], found_entries.get(key, ())
-            )
-            matched_earlier += sum(matched.matched_before)
-            matched_now += sum(matched.matched_found)
-        now[routine] = matched_now
-        earlier[routine] = matched_earlier
+        # A move can take another entry's old lines, even another copy's.
+        for old, new in zip(keys, copies, strict=True):
+            earlier.pop(old, None)
+            now.pop(new, None)
+            if old != new:
+                moved.append(MovedEntry(old, new))
 
-    added_sequential = [
-        entry.format()
-        for entry in list_added_entries(before_entries, found_entries)
-        if entry.sequential_loops
-        and _drop_module(entry.key.routine) not in routines_with_removed_entry
-    ]
-    return _SequentialComparison(earlier, now, added_sequential)
+    added: list[AddedEntry] = []
+    removed: list[EntryKey] = []
+    for key in sorted(earlier.keys() | now.keys()):
+        old_counts = earlier.get(key, ())
+        counts = now.get(key, ())
 
+        # Even partial evidence can rule out a match at a reused range.
+        if key.routine not in incomplete or (
+            key in before.text
+            and key in found.text
+            and before.text[key] != found.text[key]
+        ):
+            removed.extend([key] * len(old_counts))
+            added.extend(AddedEntry(key, loops) for loops in sorted(counts))
+            continue
 
-def compare_entries(
-    before: Counter[EntryKey], found: Counter[EntryKey]
-) -> EntryChanges:
-    """
-    Compare the **Entries** ``found`` with those ``before``, each counted by
-    its key.
+        # For older reports, pair identical spans by unchanged counts first,
+        # then smallest to smallest.
+        # Only surplus copies count as additions.
+        extra = len(counts) - len(old_counts)
+        if extra > 0:
+            unmatched = Counter(counts) - Counter(old_counts)
+            for loops in sorted(unmatched.elements())[-extra:]:
+                added.append(AddedEntry(key, loops))
+        elif extra < 0:
+            removed.extend([key] * -extra)
 
-    An **Entry** that ``found`` has twice and ``before`` once is added once.
-    """
-    return EntryChanges(
-        added=sorted((found - before).elements()),
-        removed=sorted((before - found).elements()),
-    )
+    return EntryChanges(added, removed, sorted(moved))
