@@ -87,6 +87,7 @@ from compiler.frontend.resolver import Declared, Unknown
 from compiler.frontend.syntax import (
     ASSOCIATION_HEADERS,
     Association,
+    Select_Rank_Case_Stmt,
     find_index_of,
     find_parent_of_kind,
     find_part,
@@ -102,12 +103,15 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_associations,
+    list_children,
     list_reference_parts,
     parse_fortran,
     read_base_name,
     read_index_scope,
+    unwrap_parentheses,
     unwrap_substring,
     walk_ancestors,
+    walk_parent_pairs,
     walk_variable_names,
 )
 from compiler.resident.editing import (
@@ -697,6 +701,20 @@ def _list_indices(node: Base) -> set[str]:
     }
 
 
+def is_implied_do_index(reference: Base) -> bool:
+    """An implied DO gives its index to the values inside its loop."""
+    name = str(reference).lower()
+    for child, parent in walk_parent_pairs(reference):
+        kind = kind_of(parent)
+        if kind.endswith("_Stmt"):
+            break
+        if kind == "Ac_Implied_Do":
+            scope = read_index_scope(parent)
+            if child is scope.body[0] and name == str(scope.indices[0]).lower():
+                return True
+    return False
+
+
 def _read_counted_name(control: Base) -> str:
     """
     Read the lower-case name that an index or an implied DO counts with.
@@ -974,6 +992,25 @@ class Scopes:
             return None
         return self.names.find_component_of(start.named, start.components)
 
+    def goes_through_pointer_component(self, reference: Base, at: Base) -> bool:
+        """Tell whether a reference goes through a known pointer component."""
+        path = self.read_variable_path(reference, at)
+        if path is None:
+            return False
+        start = self.locate_receiver(path, at)
+        if not isinstance(start, Receiver):
+            return False
+        type_spec, lookup, components = start
+        for name in components:
+            component = lookup.select_component(type_spec, name)
+            if component is None:
+                return False
+            if "pointer" in component.declaration.attributes:
+                return True
+            type_spec = component.declaration.dtype
+            lookup = component.owner
+        return False
+
     def may_go_through_pointer(self, path: Sequence[str], at: Base) -> bool:
         """
         Tell whether a part of a path of names at ``at`` may be a pointer.
@@ -1098,6 +1135,55 @@ class Scopes:
 
         return self._follow(path, at)
 
+    def locate_receiver(
+        self, path: Sequence[str], at: Base
+    ) -> Receiver | ReceiverExpression | None:
+        """Find the type of the receiver where its name gets its meaning."""
+        name, *components = path
+        while isinstance(found := self.find(name, at), _Associated):
+            guard = found.find_guard_type(at)
+            if guard is not None:
+                return Receiver(
+                    f"type({guard})",
+                    self.names.look_at(found.construct),
+                    components,
+                )
+
+            selector = unwrap_parentheses(found.selector)
+            if kind_of(selector) in {
+                "Part_Ref",
+                "Function_Reference",
+                "Structure_Constructor",
+            } and calls_function(selector, found.construct, self):
+                return ReceiverExpression(
+                    selector,
+                    self.names.look_at(found.construct),
+                    components,
+                )
+
+            selected = self._follow_selector(
+                selector, found.construct, components
+            )
+            if selected is None:
+                return None
+            name, *components = selected
+            at = found.construct
+
+        if found is None or found.type_spec is None:
+            return None
+        origin = self.find_declaration(name, at)
+        lookup = self.names.look_at(at)
+        if origin is not None:
+            lookup = lookup.enter_declaration(origin)
+        return Receiver(found.type_spec, lookup, components)
+
+    def _follow_selector(
+        self, selector: Base, at: Base, components: Sequence[str]
+    ) -> list[str] | None:
+        """Replace an associate name by its selector path."""
+        selected = self.read_variable_path(selector, at)
+        return None if not selected else [*selected, *components]
+
     def find_start(self, path: Sequence[str], at: Base) -> DeclaredStart | None:
         """
         Find the variable that a path of names at ``at`` starts from and its
@@ -1131,11 +1217,13 @@ class Scopes:
         ``read_path``).
         """
         while isinstance(found := self.find(path[0], at), _Associated):
-            selected = self.read_variable_path(found.selector, found.construct)
+            selected = self._follow_selector(
+                found.selector, found.construct, path[1:]
+            )
             if selected is None:
                 return None
 
-            path = [*selected, *path[1:]]
+            path = selected
             at = found.construct
         return _Start(path[0], at, found, path[1:])
 
@@ -1180,6 +1268,11 @@ class Scopes:
 
         return Change(name, at)
 
+    def find_rank_guard(self, name: str, at: Base) -> RankGuard | None:
+        """Follow whole-variable aliases to the active SELECT RANK branch."""
+        found = self._find_variable(name, at)
+        return found if isinstance(found, RankGuard) else None
+
     def find_declaration(self, name: str, at: Base) -> Declared | None:
         """
         Find the declaration of a whole variable at a statement.
@@ -1189,18 +1282,30 @@ class Scopes:
         analysis.
         Never fall through to a hidden declaration in those cases.
         """
+        found = self._find_variable(name, at)
+        return found if isinstance(found, Declared) else None
+
+    def _find_variable(
+        self, name: str, at: Base
+    ) -> Declared | RankGuard | None:
+        """Find the declaration or RANK guard of a whole variable."""
         while isinstance(
             found := self._find_construct_naming(name, at), _Associated
         ):
+            if kind_of(found.construct) == "Select_Rank_Construct":
+                guard = found.find_guard(at, "Select_Rank_Case_Stmt")
+                if isinstance(guard, Select_Rank_Case_Stmt):
+                    return RankGuard(
+                        found.selector, guard.get_rank_expression()
+                    )
+                return None
             if (
                 kind_of(found.construct) != "Associate_Construct"
                 or kind_of(found.selector) != "Name"
             ):
                 return None
-
             name = str(found.selector).lower()
             at = found.construct
-
         return self.names.resolver.find_visible_declaration(
             self.routine.list_scopes_at(at), name
         )
@@ -1363,11 +1468,52 @@ class Scopes:
         return self.names.find_named_in(block, name) is not None
 
 
+class RankGuard(NamedTuple):
+    """The assumed-rank selector and its active branch."""
+
+    selector: Base
+    expression: str | None
+
+
 class _Associated(NamedTuple):
     """An associate name: the construct that gives it, and its selector."""
 
     construct: Base
     selector: Base
+
+    def find_guard_type(self, at: Base) -> str | None:
+        """Find the type given to this associate name by SELECT TYPE."""
+        if kind_of(self.construct) != "Select_Type_Construct":
+            return None
+        guard = self.find_guard(at, "Type_Guard_Stmt")
+        name = find_part(guard, "Type_Name") if guard is not None else None
+        return None if name is None else str(name).lower()
+
+    def find_guard(self, at: Base, kind: str) -> Base | None:
+        """Find the guard of the branch containing the reference."""
+        guard = None
+        for child in list_children(self.construct):
+            if _stands_in(at, child):
+                break
+            if kind_of(child) == kind:
+                guard = child
+        return guard
+
+
+class Receiver(NamedTuple):
+    """The type spec at the start of a path, its scope and remaining parts."""
+
+    type_spec: str
+    lookup: VisibleNames
+    components: Sequence[str]
+
+
+class ReceiverExpression(NamedTuple):
+    """The constructor or function result selected by an associate name."""
+
+    selector: Base
+    lookup: VisibleNames
+    components: Sequence[str]
 
 
 class _Start(NamedTuple):

@@ -15,18 +15,17 @@ import shutil
 import subprocess
 from pathlib import Path
 from textwrap import dedent, indent
+from typing import NamedTuple
 
 import pytest
 
 from compiler.tests.resident_application_support import (
+    list_resident_modules,
     prepare_sources,
     read_routine_text,
     require_fortran,
 )
 from compiler.tests.source_paths import RESIDENT
-
-RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
-
 
 # scale doubles an array with an entry; middle hands its dummy on whole, as
 # PostPoisson hands Phi to the masked velocity correction in ELMM.
@@ -122,12 +121,7 @@ def dump_compiled_tree(result, tmp_path, name):
     the resident source, such as work.f90.
     """
     fortran = shutil.which("gfortran-11") or require_fortran()
-    units = [
-        RUNTIME / "scoped_memory.f90",
-        RUNTIME / "resident_domain.f90",
-        RUNTIME / "resident_application.f90",
-        *(Path(entry) / "shared_interface.f90" for entry in result["entries"]),
-    ]
+    units = list_resident_modules(result["entries"])
     build = tmp_path / "build"
     build.mkdir()
     for index, unit in enumerate(units):
@@ -594,7 +588,7 @@ def test_where_no_temporary_can_stand_in_stay_ends_where_test_fails(
               end do
             end function
             subroutine either(v, o)
-              real(8), intent(inout) :: v(-1:, -1:)
+              real(8), intent(inout), target :: v(-1:, -1:)
               real(8), optional, intent(inout) :: o(-1:, -1:)
               real(8) :: s
               s = total_of(v)
@@ -648,19 +642,42 @@ def test_where_no_temporary_can_stand_in_stay_ends_where_test_fails(
     dump_compiled_tree(result, tmp_path, "work.f90")
 
 
+class CopyCase(NamedTuple):
+    target: str
+    reasons: list[str]
+
+
+@pytest.mark.parametrize(
+    ("target", "reasons"),
+    [
+        CopyCase(
+            ", target",
+            ["the statement cannot be written in a branch of its own"] * 2,
+        ),
+        CopyCase(
+            "",
+            [
+                "v is neither a pointer nor a target",
+                "w is neither a pointer nor a target",
+            ],
+        ),
+    ],
+)
 def test_statement_with_two_references_that_hand_copies_is_not_tested(
     tmp_path,
+    target,
+    reasons,
 ):
     # Each reference would be written anew in a branch of its own: the statement
     # stays, and the stay ends before it once.
     more = indent(
-        dedent("""\
+        dedent(f"""\
             real(8) function total_of(x)
               real(8), contiguous, intent(in) :: x(:, :)
               total_of = sum(x)
             end function
             subroutine two(v, w)
-              real(8), intent(inout) :: v(-1:, -1:), w(-1:, -1:)
+              real(8), intent(inout){target} :: v(-1:, -1:), w(-1:, -1:)
               real(8) :: s
               s = total_of(v) + total_of(w)
             end subroutine"""),
@@ -672,9 +689,7 @@ def test_statement_with_two_references_that_hand_copies_is_not_tested(
         more=more,
         routines=("work::total_of", "work::two"),
     )
-    assert [row["untested"] for row in result["copies"]] == [
-        "the statement cannot be written in a branch of its own"
-    ] * 2
+    assert [row["untested"] for row in result["copies"]] == reasons
     two = read_routine_text(text, "two")
     assert two.count("call resident%end_epoch()") == 1
     assert "is_contiguous" not in two

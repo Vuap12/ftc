@@ -94,7 +94,6 @@ from compiler.resident.callees import (
     OUTSIDE,
     TRANSFERRING,
     Call,
-    Callee,
     Callees,
     IntrinsicRoutine,
     OutsideCode,
@@ -103,8 +102,9 @@ from compiler.resident.callees import (
     list_calls,
     list_changed_dummies,
     list_hidden_calls,
+    list_scope_lookups,
     list_value_dummies,
-    pair_call_arguments,
+    match_calls,
     read_redefinitions,
     read_source_routines,
     resolve_call,
@@ -113,13 +113,14 @@ from compiler.resident.callees import (
     takes_arguments,
 )
 from compiler.resident.directives import read_active_variable
-from compiler.resident.element_versions import OPENMP_ONLY_LINE
+from compiler.resident.editing import OPENMP_ONLY_LINE, uncomment_openmp_line
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
     Modules,
     Names,
     Redefinitions,
     Variable,
+    VisibleNames,
     list_entry_specifications,
     read_generic_specs,
 )
@@ -708,6 +709,8 @@ class CallModel(NamedTuple):
     modules: Modules
     scopes: dict[str, Scopes]
     routines: SourceRoutines
+    units: Mapping[str, Base]
+    lookups: Sequence[VisibleNames]
 
 
 def read_call_model(
@@ -733,10 +736,15 @@ def read_call_model(
             "Expected one routine of each qualified name, found more of "
             + ", ".join(repeated)
         )
+    lookups = list_scope_lookups(units, named, modules)
     return CallModel(
         modules,
         {scopes.routine.qualified: scopes for scopes in named},
-        read_source_routines(texts, trees, units, named, modules, outside_code),
+        read_source_routines(
+            texts, trees, units, named, modules, lookups, outside_code
+        ),
+        units,
+        lookups,
     )
 
 
@@ -757,9 +765,12 @@ class FunctionSummaries:
     ):
         self.compiles_openmp = compiles_openmp
 
-        self.modules, self._scopes, self.routines = read_call_model(
+        model = read_call_model(
             texts, list(map(parse_fortran, texts)), outside_code
         )
+        self.modules = model.modules
+        self._scopes = model.scopes
+        self.routines = model.routines
         self._specification_calls: dict[str, _Changes] = {}
         self._called: dict[str, frozenset[str]] = {}
         self._accessing_external_state: set[str] = set()
@@ -1176,19 +1187,6 @@ def summarize_changes(
     a module, calls a routine that no source defines.
     """
     return ChangeSummaries(texts, outside_code)
-
-
-def uncomment_openmp_line(line: str) -> str:
-    """
-    Write a line as a compiler with OpenMP reads it.
-
-    A line that only OpenMP compiles loses its sentinel, its columns kept:
-    ``!$ tid = 0`` becomes ``   tid = 0``.
-    Any other line stays as it is.
-    """
-    if OPENMP_ONLY_LINE.match(line):
-        return line.replace("!$", "  ", 1)
-    return line
 
 
 def write_openmp_source(text: str) -> str | None:
@@ -2014,19 +2012,7 @@ def _add_call(
             Reason(qualified, ReasonKind.UNRESOLVED_CALL, callees.reason)
         )
 
-    matched: list[tuple[Callee, dict[str, Base]]] = []
-    for callee in callees.routines:
-        dummies = routines.dummy_names[callee.routine]
-        associated: dict[str, Base] = {}
-        for value, name in pair_call_arguments(dummies, call.actuals, callee):
-            if name is None:
-                break
-            associated[name] = value
-        else:
-            if callee.passed is not None and call.receiver is not None:
-                associated[callee.passed] = call.receiver
-            matched.append((callee, associated))
-
+    matched = list(match_calls(call, routines))
     outside = [
         (code, found)
         for code in callees.outside

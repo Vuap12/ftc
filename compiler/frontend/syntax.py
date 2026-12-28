@@ -266,6 +266,11 @@ class Select_Rank_Case_Stmt(StmtBase):
         rank = match[1].strip()
         return "RANK", "*" if rank == "*" else Int_Expr(rank), name
 
+    def get_rank_expression(self) -> str | None:
+        """Keep the original grouping for evaluation, or None for DEFAULT."""
+        _, rank, _ = self.items
+        return None if rank is None else str(rank)
+
     def get_guard_key(self) -> str:
         """Compare guard names and literals without evaluating expressions."""
         keyword, rank, _ = self.items
@@ -989,11 +994,14 @@ def walk_nodes(
             yield from walk_nodes(child, types)
 
 
+def list_parts(node: NodeOrSequence | None, name: str) -> Iterator[Base]:
+    """List all children of a kind, even after a statement function."""
+    return (child for child in list_children(node) if kind_of(child) == name)
+
+
 def find_part(node: NodeOrSequence | None, name: str) -> Base | None:
     """Find the first child of the given kind, or None."""
-    return next(
-        (child for child in list_children(node) if kind_of(child) == name), None
-    )
+    return next(list_parts(node, name), None)
 
 
 def require_part(node: Base, name: str) -> Base:
@@ -1546,11 +1554,17 @@ def list_constant_names(statement: Base) -> list[str]:
     List the lower-case names of the named constants that a PARAMETER
     statement defines: ``["m"]`` for ``parameter (m = n + 1)``.
     """
+    return list(read_constant_definitions(statement))
+
+
+def read_constant_definitions(statement: Base) -> dict[str, Base]:
+    """Read each name and value defined by a PARAMETER statement."""
     _keyword, definitions = statement.items
-    return [
-        str(require_part(definition, "Name")).lower()
-        for definition in list_children(definitions)
-    ]
+    values = {}
+    for definition in list_children(definitions):
+        name, value = definition.items
+        values[str(name).lower()] = value
+    return values
 
 
 def list_implicit_statements(spec: Base | None) -> Iterator[Base]:
@@ -1612,6 +1626,11 @@ def read_entity_name(entity: Base) -> str:
     Read the lower-case name that an entity of a type declaration declares.
     """
     return str(entity.items[0]).lower()
+
+
+def find_entity_length(entity: Base) -> Base | None:
+    """Read the length on a CHARACTER entity, such as 3 in label*3."""
+    return entity.items[2]
 
 
 def find_entity_initializer(entity: Base) -> Base | None:
@@ -1847,7 +1866,9 @@ class SpecificBinding(NamedTuple):
 def read_specific_binding(binding: Base) -> SpecificBinding:
     """Read a ``Specific_Binding`` of a derived type."""
     name = str(binding.items[3]).lower()
-    routine = binding.items[4]
+
+    # A deferred binding names its interface before the attributes.
+    routine = binding.items[4] or binding.items[0]
     attributes = binding.items[1]
     return SpecificBinding(
         name,
@@ -1960,7 +1981,7 @@ _NAME_LIST_ATTRIBUTES = frozenset(
 
 @dataclass
 class AttributeStatements:
-    """Attributes given separately from the type in one specification part."""
+    """Attributes given separately from the type in one scope."""
 
     names_by_kind: dict[str, set[str]] = field(default_factory=dict)
     assumed_rank: dict[str, Base] = field(default_factory=dict)
@@ -1980,7 +2001,9 @@ def read_attribute_entities(statement: Base) -> dict[str, Base | None]:
     return {}
 
 
-def read_attribute_statements(spec: Base | None) -> AttributeStatements:
+def read_attribute_statements(
+    spec: NodeOrSequence | None,
+) -> AttributeStatements:
     """Collect names and assumed ranks given by separate attributes."""
     attributes = AttributeStatements()
     for statement in list_children(spec):
@@ -2221,16 +2244,25 @@ def read_label(header: Base) -> str | None:
     return read_binding_label(binding, get_routine_name(header))
 
 
-def read_binding_label(binding: HeaderBinding, name: str) -> str | None:
+def read_character_literal(value: Base) -> str | None:
+    """Read the content of a quoted literal, preserving its blanks."""
+    if kind_of(value) != "Char_Literal_Constant":
+        return None
+    literal, _ = value.items
+    quote = literal[0]
+    return literal[1:-1].replace(quote * 2, quote)
+
+
+def read_binding_label(
+    binding: HeaderBinding,
+    name: str,
+    evaluate: Callable[[Base], str | None] = read_character_literal,
+) -> str | None:
     """Read the label given by BIND(C) on a Header or declaration."""
     if binding.name is None:
         return name
-
-    if kind_of(binding.name) != "Char_Literal_Constant":
-        return None
-
-    literal = re.fullmatch(r"""\s*(['"])(.*)\1\s*""", str(binding.name))
-    return None if literal is None else literal[2].strip()
+    value = evaluate(binding.name)
+    return None if value is None else value.strip(" ")
 
 
 def _get_source_item(node: Base) -> Line | Comment:
@@ -2435,14 +2467,46 @@ def get_intrinsic_type_spec(
     Without a selector the kind is the default kind. The selector of a
     CHARACTER gives its length, and its kind only where it names one.
     """
+    base, kind = read_intrinsic_selector(spec)
+    return base, kind if isinstance(kind, int) else kinds.evaluate_constant(
+        kind, location
+    )
+
+
+class IntrinsicSelector(NamedTuple):
+    """An intrinsic type and its implicit kind or written selector."""
+
+    base: str
+    kind: int | Base
+
+
+def read_intrinsic_selector(spec: Base) -> IntrinsicSelector:
+    """Read the type and selector before resolving any named constants."""
     base = str(spec.items[0]).lower()
     if base in _DOUBLE:
-        return _DOUBLE[base], DOUBLE_KIND
-
+        return IntrinsicSelector(_DOUBLE[base], DOUBLE_KIND)
     kind = find_kind_selector(spec)
+
+    # The legacy star form gives the size of both parts of a complex.
+    if (
+        base == "complex"
+        and str(spec.items[1]).startswith("*")
+        and str(kind).isdigit()
+    ):
+        return IntrinsicSelector(base, int(str(kind)) // 2)
     if kind is None:
-        return base, CHARACTER_KIND if base == "character" else DEFAULT_KIND
-    return base, kinds.evaluate_constant(kind, location)
+        kind = CHARACTER_KIND if base == "character" else DEFAULT_KIND
+    return IntrinsicSelector(base, kind)
+
+
+def find_character_length(spec: Base) -> Base | None:
+    """Read LEN from a CHARACTER type spec with or without a KIND."""
+    selector = spec.items[1]
+    if selector is None:
+        return None
+    if kind_of(selector) == "Length_Selector":
+        return selector.items[1]
+    return selector.items[0]
 
 
 def find_kind_selector(spec: Base) -> Base | None:
@@ -2506,6 +2570,11 @@ def is_separate_module_procedure(header: Base) -> bool:
     body each have one.
     """
     return "module" in list_prefix_specs(header)
+
+
+def is_separate_module_body(host: Base, header: Base) -> bool:
+    """A MODULE prefix on a body in a module alone needs no ancestor."""
+    return kind_of(host) == "Submodule" and is_separate_module_procedure(header)
 
 
 def is_declared_pure(routine: Base) -> bool:

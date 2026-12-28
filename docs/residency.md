@@ -180,6 +180,21 @@ handled at the call. A host OpenMP construct in a Followed routine normally gets
   a condition or loop, the host takes any array that might survive. For example, before
   `if (allocated(a)) deallocate(a, b)`, FTC releases `a` and the host takes `b`.
 
+### Dummy arrays and `TARGET`
+
+FTC follows each Entry binding and explicit registration back to the Dummy arguments that can supply
+its storage. Matching interfaces, callbacks, procedure pointers and overrides agree by argument position.
+A Selected routine can have other dummy arrays that stay unchanged. Where a call may forward an array
+and FTC cannot tell, preparation keeps the conservative `TARGET` choice.
+
+For example, after `p => work`, a binding of `work(x)` also requires `TARGET` on the corresponding
+argument of the interface of `p`. If `p => z` gives the same pointer an external Routine with only
+an implicit interface, preparation reports the conflict. Give `z` an explicit interface that can agree.
+
+FTC leaves external `BIND(C)` interface bodies unchanged. It can match a local implementation by its
+binding label. If FTC cannot evaluate a label expression, it preserves the interface and reports a
+conflict if the interface needs a new `TARGET`. A literal label makes the match explicit.
+
 ### Array copies
 
 A noncontiguous actual passed to a `CONTIGUOUS`, explicit-shape or assumed-size dummy may be packed.
@@ -187,7 +202,7 @@ An implicit temporary can hide current device values and leave a registration af
 Check `copies` for `tested` or `untested` calls. An audit finding with `unless` applies when its test fails.
 
 1. For a whole array, FTC tests `is_contiguous` where needed. A contiguous pointer or target passes
-   through a `CONTIGUOUS` pointer. Eligible dummies with `INTENT` get `TARGET`.
+   through a `CONTIGUOUS` pointer.
 2. Otherwise FTC can refresh the array, pack into an allocatable temporary, call the Routine,
    refresh and copy back the result, then unregister the temporary before deallocation.
    A pointer's original target remains available for Copy-back.
@@ -264,7 +279,7 @@ Forced device placement rejects Entries that would leave a region on the host.
 | [`export_resident_entries`](../compiler/scopes/resident_entries.py) | Record source spans and bindings |
 | [`compile_resident_entry` or `compile_resident_entries`](../compiler/scopes/resident_compile.py) | Write `compiler-report.json` per Entry |
 | [`splice_resident_entries`](../compiler/scopes/resident_splice.py) | Insert calls and fallback blocks |
-| [`make_arrays_addressable`](../compiler/resident/storage.py) | Add `TARGET` where required |
+| [`make_arrays_addressable`](../compiler/resident/storage.py) | Add `TARGET` conservatively to a single source |
 
 External device code such as ELMM's solver shares the stream and domain.
 Use the [`resident_domain`](../compiler/runtime/resident_domain.f90) named `resident` in `fort_resident_application`.

@@ -137,6 +137,7 @@ from compiler.frontend.syntax import (
 from compiler.resident.associations import list_associate_names
 from compiler.resident.calls import find_reason_in_caller
 from compiler.resident.editing import (
+    OPENMP_ONLY_LINE,
     Code,
     Edit,
     compile_name_pattern,
@@ -193,10 +194,6 @@ _SPLIT = re.compile(r"\S&[ \t]*\n(?:[ \t]*\n)*[ \t]*&\S|%[ \t]*&")
 # The start of a line of a directive of OpenACC, or of what a
 # serialized OpenMP directive leaves: ``!$fort`` of ``!$fort private(t)``.
 _DIRECTIVE = re.compile(r"(?i)\s*!\$(?:acc|fort)\b")
-
-# The start of a line that only OpenMP compiles: ``!$`` of ``!$ n = 1``, and
-# of a line that continues one, as ``!$& + 1`` does.
-OPENMP_ONLY_LINE = re.compile(r"\s*!\$(?:\s|&|$)")
 
 # The start of a line of either kind, which a compiler may read as more than a
 # comment.

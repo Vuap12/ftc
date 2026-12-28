@@ -151,6 +151,10 @@ _KINDS = {
 }
 
 
+# Domain functions that accept an array as their first argument.
+ARRAY_BINDINGS = frozenset({"bind", *(kind.bind for kind in _KINDS.values())})
+
+
 def _read_identity(path: Path) -> dict[str, str]:
     """
     Read what identifies a file: its resolved path and the hash of its bytes.

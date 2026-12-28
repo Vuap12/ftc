@@ -18,6 +18,7 @@ from compiler.frontend.syntax import (
     find_part,
     kind_of,
     list_children,
+    list_parts,
     read_generic_binding,
     read_specific_binding,
 )
@@ -177,7 +178,7 @@ class SourceTypes:
             if each.derived.parent is None:
                 continue
 
-            each.parent = self._find_type(each.derived.parent, each.lookup)
+            each.parent = self.find_type(each.derived.parent, each.lookup)
 
             # A module that no source holds may bring any type of the sources,
             # so an unknown parent may be each of them.
@@ -187,7 +188,7 @@ class SourceTypes:
     def __iter__(self) -> Iterator[SourceType]:
         return iter(self._types.values())
 
-    def _find_type(self, name: str, lookup: VisibleNames) -> SourceType | None:
+    def find_type(self, name: str, lookup: VisibleNames) -> SourceType | None:
         """
         Find the type that a name means to a scope.
 
@@ -208,6 +209,23 @@ class SourceTypes:
             None if derived is None else self._types.get(id(derived.definition))
         )
 
+    def read_definition(
+        self, definition: Base, lookup: VisibleNames
+    ) -> SourceType:
+        """Reuse the indexed type or read a definition local to an interface."""
+        return self._types.get(id(definition)) or _read_source_type(
+            definition, lookup
+        )
+
+    def may_extend(self, definition: Base, parent: Base) -> bool:
+        """Keep a CLASS candidate if the actual type has an unknown ancestor."""
+        found = self._types.get(id(definition))
+        if found is None:
+            return True
+        return found.extends_unknown() or any(
+            each.derived.definition is parent for each in found.list_chain()
+        )
+
     def read_object_type(
         self, type_spec: str, lookup: VisibleNames
     ) -> ObjectType | None:
@@ -222,12 +240,22 @@ class SourceTypes:
         if named is None:
             return None
 
-        found = self._find_type(named[1], lookup)
+        found = self.find_type(named[1], lookup)
         return (
             None
             if found is None
             else ObjectType(found, polymorphic=written.startswith("class("))
         )
+
+    def follow_components(
+        self, found: ObjectType | None, components: Sequence[str]
+    ) -> ObjectType | None:
+        """Find the type selected by a path of component names."""
+        for component in components:
+            if found is None:
+                return None
+            found = self.select_component(found, component)
+        return found
 
     def select_component(
         self, object_type: ObjectType, name: str
@@ -237,11 +265,9 @@ class SourceTypes:
         ``frame`` in ``self%frame`` is of ``type(frame)``.
         """
         for owner in object_type.type.list_chain():
-            component = owner.derived.components.get(name)
+            component = owner.derived.find_component(name)
             if component is not None:
                 return self.read_object_type(component.dtype, owner.lookup)
-            if name == owner.derived.parent and owner.parent is not None:
-                return ObjectType(owner.parent, polymorphic=False)
         return None
 
 
@@ -250,9 +276,8 @@ def read_source_types(lookups: Sequence[VisibleNames]) -> SourceTypes:
     return SourceTypes(
         _read_source_type(definition, lookup)
         for lookup in lookups
-        for definition in walk(
-            find_part(lookup.list_scopes()[0], "Specification_Part")
-        )
+        for part in list_parts(lookup.innermost, "Specification_Part")
+        for definition in walk(part)
         if kind_of(definition) == "Derived_Type_Def"
     )
 

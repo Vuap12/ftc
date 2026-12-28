@@ -879,6 +879,26 @@ def test_component_named_like_assumed_rank_dummy_still_gets_entry(tmp_path):
     assert prepared["selection"]["entries"] == 1
 
 
+def test_separate_attributes_after_statement_function():
+    tree = parse_fortran(
+        dedent("""\
+        subroutine fill(a, b)
+        real :: a(:), b
+        real twice, z
+        twice(z) = 2*z
+        contiguous :: a
+        dimension b(..)
+        end subroutine
+        """)
+    )
+    (routine,) = list_routines(tree, map_units([tree]))
+    declared = read_declarations(routine.node)
+    assert declared["a"].attributes == "contiguous"
+    assert declared["a"].rank == 1
+    assert declared["b"].attributes == ""
+    assert declared["b"].rank is None
+
+
 def test_separate_module_body_inherits_contiguity_per_dummy():
     tree = parse_fortran(
         dedent("""\

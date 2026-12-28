@@ -138,7 +138,8 @@ def pair_actuals(
 
         if problem is not None:
             dummy = None
-        elif dummy is not None:
+        elif dummy is not None and dummy != "*":
+            # Alternate returns occupy positions but have no unique name.
             seen.add(dummy)
         yield Actual(get_actual_value(actual), dummy)
 

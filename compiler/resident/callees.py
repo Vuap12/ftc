@@ -14,25 +14,36 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from fparser.two.Fortran2003 import Data_Ref
-from fparser.two.utils import Base, walk
+from fparser.two.Fortran2003 import Data_Ref, Expr, Intrinsic_Type_Spec
+from fparser.two.utils import Base, NoMatchError, walk
 
 from compiler.frontend.arguments import (
     Actual,
     AssignmentReceiver,
     list_explicit_dummies,
+    map_actual_arguments,
     pair_actuals,
+)
+from compiler.frontend.kinds import (
+    KindScope,
+    find_imported_kind,
+    is_double_literal,
 )
 from compiler.frontend.openmp import list_directives
 from compiler.frontend.resolver import (
     Declared,
     Resolver,
+    list_specification_statements,
 )
 from compiler.frontend.syntax import (
     INTRINSIC_FUNCTIONS,
+    HeaderBinding,
     declares_routine_pointers,
+    find_character_length,
+    find_entity_length,
     find_header,
     find_part,
     find_result_type_spec,
@@ -58,25 +69,32 @@ from compiler.frontend.syntax import (
     is_separate_module_procedure,
     kind_of,
     list_actual_arguments,
+    list_attributes,
     list_children,
     list_constructor_values,
     list_declared_names,
     list_entity_names,
     list_operands,
+    list_parts,
+    list_prefix_specs,
     list_procedure_statement_names,
     list_reference_parts,
     list_written_in,
     parse_alone,
     read_base_name,
     read_binding_label,
-    read_label,
+    read_character_literal,
+    read_constant_definitions,
+    read_intrinsic_selector,
     require_part,
     unwrap_parentheses,
     walk_ancestors,
     walk_nodes,
 )
 from compiler.frontend.uses import read_use_statement
+from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.intrinsics import INTRINSICS
+from compiler.ir.kinds import CHARACTER_KIND, DEFAULT_KIND, DOUBLE_KIND
 from compiler.resident.associations import (
     BOUND_INTRINSICS,
     ELEMENTAL_INTRINSICS,
@@ -84,19 +102,24 @@ from compiler.resident.associations import (
     Scopes,
     calls_function,
     find_dim_argument,
+    is_implied_do_index,
 )
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
     DERIVED_TYPE,
     Entity,
     Modules,
+    Named,
     Names,
     Redefinitions,
+    ScopedName,
     Variable,
     VisibleNames,
     declaration_keeps_value,
+    list_kind_names,
     list_path_parts,
     list_subscripts,
+    read_derived_type_name,
     read_generic_specs,
     read_path,
 )
@@ -104,13 +127,16 @@ from compiler.resident.openmp_directives import read_directive
 from compiler.resident.routines import (
     Declaration,
     collapse_blanks,
+    find_entity_initializer,
     is_unit,
     list_dummy_names,
     list_interface_bodies,
     list_names_in,
+    list_type_declarations,
     list_unit_chain,
     normalize,
     read_declarations,
+    read_entity_name,
     read_header,
     read_routine_name,
     read_unit_name,
@@ -121,6 +147,7 @@ from compiler.resident.source_types import (
     TypeBinding,
     read_source_types,
 )
+from compiler.resident.storage import find_implicit_types
 
 if TYPE_CHECKING:
     from compiler.frontend.call_bindings import OriginalActualType
@@ -222,13 +249,12 @@ _CATEGORIES = (
     (re.compile(r"character(?![a-z0-9_])(?!.*kind)"), _Category.CHARACTER),
 )
 
-# The category of each kind of literal constant.
-_LITERAL_CATEGORIES = {
-    "Int_Literal_Constant": _Category.NUMERIC,
-    "Real_Literal_Constant": _Category.NUMERIC,
-    "Complex_Literal_Constant": _Category.COMPLEX,
-    "Logical_Literal_Constant": _Category.LOGICAL,
-    "Char_Literal_Constant": _Category.CHARACTER,
+_LITERAL_TYPES = {
+    "Int_Literal_Constant": "integer",
+    "Real_Literal_Constant": "real",
+    "Complex_Literal_Constant": "complex",
+    "Logical_Literal_Constant": "logical",
+    "Char_Literal_Constant": "character",
 }
 
 # Reductions whose result is a scalar where only their mask is given, no DIM:
@@ -327,6 +353,17 @@ _MERGE_SOURCES = tuple(
 # TRANSFER uses MOLD for the result type and optionally SIZE for its extent.
 _TRANSFER_KEYWORDS = ("source", "mold", "size")
 
+# Array transformations preserve the type and kind of this argument.
+_TRANSFORM_SOURCES = {
+    "cshift": "array",
+    "eoshift": "array",
+    "pack": "array",
+    "reshape": "source",
+    "spread": "source",
+    "transpose": "matrix",
+    "unpack": "vector",
+}
+
 # Location functions return one index per dimension when DIM is absent.
 _LOCATIONS = frozenset({"findloc", "minloc", "maxloc"})
 
@@ -344,6 +381,14 @@ _SCALAR_RESULTS = {
     "same_type_as": _Category.LOGICAL,
     "size": _Category.NUMERIC,
     "storage_size": _Category.NUMERIC,
+}
+
+# Scalar inquiries and reductions with an optional KIND argument.
+_INQUIRY_ARGUMENTS = {
+    "count": ("mask", "dim", "kind"),
+    "len": ("string", "kind"),
+    "size": INTRINSICS["size"].keywords,
+    "storage_size": ("a", "kind"),
 }
 
 # The intrinsic operators, in lower case, by the operands they take.
@@ -608,7 +653,13 @@ def pair_call_arguments(
         )
         return
     mapped = dict(zip(target.interface_dummies, dummies, strict=False))
-    written = [key for key, name in mapped.items() if name != target.passed]
+
+    # Every alternate return occupies a position, even though all map to *.
+    written = [
+        key
+        for key in target.interface_dummies
+        if mapped.get(key) != target.passed
+    ]
     for value, name in pair_actuals(written, actuals):
         yield Actual(value, mapped.get(name) if name else None)
 
@@ -691,7 +742,7 @@ def may_mean_intrinsic(
 def _list_interface_scopes(node: Base, name: str) -> Iterator[Base]:
     """Look in the interface body, then in its hosts where IMPORT allows."""
     yield node
-    for statement in _list_specification_statements(node):
+    for statement in list_specification_statements(node):
         if kind_of(statement) != "Import_Stmt":
             continue
         names = list_names_in(statement)
@@ -735,7 +786,14 @@ class MissingBody(NamedTuple):
     """A visible interface whose implementation the sources do not show."""
 
     reason: str
-    dummies: Sequence[str]
+    interface: Base
+    passed: str | None = None
+
+    def list_written_dummies(self) -> list[str]:
+        """List arguments the caller can supply by name or position."""
+        return list_explicit_dummies(
+            list_dummy_names(self.interface), self.passed
+        )
 
 
 class Callees(NamedTuple):
@@ -834,7 +892,7 @@ class SourceRoutines(NamedTuple):
     # change by their names.
     bound_variables: frozenset[Variable] = frozenset()
 
-    # Those whose binding labels a literal gives, by their labels:
+    # Those whose binding labels the sources give, by their labels:
     # ``{"step": ("config::step",)}`` for ``subroutine step() bind(c)``.
     labels: Mapping[str, tuple[str, ...]] = {}
 
@@ -904,6 +962,7 @@ def read_source_routines(
     units: Mapping[str, Base],
     routines: Sequence[Scopes],
     modules: Modules,
+    lookups: Sequence[VisibleNames],
     outside_code: Iterable[str] = (),
 ) -> SourceRoutines:
     """
@@ -963,25 +1022,31 @@ def read_source_routines(
     )
     return _read_derived_types(
         known,
-        [
-            *(
-                Names.look_in_unit(chain, modules)
-                for unit in units.values()
-                if (chain := list_unit_chain(unit, units)) is not None
-            ),
-            *(scopes.names for scopes in routines),
-            *(
-                scopes.names.look_at(part)
-                for scopes in routines
-                for block in walk(
-                    find_part(scopes.routine.node, "Execution_Part")
-                )
-                if kind_of(block) == "Block_Construct"
-                if (part := find_part(block, "Specification_Part")) is not None
-            ),
-        ],
+        lookups,
         "class(*)" in "".join(normalize(text) for text in texts),
     )
+
+
+def list_scope_lookups(
+    units: Mapping[str, Base], routines: Sequence[Scopes], modules: Modules
+) -> list[VisibleNames]:
+    """Look up names in units, routine bodies and BLOCK specifications."""
+    return [
+        *(
+            Names.look_in_unit(chain, modules)
+            for unit in units.values()
+            if (chain := list_unit_chain(unit, units)) is not None
+        ),
+        *(scopes.names for scopes in routines),
+        *(
+            scopes.names.look_at(part)
+            for scopes in routines
+            for execution in list_parts(scopes.routine.node, "Execution_Part")
+            for block in walk(execution)
+            if kind_of(block) == "Block_Construct"
+            if (part := find_part(block, "Specification_Part")) is not None
+        ),
+    ]
 
 
 def _bind_operation(
@@ -990,14 +1055,16 @@ def _bind_operation(
     """Pass the operands of an operation by position, even for PASS."""
     return callees._replace(
         routines=tuple(
-            Callee(
-                callee.routine,
+            callee._replace(
+                passed=None,
                 assignment=AssignmentReceiver(assignment_owner, callee.passed)
                 if assignment_owner is not None and callee.passed is not None
                 else None,
             )
             for callee in callees.routines
-        )
+        ),
+        outside=tuple(code._replace(passed=None) for code in callees.outside),
+        missing=tuple(body._replace(passed=None) for body in callees.missing),
     )
 
 
@@ -1053,7 +1120,7 @@ def _read_derived_types(
                     if not binding.deferred
                 )
                 scope = (
-                    id(each.lookup.list_scopes()[0])
+                    id(each.lookup.innermost)
                     if name in each.private_generics
                     else None
                 )
@@ -1064,9 +1131,9 @@ def _read_derived_types(
                 )
 
     for lookup in lookups:
-        owner = lookup.list_scopes()[0]
-        part = find_part(owner, "Specification_Part")
-        for item in walk(part) if part is not None else ():
+        owner = lookup.innermost
+        parts = list_parts(owner, "Specification_Part")
+        for item in walk(list(parts)):
             kind = kind_of(item)
             if kind == "Final_Binding":
                 finalizes = True
@@ -1137,7 +1204,7 @@ def _list_bound_variables(unit: Base) -> Iterator[Variable]:
     for variable, declared in read_declarations(unit).items():
         if "bind(" in normalize(declared.attributes):
             yield Variable(name, variable)
-    for statement in _list_specification_statements(unit):
+    for statement in list_specification_statements(unit):
         if kind_of(statement) == "Bind_Stmt":
             for variable in list_entity_names(statement):
                 if not variable.startswith("/"):
@@ -1158,20 +1225,222 @@ def _has_pointer_result(names: Names) -> bool:
     )
 
 
+def resolve_c_binding(
+    binding: HeaderBinding,
+    name: str,
+    lookup: VisibleNames,
+    routines: SourceRoutines,
+) -> tuple[str, ...] | None:
+    """Return local definitions, () for outside code or None when unknown."""
+    if not routines.bound_to_c:
+        return ()
+    label = _read_source_label(binding, name, lookup)
+    if label is None:
+        return None
+    if not label:
+        # NAME='' has no C label.
+        # Only an external of the same Fortran name can implement it.
+        external = qualify_external(name)
+        return (external,) if external in routines.dummy_names else ()
+    if label in routines.labels:
+        return routines.labels[label]
+    if len(routines.bound_to_c) != sum(map(len, routines.labels.values())):
+        return None
+    return ()
+
+
+def _evaluate_selector(text: str, lookup: VisibleNames | None) -> int | None:
+    """Evaluate an integer expression in its declaring scope."""
+    if text.isdigit():
+        return int(text)
+    if lookup is None:
+        return None
+
+    location = SourceLocation(FileLine(lookup.qualified), ())
+    try:
+        expression = parse_alone(Expr, text)
+        kinds = KindScope(integer_literal=True)
+        for name in set(list_kind_names(expression)):
+            origin = find_imported_kind(
+                lookup.find_origins(name), integer_literal=True
+            )
+            if isinstance(origin, int):
+                kinds.values[name] = origin
+            elif isinstance(origin, Declared):
+                owner = lookup.modules.resolver.find_declaring_node(origin)
+                declaring = KindScope(
+                    list(list_specification_statements(owner)),
+                    integer_literal=True,
+                )
+                kinds.values[name] = declaring.evaluate_constant(
+                    origin.name, location
+                )
+            else:
+                return None
+        return kinds.evaluate_constant(expression, location)
+    except (CompilationError, NoMatchError):
+        return None
+
+
+class _CharacterValue(NamedTuple):
+    initializer: Base
+    length: str
+
+
+def _find_label_value(owner: Base, name: str) -> _CharacterValue | None:
+    """Read a character named constant and its declared length."""
+    for declaration in list_type_declarations(owner):
+        for entity in declaration.entities:
+            if read_entity_name(entity) != name:
+                continue
+            length = find_entity_length(entity)
+            if length is None:
+                spec = require_part(
+                    declaration.statement, "Intrinsic_Type_Spec"
+                )
+                selector = find_character_length(spec)
+                declared = "1" if selector is None else str(selector)
+            else:
+                declared = str(length)
+            initial = find_entity_initializer(entity)
+            if initial is None:
+                for statement in list_specification_statements(owner):
+                    if kind_of(statement) == "Parameter_Stmt":
+                        initial = read_constant_definitions(statement).get(name)
+                        if initial is not None:
+                            break
+            if initial is not None:
+                return _CharacterValue(initial, declared)
+    return None
+
+
+# Avoid materializing huge CHARACTER objects while evaluating a label.
+_MAX_LABEL_LENGTH = 65536
+
+
+def _read_source_label(
+    binding: HeaderBinding, name: str, lookup: VisibleNames
+) -> str | None:
+    """Read a C label including named constants and concatenations."""
+
+    constants: dict[ScopedName, str | None] = {}
+
+    def evaluate(value: Base, visible: VisibleNames) -> str | None:
+        value = unwrap_parentheses(value)
+        if kind_of(value) == "Name":
+            origin = visible.find_meaning(str(value).lower())
+            if not isinstance(origin, Declared):
+                return None
+            declared = visible.enter_declaring(origin)
+            owner = declared.innermost
+            key = ScopedName(id(owner), origin.name)
+            if key not in constants:
+                # A cycle leaves the name unknown while it is evaluated.
+                constants[key] = None
+                initial = _find_label_value(owner, origin.name)
+                if initial is not None:
+                    text = evaluate(initial.initializer, declared)
+                    if text is not None and initial.length != "*":
+                        length = _evaluate_selector(initial.length, declared)
+                        if length is None or length > _MAX_LABEL_LENGTH:
+                            return None
+                        text = text[: max(0, length)].ljust(length)
+                    constants[key] = text
+            return constants[key]
+        if kind_of(value) == "Intrinsic_Function_Reference":
+            function = get_reference_name(value)
+            actuals = list_actual_arguments(value)
+            if function in {"achar", "char"}:
+                arguments = map_actual_arguments(("i", "kind"), actuals)
+                if not arguments or "i" not in arguments:
+                    return None
+                code = _evaluate_selector(str(arguments["i"]), visible)
+
+                # The supported compilers use ASCII for C label characters.
+                return (
+                    chr(code) if code is not None and 0 <= code < 128 else None
+                )
+            arguments = map_actual_arguments(("string", "ncopies"), actuals)
+            if not arguments or "string" not in arguments:
+                return None
+            text = evaluate(arguments["string"], visible)
+            if text is None:
+                return None
+            if function == "trim":
+                return text.rstrip(" ")
+            if function == "adjustl":
+                return text.lstrip(" ").ljust(len(text))
+            if function == "adjustr":
+                return text.rstrip(" ").rjust(len(text))
+            if function == "repeat" and "ncopies" in arguments:
+                count = _evaluate_selector(str(arguments["ncopies"]), visible)
+                if (
+                    count is not None
+                    and 0 <= count <= _MAX_LABEL_LENGTH
+                    and len(text) * count <= _MAX_LABEL_LENGTH
+                ):
+                    return text * count
+            return None
+        if kind_of(value) == "Level_3_Expr" and get_operator(value) == "//":
+            parts = []
+            for part in list_operands(value):
+                text = evaluate(part, visible)
+                if text is None:
+                    return None
+                parts.append(text)
+            if sum(map(len, parts)) > _MAX_LABEL_LENGTH:
+                return None
+            return "".join(parts)
+        return read_character_literal(value)
+
+    return read_binding_label(
+        binding, name, lambda value: evaluate(value, lookup)
+    )
+
+
 def _collect_labels(
     routines: Sequence[Scopes],
 ) -> dict[str, tuple[str, ...]]:
     """
-    Collect the routines with BIND(C) whose binding labels a literal gives,
+    Collect the routines with BIND(C) whose binding labels the sources give,
     by their labels.
     """
     labels: dict[str, tuple[str, ...]] = {}
     for scopes in routines:
         routine = scopes.routine
-        label = read_label(read_header(routine.node))
+        header = read_header(routine.node)
+        binding = get_header_binding(header) if is_header(header) else None
+        if binding is None:
+            continue
+
+        # Names in the header precede declarations in the body.
+        lookup = (
+            scopes.names.enter(routine.hosts[0])
+            if routine.hosts
+            else scopes.names
+        )
+        label = _read_source_label(binding, get_routine_name(header), lookup)
         if label is not None:
             labels[label] = (*labels.get(label, ()), routine.qualified)
     return labels
+
+
+def find_passed_dummy(
+    attributes: Sequence[str], dummies: Sequence[str]
+) -> str | None:
+    """Find the dummy supplied by a receiver, or None for NOPASS."""
+    if "nopass" in attributes:
+        return None
+    named = next(
+        (
+            attribute.removeprefix("pass(").removesuffix(")")
+            for attribute in attributes
+            if attribute.startswith("pass(")
+        ),
+        None,
+    )
+
+    return named or next(iter(dummies), None)
 
 
 def _bind(
@@ -1184,22 +1453,10 @@ def _bind(
     if "nopass" in attributes:
         return callees
 
-    named = next(
-        (
-            attribute.removeprefix("pass(").removesuffix(")")
-            for attribute in attributes
-            if attribute.startswith("pass(")
-        ),
-        None,
-    )
-
-    def find_passed(dummies: Sequence[str]) -> str | None:
-        return named or next(iter(dummies), None)
-
     def bind_object(callee: Callee) -> Callee:
         dummies = routines.dummy_names[callee.routine]
         written = callee.interface_dummies or dummies
-        passed = find_passed(written)
+        passed = find_passed_dummy(attributes, written)
         if passed is not None and callee.interface_dummies is not None:
             passed = dict(zip(written, dummies, strict=False)).get(passed)
         return callee._replace(passed=passed)
@@ -1207,15 +1464,19 @@ def _bind(
     return callees._replace(
         routines=tuple(bind_object(callee) for callee in callees.routines),
         outside=tuple(
-            code._replace(passed=find_passed(list_dummy_names(code.interface)))
+            code._replace(
+                passed=find_passed_dummy(
+                    attributes, list_dummy_names(code.interface)
+                )
+            )
             if code.interface is not None
             else code
             for code in callees.outside
         ),
         missing=tuple(
             body._replace(
-                dummies=list_explicit_dummies(
-                    body.dummies, find_passed(body.dummies)
+                passed=find_passed_dummy(
+                    attributes, list_dummy_names(body.interface)
                 )
             )
             for body in callees.missing
@@ -1256,6 +1517,36 @@ class Call(NamedTuple):
 
     # For copy protection the exporter needs each operation's own operands.
     operation: Base | None = None
+
+
+class MatchedCall(NamedTuple):
+    """One routine that accepts the argument positions and keywords."""
+
+    callee: Callee
+    arguments: dict[str, Base]
+
+
+def match_arguments(
+    call: Call, dummies: Sequence[str], callee: Callee
+) -> dict[str, Base] | None:
+    """Match a call to one interface by position, keyword and receiver."""
+    associated: dict[str, Base] = {}
+    for value, name in pair_call_arguments(dummies, call.actuals, callee):
+        if name is None:
+            return None
+        associated[name] = value
+    if callee.passed is not None and call.receiver is not None:
+        associated[callee.passed] = call.receiver
+    return associated
+
+
+def match_calls(call: Call, routines: SourceRoutines) -> Iterator[MatchedCall]:
+    """Pair a call's arguments with each routine they can name."""
+    for callee in call.callees.routines:
+        dummies = routines.dummy_names[callee.routine]
+        arguments = match_arguments(call, dummies, callee)
+        if arguments is not None:
+            yield MatchedCall(callee, arguments)
 
 
 def list_calls(
@@ -1439,7 +1730,8 @@ def resolve_end(scopes: Scopes, routines: SourceRoutines) -> Call:
     routine = scopes.routine
     blocks = [
         block
-        for block in walk(find_part(routine.node, "Execution_Part"))
+        for execution in list_parts(routine.node, "Execution_Part")
+        for block in walk(execution)
         if kind_of(block) == "Block_Construct"
     ]
 
@@ -1476,7 +1768,7 @@ def _may_have_implicit_objects(chain: Iterable[Base]) -> bool:
         kind_of(statement) == "Implicit_Stmt"
         and _IMPLICIT_DERIVED.search(normalize(statement))
         for node in chain
-        for statement in walk(_list_specification_statements(node))
+        for statement in list_specification_statements(node)
     )
 
 
@@ -1606,12 +1898,14 @@ def list_lifetime_and_io_sites(
 ) -> Iterator[Base]:
     """Yield potential finalization and defined I/O sites for Lent storage."""
     routine = scopes.routine
-    part = find_part(routine.node, "Execution_Part")
-    blocks = (node for node in walk(part) if kind_of(node) == "Block_Construct")
+    parts = list(list_parts(routine.node, "Execution_Part"))
+    blocks = (
+        node for node in walk(parts) if kind_of(node) == "Block_Construct"
+    )
     visible = read_redefinitions(scopes, blocks, routines)
     if visible.finalizes:
         yield read_header(routine.node)
-    for node in walk(part):
+    for node in walk(parts):
         if (visible.finalizes and getattr(node, "item", None) is not None) or (
             routines.defines_io and kind_of(node) in TRANSFERRING
         ):
@@ -1830,6 +2124,13 @@ def _read_operation_type(
         _read_operand_type(operand, at, scopes)
         for operand in list_operands(operation)
     ]
+    return _combine_operand_types(operation, operands)
+
+
+def _combine_operand_types(
+    operation: Base, operands: Sequence[_OperandType | None]
+) -> _OperandType | None:
+    """Apply the intrinsic operator rules once its operands are known."""
     if None in operands:
         return None
 
@@ -1889,6 +2190,10 @@ class OperandRank(NamedTuple):
     def is_scalar(self) -> bool:
         return self.exact and self.minimum == 0
 
+    def read_exact(self) -> int | None:
+        """Return the rank only if every dimension is known."""
+        return self.minimum if self.exact else None
+
 
 _UNKNOWN_RANK = OperandRank(0, exact=False)
 
@@ -1912,6 +2217,23 @@ def _infer_subscript_rank(
     return OperandRank(count, exact)
 
 
+def _list_type_sources(name: str, actuals: Sequence[Base]) -> Iterator[Base]:
+    """List the arguments that determine an intrinsic result's type."""
+    if name == "merge":
+        keywords = INTRINSICS[name].keywords
+        sources = _MERGE_SOURCES
+    elif name == "transfer":
+        keywords = _TRANSFER_KEYWORDS
+        sources = ("mold",)
+    elif name == "dot_product":
+        keywords = sources = ("vector_a", "vector_b")
+    else:
+        keywords = sources = (_TRANSFORM_SOURCES[name],)
+    for value, key in pair_actuals(keywords, actuals):
+        if key in sources:
+            yield value
+
+
 def _find_rank_argument(
     actuals: Sequence[Base], dummies: Sequence[str], wanted: str
 ) -> Base | None:
@@ -1926,11 +2248,18 @@ def _find_rank_argument(
     )
 
 
+def _skip_source_lookup(value: Base) -> None:
+    """Before export, resolved function results are unavailable."""
+    return None
+
+
 class OperandRanks(NamedTuple):
-    """Infer ranks of assignment operands with the current source bindings."""
+    """Infer operand ranks with the current source bindings."""
 
     scopes: Scopes
-    find_source_type: Callable[[Base], OriginalActualType | None]
+    find_source_type: Callable[[Base], OriginalActualType | None] = (
+        _skip_source_lookup
+    )
 
     def infer_elemental_rank(self, arguments: Iterable[Base]) -> OperandRank:
         """All nonscalar operands of an elemental operation conform."""
@@ -1985,22 +2314,12 @@ class OperandRanks(NamedTuple):
         if name in _LOGICAL_ELEMENTALS:
             return _Category.LOGICAL
         if name in {"merge", "transfer", "dot_product"}:
-            if name == "merge":
-                keywords = INTRINSICS[name].keywords
-                sources = _MERGE_SOURCES
-            elif name == "transfer":
-                keywords = _TRANSFER_KEYWORDS
-                sources = ("mold",)
-            else:
-                keywords = ("vector_a", "vector_b")
-                sources = keywords
-            for value, key in pair_actuals(keywords, actuals):
-                if key in sources:
-                    category = self._find_reduction_argument_category(
-                        unwrap_parentheses(value)
-                    )
-                    if category is not None:
-                        return category
+            for value in _list_type_sources(name, actuals):
+                category = self._find_reduction_argument_category(
+                    unwrap_parentheses(value)
+                )
+                if category is not None:
+                    return category
             return None
         if (
             name in _SCALAR_REDUCTIONS
@@ -2093,10 +2412,11 @@ class OperandRanks(NamedTuple):
     def infer_rank(self, argument: Base) -> OperandRank:
         """Infer the rank, or a lower bound when some axes are unknown."""
         argument = unwrap_parentheses(argument)
-        typed = _read_operand_type(argument, argument, self.scopes)
-        if typed is not None:
-            return OperandRank(typed.rank)
         kind = kind_of(argument)
+        if kind != "Intrinsic_Function_Reference":
+            typed = _read_operand_type(argument, argument, self.scopes)
+            if typed is not None:
+                return OperandRank(typed.rank)
         if kind == "Array_Constructor":
             return OperandRank(1)
         if self._has_intrinsic_operator(argument):
@@ -2110,6 +2430,8 @@ class OperandRanks(NamedTuple):
             return self._infer_selection_rank(argument)
 
         name = get_reference_name(argument)
+        if name in _SCALAR_RESULTS or name == "dot_product":
+            return OperandRank(0)
         actuals = list_actual_arguments(argument)
         if name in BOUND_INTRINSICS:
             return OperandRank(int(find_dim_argument(actuals) is None))
@@ -2182,7 +2504,7 @@ class OperandRanks(NamedTuple):
         if kind_of(value) != "Intrinsic_Function_Reference":
             return False
 
-        name = str(get_designator(value)).lower()
+        name = get_reference_name(value)
         if name not in INTRINSIC_FUNCTIONS or not means_intrinsic(
             name, value, self.scopes
         ):
@@ -2219,53 +2541,92 @@ def _read_operand_type(
     """
     operand = unwrap_parentheses(operand)
     kind = kind_of(operand)
+    if kind == "Name" and is_implied_do_index(operand):
+        return _OperandType(_Category.NUMERIC, 0)
     if kind in _INTRINSIC_OPERATIONS:
         return _read_operation_type(operand, at, scopes)
     if kind == "Intrinsic_Function_Reference":
-        return _read_intrinsic_result(operand, at, scopes)
-    if kind in _LITERAL_CATEGORIES:
+        result = _read_intrinsic_result(operand, at, scopes)
+        if result is None:
+            return None
+        rank = result.rank.read_exact()
+        return _OperandType(result.category, rank) if rank is not None else None
+    if base := _LITERAL_TYPES.get(kind):
         if kind == "Char_Literal_Constant" and get_literal_kind(operand):
             return None
-        return _OperandType(_LITERAL_CATEGORIES[kind], 0)
+        category = _categorize(base)
+        return _OperandType(category, 0) if category else None
 
+    reference = _read_reference_type(operand, at, scopes)
+    if reference is None or reference.rank is None:
+        return None
+    category = _categorize(reference.dtype)
+    return None if category is None else _OperandType(category, reference.rank)
+
+
+class _ReferenceType(NamedTuple):
+    dtype: str
+    rank: int | None
+    owner: VisibleNames
+
+
+def _read_reference_type(
+    operand: Base, at: Base, scopes: Scopes
+) -> _ReferenceType | None:
+    """Read the selected type and rank of a variable or part of it."""
+    kind = kind_of(operand)
     path = read_path(operand)
     if path is None or kind not in {"Name", "Part_Ref", "Data_Ref"}:
         return None
 
     found = _find_declaration(path[0], at, scopes)
+    guard = None
     if found is None:
-        return None
+        guard = scopes.find_rank_guard(path[0], at)
+        if guard is None:
+            return None
+        selector = guard.selector
+        found = _find_declaration(str(selector).lower(), selector, scopes)
+        if found is None:
+            return None
 
     declared = found.declaration
-    rank = _read_rank(declared)
-    if kind == "Part_Ref":
-        rank = _read_selected_rank(operand, rank, at, scopes)
-    elif kind == "Data_Ref":
-        *parents, last = list_path_parts(operand)
-        if any(kind_of(part) != "Name" for part in parents):
-            return None
-        for place in range(2, len(path) + 1):
-            component = scopes.find_selected_declaration(path[:place], at)
-            if component is None or rank is None:
+    lookup = scopes.names.look_at(at)
+    owner = lookup.enter_declaration(found.origin)
+    rank: int | None = 0
+    for place, part in enumerate(list_path_parts(operand)):
+        if place:
+            component = owner.select_component(declared.dtype, path[place])
+            if component is None:
                 return None
-            declared = component
-            component_rank = _read_rank(component)
-            if place == len(path) and kind_of(last) == "Part_Ref":
-                component_rank = _read_selected_rank(
-                    last, component_rank, at, scopes
+            declared = component.declaration
+            owner = component.owner
+        axes = _read_rank(declared)
+        if not place and guard is not None:
+            # RANK (*) selects an assumed-size vector.
+            if guard.expression == "*":
+                axes = 1
+            elif guard.expression is not None:
+                axes = _evaluate_selector(
+                    guard.expression, scopes.names.look_at(guard.selector)
                 )
-            if component_rank is None:
+        if kind_of(part) == "Part_Ref":
+            if not axes:
                 return None
-            rank += component_rank
-    category = _categorize(declared.dtype)
-    if category is None or rank is None:
-        return None
-    return _OperandType(category, rank)
+            axes = _read_selected_rank(part, axes, scopes)
+        # A subscript can select a scalar or a vector of the same element type.
+        rank = None if rank is None or axes is None else rank + axes
+    return _ReferenceType(declared.dtype, rank, owner)
+
+
+class _IntrinsicResult(NamedTuple):
+    category: _Category
+    rank: OperandRank
 
 
 def _read_intrinsic_result(
     reference: Base, at: Base, scopes: Scopes
-) -> _OperandType | None:
+) -> _IntrinsicResult | None:
     """
     Read the type and rank of the result of a reference at ``at`` to an
     intrinsic function whose result has a fixed type: LOGICAL for
@@ -2274,16 +2635,15 @@ def _read_intrinsic_result(
     Returns None for another function, and where a scope of the sources, or
     a module that no source holds, may give the name another meaning.
     """
-    name = str(get_designator(reference)).lower()
-    category = _SCALAR_RESULTS.get(name)
-    if (
-        name in _REDUCED_RESULTS
-        and find_dim_argument(list_actual_arguments(reference)) is None
-    ):
-        category = _REDUCED_RESULTS[name]
+    name = get_reference_name(reference)
+    category = _SCALAR_RESULTS.get(name) or _REDUCED_RESULTS.get(name)
     if category is None or not means_intrinsic(name, at, scopes):
         return None
-    return _OperandType(category, 0)
+    if name in _SCALAR_RESULTS:
+        return _IntrinsicResult(category, OperandRank(0))
+    return _IntrinsicResult(
+        category, OperandRanks(scopes).infer_rank(reference)
+    )
 
 
 def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
@@ -2311,7 +2671,7 @@ def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
 
 
 def _read_selected_rank(
-    reference: Base, rank: int | None, at: Base, scopes: Scopes
+    reference: Base, rank: int, scopes: Scopes
 ) -> int | None:
     """
     Read the rank of what subscripts select of an array of ``rank``: 0 for
@@ -2321,19 +2681,16 @@ def _read_selected_rank(
     Returns None where the rank is not known, as for a function reference.
     """
     subscripts = get_argument_list(reference)
-    if not rank or subscripts is None:
+    if subscripts is None:
         return None
 
     parts = list_children(subscripts)
     if len(parts) != rank:
         return None
 
-    def infer_rank(part: Base) -> OperandRank:
-        found = _read_operand_type(part, at, scopes)
-        return OperandRank(found.rank) if found is not None else _UNKNOWN_RANK
-
-    selected = _infer_subscript_rank(parts, infer_rank)
-    return selected.minimum if selected.exact else None
+    ranks = OperandRanks(scopes)
+    selected = _infer_subscript_rank(parts, ranks.infer_rank)
+    return selected.read_exact()
 
 
 def _categorize(type_spec: str) -> _Category | None:
@@ -2364,8 +2721,455 @@ def _find_declaration(
         return None
 
     scope = scopes.names.modules.read_declaring(origin)
-    declared = scope.variables.get(origin.name)
+    declared = scope.find_type_and_shape(origin.name)
     return None if declared is None else _FoundDeclaration(origin, declared)
+
+
+class _IntrinsicType(NamedTuple):
+    base: str
+    kind: int | None
+
+
+class _TypeSelector(NamedTuple):
+    base: str
+    kind: int | str
+
+
+@lru_cache(maxsize=256)
+def _parse_type_selector(dtype: str) -> _TypeSelector | None:
+    """Cache only the written type, since kind names depend on scope."""
+    try:
+        spec = parse_alone(Intrinsic_Type_Spec, dtype)
+    except NoMatchError:
+        return None
+    base, selector = read_intrinsic_selector(spec)
+    if isinstance(selector, int):
+        return _TypeSelector(base, selector)
+
+    return _TypeSelector(base, str(selector))
+
+
+def _read_intrinsic_type(
+    dtype: str, lookup: VisibleNames | None
+) -> _IntrinsicType | None:
+    """Keep the intrinsic type even where its kind is unknown."""
+    written = _parse_type_selector(dtype)
+    if written is None:
+        return None
+    kind = written.kind
+    if isinstance(kind, str):
+        kind = _evaluate_selector(kind, lookup)
+    return _IntrinsicType(written.base, kind)
+
+
+class _ActualType(NamedTuple):
+    """An actual argument can have a known element type but unknown rank."""
+
+    rank: int | None
+    intrinsic: _IntrinsicType | None
+    derived: str | None = None
+    owner: VisibleNames | None = None
+
+
+def _read_arithmetic_type(operands: Sequence[_IntrinsicType]) -> _IntrinsicType:
+    """Promote real and complex operands independently of integer kinds."""
+    floating = [item for item in operands if item.base in {"real", "complex"}]
+    kinds = [item.kind for item in floating or operands]
+    base = operands[0].base
+    if floating:
+        base = (
+            "complex"
+            if any(item.base == "complex" for item in floating)
+            else "real"
+        )
+    if None in kinds:
+        return _IntrinsicType(base, None)
+    return _IntrinsicType(base, max(kind for kind in kinds if kind is not None))
+
+
+def _read_result_kind(
+    arguments: Mapping[str, Base], lookup: VisibleNames
+) -> int | None:
+    """Read an intrinsic function's optional KIND argument."""
+    if "kind" not in arguments:
+        return DEFAULT_KIND
+    return _evaluate_selector(str(arguments["kind"]), lookup)
+
+
+def _read_intrinsic_actual(
+    value: Base, at: Base, scopes: Scopes
+) -> _ActualType | None:
+    """Read an intrinsic result's element type and rank where known."""
+    name = get_reference_name(value)
+    result = _read_intrinsic_result(value, at, scopes)
+    if result is not None:
+        category, rank = result
+        base = "logical" if category == _Category.LOGICAL else "integer"
+        kind = DEFAULT_KIND
+        if _REDUCED_RESULTS.get(name) == _Category.LOGICAL:
+            mask = _find_rank_argument(
+                list_actual_arguments(value), ("mask",), "mask"
+            )
+            argument = (
+                _read_actual_type(mask, at, scopes)
+                if mask is not None
+                else None
+            )
+            kind = (
+                argument.intrinsic.kind
+                if argument and argument.intrinsic
+                else None
+            )
+        elif dummies := _INQUIRY_ARGUMENTS.get(name):
+            arguments = map_actual_arguments(
+                dummies, list_actual_arguments(value)
+            )
+            kind = (
+                _read_result_kind(arguments, scopes.names.look_at(at))
+                if arguments
+                else None
+            )
+        return _ActualType(rank.read_exact(), _IntrinsicType(base, kind))
+
+    if name in _TRANSFORM_SOURCES or name in {"merge", "transfer"}:
+        rank = OperandRanks(scopes).infer_rank(value)
+        for item in _list_type_sources(name, list_actual_arguments(value)):
+            actual = _read_actual_type(item, at, scopes)
+            if actual is not None and actual.intrinsic is not None:
+                return actual._replace(rank=rank.read_exact())
+        return None
+
+    if name in _LOGICAL_ELEMENTALS and name != "logical":
+        rank = OperandRanks(scopes).infer_rank(value)
+        return _ActualType(
+            rank.read_exact(),
+            _IntrinsicType("logical", DEFAULT_KIND),
+        )
+
+    if name in {"matmul", "dot_product"}:
+        # Products combine two numeric or two logical operands.
+        factors = []
+        for item in list_actual_arguments(value):
+            factor = _read_actual_type(get_actual_value(item), at, scopes)
+            if factor is None or factor.intrinsic is None:
+                return None
+            factors.append(factor.intrinsic)
+        if len(factors) != 2:
+            return None
+        rank = OperandRanks(scopes).infer_rank(value)
+        product = _read_arithmetic_type(factors)
+        # GNU Fortran returns default LOGICAL for a logical MATMUL.
+        # DOT_PRODUCT takes the kind of the logical operation instead.
+        if name == "matmul" and product.base == "logical":
+            product = _IntrinsicType("logical", DEFAULT_KIND)
+        return _ActualType(rank.read_exact(), product)
+
+    if name not in {"int", "real", "logical"}:
+        return None
+
+    dummies = ("l", "kind") if name == "logical" else INTRINSICS[name].keywords
+    source = dummies[0]
+    arguments = map_actual_arguments(dummies, list_actual_arguments(value))
+    if not arguments or source not in arguments:
+        return None
+    operand = _read_actual_type(arguments[source], at, scopes)
+    if operand is None:
+        return None
+
+    kind = _read_result_kind(arguments, scopes.names.look_at(at))
+    if name == "real" and "kind" not in arguments:
+        # REAL of a complex value preserves the kind of its real part.
+        if operand.intrinsic is None:
+            kind = None
+        elif operand.intrinsic.base == "complex":
+            kind = operand.intrinsic.kind
+    base = "integer" if name == "int" else name
+    return _ActualType(operand.rank, _IntrinsicType(base, kind))
+
+
+def _read_actual_type(
+    value: Base, at: Base, scopes: Scopes
+) -> _ActualType | None:
+    """Keep exact rank even when the argument type is unknown."""
+    value = unwrap_parentheses(value)
+    known = _read_known_type(value, at, scopes)
+    if known is not None:
+        return known
+    rank = OperandRanks(scopes).infer_rank(value).read_exact()
+    return _ActualType(rank, None) if rank is not None else None
+
+
+def _find_index_kind(value: Base, scopes: Scopes) -> int | None:
+    """Resolve an implicitly typed index where its IMPLICIT statement stands."""
+    lookup = scopes.names.look_at(value)
+    name = str(value).lower()
+    if lookup.find_meaning(name) is not None:
+        return None
+
+    implicit = find_implicit_types(lookup.innermost).get(name[0])
+    if implicit is None:
+        return None
+    owner = lookup.enter(implicit.scope) if implicit.scope is not None else None
+    declared = _read_intrinsic_type(implicit.dtype, owner)
+    if declared is None or declared.base != "integer":
+        return None
+    return declared.kind
+
+
+def _read_known_type(
+    value: Base, at: Base, scopes: Scopes
+) -> _ActualType | None:
+    """Read the type and rank of an actual argument where known."""
+    if kind_of(value) in {"Array_Constructor", "Ac_Implied_Do"}:
+        # Without a Type spec all elements have the same type and kind.
+        items = (
+            list_constructor_values(value)
+            if kind_of(value) == "Array_Constructor"
+            else list_children(require_part(value, "Ac_Value_List"))
+        )
+        for item in items:
+            if kind_of(item) == "Ac_Spec":
+                spec = find_part(item, "Intrinsic_Type_Spec")
+                if spec is None:
+                    return None
+                intrinsic = _read_intrinsic_type(
+                    str(spec), scopes.names.look_at(at)
+                )
+                return _ActualType(1, intrinsic)
+            element = _read_actual_type(item, at, scopes)
+            if element is not None and element.intrinsic is not None:
+                return element._replace(rank=1)
+        return None
+
+    if kind_of(value) in _INTRINSIC_OPERATIONS:
+        operands = []
+        known = []
+        unknown_rank = False
+        for part in list_operands(value):
+            arg = _read_actual_type(part, at, scopes)
+            if arg is None or arg.intrinsic is None:
+                return None
+            category = _categorize(arg.intrinsic.base)
+            if category is None or (
+                category == _Category.CHARACTER
+                and arg.intrinsic.kind != CHARACTER_KIND
+            ):
+                return None
+            # A unary operator or a scalar partner preserves an unknown rank.
+            # Two arrays might need a defined operator when ranks differ.
+            if arg.rank is None:
+                if unknown_rank:
+                    return None
+                unknown_rank = True
+            operands.append(_OperandType(category, arg.rank or 0))
+            known.append(arg.intrinsic)
+
+        result = _combine_operand_types(value, operands)
+        if result is None or (unknown_rank and result.rank):
+            return None
+        rank = None if unknown_rank else result.rank
+        operator = get_operator(value)
+        if operator in _ARITHMETIC:
+            return _ActualType(rank, _read_arithmetic_type(known))
+        if operator == "//":
+            return _ActualType(rank, known[0])
+        if result.category == _Category.LOGICAL:
+            kind = DEFAULT_KIND
+            if operator.lower() in _LOGICAL_OPERATORS:
+                kind = _read_arithmetic_type(known).kind
+            return _ActualType(rank, _IntrinsicType("logical", kind))
+        return None
+    if kind_of(value) in {"Intrinsic_Function_Reference", "Part_Ref"}:
+        name = get_reference_name(value)
+        if (
+            kind_of(value) == "Intrinsic_Function_Reference"
+            or name in _SCALAR_RESULTS
+        ) and means_intrinsic(name, at, scopes):
+            return _read_intrinsic_actual(value, at, scopes)
+
+    base = _LITERAL_TYPES.get(kind_of(value).removeprefix("Signed_"))
+    if base is None:
+        reference = _read_reference_type(value, at, scopes)
+        if (
+            reference is None
+            and kind_of(value) == "Name"
+            and is_implied_do_index(value)
+        ):
+            kind = _find_index_kind(value, scopes)
+            return _ActualType(0, _IntrinsicType("integer", kind))
+        if reference is None:
+            return None
+        return _ActualType(
+            reference.rank,
+            _read_intrinsic_type(reference.dtype, reference.owner),
+            read_derived_type_name(reference.dtype),
+            reference.owner,
+        )
+    selector = get_literal_kind(value)
+    if selector is not None:
+        kind = _evaluate_selector(selector, scopes.names.look_at(at))
+    elif base == "real" and is_double_literal(str(value)):
+        kind = DOUBLE_KIND
+    elif base == "character":
+        kind = CHARACTER_KIND
+    elif base == "complex":
+        # Only the real parts select the kind, defaulting when both
+        # parts are integers.
+        real_kinds = []
+        for part in list_children(value):
+            component = _read_actual_type(part, at, scopes)
+            if component is None or component.intrinsic is None:
+                return _ActualType(0, _IntrinsicType("complex", None))
+            if component.intrinsic.base == "real":
+                if component.intrinsic.kind is None:
+                    return _ActualType(0, _IntrinsicType("complex", None))
+                real_kinds.append(component.intrinsic.kind)
+        kind = max(real_kinds, default=DEFAULT_KIND)
+    else:
+        kind = DEFAULT_KIND
+    return _ActualType(0, _IntrinsicType(base, kind))
+
+
+def _list_optional_names(body: Base) -> Iterator[str]:
+    """Include attributes on data and callback declarations alike."""
+    for statement in list_specification_statements(body):
+        if kind_of(statement) == "Optional_Stmt":
+            yield from list_entity_names(statement)
+        elif kind_of(statement) in {
+            "Type_Declaration_Stmt",
+            "Procedure_Declaration_Stmt",
+        } and "optional" in map(str.lower, list_attributes(statement)):
+            yield from list_declared_names(statement)
+
+
+def _find_declared_type(lookup: VisibleNames, name: str) -> Base | None:
+    origin = lookup.modules.resolver.find_declared(
+        lookup.list_scopes(), name, type_name=True
+    )
+    if origin is None:
+        return None
+    derived = lookup.modules.read_declaring(origin).types.get(origin.name)
+    return None if derived is None else derived.definition
+
+
+def _may_be_same_type(left: Base, right: Base) -> bool:
+    """Separate definitions can denote the same SEQUENCE or BIND(C) type."""
+    if left is right:
+        return True
+
+    first = require_part(left, "Derived_Type_Stmt")
+    second = require_part(right, "Derived_Type_Stmt")
+    if list_declared_names(first) != list_declared_names(second):
+        return False
+
+    def binds(header: Base) -> bool:
+        return "bind(c)" in map(normalize, list_attributes(header))
+
+    return (binds(first) and binds(second)) or (
+        find_part(left, "Sequence_Stmt") is not None
+        and find_part(right, "Sequence_Stmt") is not None
+    )
+
+
+def _is_input_pointer(
+    body: Base, name: str, declaration: Declaration | None
+) -> bool:
+    """An INTENT(IN) pointer can also take a valid pointer target."""
+    if declaration and "intent(in)" in normalize(declaration.attributes):
+        return True
+    return any(
+        kind_of(statement) == "Intent_Stmt"
+        and name in list_entity_names(statement)
+        and normalize(statement).startswith("intent(in)")
+        for statement in list_specification_statements(body)
+    )
+
+
+def has_type_mismatch(
+    arguments: Mapping[str, Base],
+    at: Base,
+    scopes: Scopes,
+    callee: VisibleNames,
+    dummies: Sequence[str],
+    types: SourceTypes,
+) -> bool:
+    """
+    Rule out an overload even when some argument types are unknown.
+
+    An INTEGER flag excludes a REAL overload, even when both accept a
+    callback whose characteristics are unknown. Kinds can be aliases.
+    """
+    callee = callee.look_at_header()
+    body = callee.innermost
+    declared = callee.modules.read_scope(body)
+    missing = set(dummies) - arguments.keys()
+    if missing and missing.difference(_list_optional_names(body)):
+        return True
+
+    elemental = "elemental" in list_prefix_specs(read_header(body))
+    for name, actual in arguments.items():
+        value = get_actual_value(actual)
+        if kind_of(value) == "Name" and (
+            name in declared.allocatables or name in declared.pointers
+        ):
+            origin = scopes.find_declaration(str(value).lower(), at)
+            if origin is not None:
+                source = scopes.names.modules.read_declaring(origin)
+                if (
+                    name in declared.allocatables
+                    and origin.name in source.pointers
+                ):
+                    return True
+                if (
+                    name in declared.pointers
+                    and origin.name in source.allocatables
+                    and not _is_input_pointer(
+                        body, name, declared.declarations.get(name)
+                    )
+                ):
+                    return True
+        dummy = declared.find_type_and_shape(name)
+        if dummy is None:
+            continue
+        given = _read_actual_type(value, at, scopes)
+        if given is None:
+            continue
+        if (
+            not elemental
+            and given.rank is not None
+            and _read_rank(dummy) not in {None, given.rank}
+        ):
+            return True
+
+        wanted = _read_intrinsic_type(dummy.dtype, callee)
+        supplied = given.intrinsic
+        if wanted and supplied:
+            if supplied.base != wanted.base or (
+                supplied.kind is not None
+                and wanted.kind is not None
+                and supplied.kind != wanted.kind
+            ):
+                return True
+            continue
+
+        expected_type = read_derived_type_name(dummy.dtype)
+        actual_type = given.derived
+        if (expected_type and supplied) or (actual_type and wanted):
+            return True
+        if expected_type and actual_type and given.owner is not None:
+            expected = _find_declared_type(callee, expected_type)
+            received = _find_declared_type(given.owner, actual_type)
+            if (
+                expected is not None
+                and received is not None
+                and not _may_be_same_type(received, expected)
+                and not (
+                    normalize(dummy.dtype).startswith("class(")
+                    and types.may_extend(received, expected)
+                )
+            ):
+                return True
+    return False
 
 
 def takes_arguments(
@@ -2430,7 +3234,7 @@ def _read_dummy_type(dummy: str, names: Names) -> DummyType:
         return DummyType(None, optional)
 
     type_and_kind = _read_type_and_kind(
-        declared.dtype, names.find_module_variable
+        declared.dtype, names.look_at_header().find_visible_module_variable
     )
     rank = _read_rank(declared)
     if type_and_kind is None or rank is None:
@@ -2458,7 +3262,7 @@ def _read_argument_type(
         return None
 
     lookup = scopes.names.look_at(at)
-    declaring = lookup.enter_declaring(found.origin)
+    declaring = lookup.enter_declaration(found.origin)
     type_and_kind = _read_type_and_kind(
         found.declaration.dtype, declaring.find_visible_module_variable
     )
@@ -2542,7 +3346,7 @@ def _read_bound_call(
             missing=tuple(
                 body
                 for body in found.missing
-                if _accepts_keywords(actuals, body.dummies)
+                if _accepts_keywords(actuals, body.list_written_dummies())
             ),
             outside=tuple(
                 code
@@ -2625,6 +3429,27 @@ def _resolve_binding(
     return found
 
 
+def read_receiver_type_name(
+    reference: Base, at: Base, scopes: Scopes
+) -> str | None:
+    """
+    Read the lower-case name of the derived type that the declaration of what
+    a reference at ``at`` designates gives it: ``grid`` for ``class(grid)``.
+
+    Returns None where no declaration tells, and for ``class(*)``.
+    """
+    path = read_path(reference)
+    if path is None:
+        return None
+    if len(path) > 1:
+        declared = scopes.find_selected_declaration(path, at)
+        type_spec = None if declared is None else declared.dtype
+    else:
+        found = scopes.find(path[0], at)
+        type_spec = found.type_spec if isinstance(found, Named) else None
+    return read_derived_type_name(type_spec)
+
+
 def _read_receiver_type(
     receiver: Base, at: Base, scopes: Scopes, routines: SourceRoutines
 ) -> ObjectType | None:
@@ -2651,10 +3476,7 @@ def _read_receiver_type(
         return None
 
     found = routines.types.read_object_type(type_spec, start.lookup)
-    for component in start.components:
-        if found is None:
-            return None
-        found = routines.types.select_component(found, component)
+    found = routines.types.follow_components(found, start.components)
     return None if found is None or found.type.extends_unknown() else found
 
 
@@ -2745,12 +3567,17 @@ def _is_listed_outside(name: str, routines: SourceRoutines) -> bool:
     return any(fnmatchcase(name, pattern) for pattern in routines.outside_code)
 
 
+def qualify_external(name: str) -> str:
+    """Qualify the name of an external routine."""
+    return f"$external::{name}"
+
+
 def _resolve_external(name: str, routines: SourceRoutines) -> Callees | None:
     """
     Resolve the name of an external routine of the sources; None where no
     source defines one.
     """
-    external = f"$external::{name}"
+    external = qualify_external(name)
     if external in routines.dummy_names:
         return Callees((Callee(external, unknown_interface=True),))
     return None
@@ -2827,7 +3654,7 @@ def _resolve_declared(
         return Callees((Callee(qualified),))
 
     declaration = _find_routine_declaration(node, name)
-    if declaration is not None:
+    if declaration is not None and not declares_routine_pointers(declaration):
         return _resolve_declared_routine(
             name, declaration, lookup.enter(node), routines
         )
@@ -2838,9 +3665,14 @@ def _resolve_declared(
     ):
         return Callees(unresolved=f"calls {name}, which no source defines")
 
-    resolved = _resolve_external(name, routines) or _resolve_interface(
-        name, body, routines
-    )
+    # A binding label takes priority over an unrelated external that
+    # happens to share the local Fortran name.
+    header = find_header(body) if body is not None else None
+    if (header is None or get_header_binding(header) is None) and (
+        resolved := _resolve_external(name, routines)
+    ):
+        return _with_interface(name, body, resolved, routines)
+    resolved = _resolve_interface(name, body, routines, lookup.enter(node))
     return _with_interface(name, body, resolved, routines)
 
 
@@ -2889,7 +3721,7 @@ def _may_redirect_call(body: Base) -> bool:
 
 def _find_routine_declaration(node: Base, name: str) -> Base | None:
     """
-    Find the PROCEDURE declaration of the external routine ``name``.
+    Find the PROCEDURE declaration of a routine or procedure pointer.
 
     For example, ``procedure(work_i) :: work`` declares an external routine.
     Adding POINTER would declare a procedure pointer.
@@ -2897,10 +3729,9 @@ def _find_routine_declaration(node: Base, name: str) -> Base | None:
     return next(
         (
             statement
-            for statement in _list_specification_statements(node)
+            for statement in list_specification_statements(node)
             if kind_of(statement) == "Procedure_Declaration_Stmt"
             and name in list_declared_names(statement)
-            and not declares_routine_pointers(statement)
         ),
         None,
     )
@@ -2920,15 +3751,11 @@ def _resolve_declared_routine(
     body = find_declared_interface(declaration, lookup)
     binding = get_declared_binding(declaration)
     if binding is not None:
-        label = read_binding_label(binding, name)
-        if label is not None and label in routines.labels:
-            resolved = Callees(
-                tuple(Callee(each) for each in routines.labels[label])
-            )
+        definitions = resolve_c_binding(binding, name, lookup, routines)
+        if definitions:
+            resolved = Callees(tuple(Callee(each) for each in definitions))
             return _with_interface(name, body, resolved, routines)
-        if label is not None and len(routines.bound_to_c) == sum(
-            map(len, routines.labels.values())
-        ):
+        if definitions is not None:
             return Callees(
                 outside=(
                     OutsideCode(
@@ -2943,7 +3770,7 @@ def _resolve_declared_routine(
         return _note_missing_body(
             body, f"calls {name}, which no source defines"
         )
-    return _resolve_interface(name, body, routines)
+    return _resolve_interface(name, body, routines, lookup)
 
 
 def find_declared_interface(
@@ -2955,13 +3782,22 @@ def find_declared_interface(
 
     None for ``procedure() :: work`` and where the sources do not show it.
     """
-    interface = get_routine_interface(declaration)
-    found = None if interface is None else lookup.find_meaning(interface)
-    if not isinstance(found, Declared):
-        return None
-    return _find_interface_named(
-        lookup.modules.resolver.find_declaring_node(found), found.name
-    )
+    # A declaration can name another PROCEDURE declaration, as in
+    # procedure(work_i) :: ext followed by procedure(ext), pointer :: p.
+    seen: set[int] = set()
+    while id(declaration) not in seen:
+        seen.add(id(declaration))
+        interface = get_routine_interface(declaration)
+        found = None if interface is None else lookup.find_meaning(interface)
+        if not isinstance(found, Declared):
+            return None
+        owner = lookup.modules.resolver.find_declaring_node(found)
+        alias = _find_routine_declaration(owner, found.name)
+        if alias is None:
+            return _find_interface_named(owner, found.name)
+        declaration = alias
+        lookup = lookup.enter(owner)
+    return None
 
 
 def _find_interface_named(node: Base, name: str) -> Base | None:
@@ -2984,11 +3820,11 @@ def _find_interface_named(node: Base, name: str) -> Base | None:
 
 def _note_missing_body(body: Base, reason: str) -> Callees:
     """Keep the interface for calls that can rule out this routine."""
-    return Callees(missing=(MissingBody(reason, list_dummy_names(body)),))
+    return Callees(missing=(MissingBody(reason, body),))
 
 
 def _resolve_interface(
-    name: str, body: Base | None, routines: SourceRoutines
+    name: str, body: Base | None, routines: SourceRoutines, lookup: VisibleNames
 ) -> Callees:
     """
     Resolve the name of an external routine that no source defines, by the
@@ -3004,20 +3840,21 @@ def _resolve_interface(
         )
     if header is None or body is None:
         return Callees(unresolved=f"calls {name}, which no source defines")
-    if get_header_binding(header) is None:
+    binding = get_header_binding(header)
+    if binding is None:
         return _note_missing_body(
             body,
             f"calls {name}, which has an interface but no body in the sources",
         )
 
-    label = read_label(header)
-    if label is None:
+    definitions = resolve_c_binding(binding, name, lookup, routines)
+    if definitions is None:
         return _note_missing_body(
             body,
             f"calls {name}, whose binding label the sources do not show",
         )
-    if label in routines.labels:
-        return Callees(tuple(Callee(each) for each in routines.labels[label]))
+    if definitions:
+        return Callees(tuple(Callee(each) for each in definitions))
     return Callees(outside=(OutsideCode(body),))
 
 
@@ -3035,10 +3872,10 @@ def _resolve_generic(
     ``lookup`` looks names up in that scope.
     """
     resolver = lookup.modules.resolver
-    node = lookup.list_scopes()[0]
+    node = lookup.innermost
     found_here = [
         _resolve_name(name, lookup, routines, specific=True)
-        for block in _list_specification_statements(node)
+        for block in list_specification_statements(node)
         if kind_of(block) == "Interface_Block"
         and get_generic_name(block) == found.name
         for name in list_specific_names(block)
@@ -3078,17 +3915,12 @@ def _resolve_generic(
     return join_callees(found_here)
 
 
-def _list_specification_statements(node: Base) -> Sequence[Base]:
-    """List the statements of a scope's specification part."""
-    return list_children(find_part(node, "Specification_Part"))
-
-
 def _declares_intrinsic(found: Declared, node: Base) -> bool:
     """Tell whether an INTRINSIC statement of a scope names a name."""
     return any(
         kind_of(statement) == "Intrinsic_Stmt"
         and found.name in list_declared_names(statement)
-        for statement in _list_specification_statements(node)
+        for statement in list_specification_statements(node)
     )
 
 
@@ -3131,7 +3963,7 @@ def _declares_external(
     return any(
         kind_of(statement) == "External_Stmt"
         and found.name in list_declared_names(statement)
-        for statement in _list_specification_statements(node)
+        for statement in list_specification_statements(node)
     )
 
 

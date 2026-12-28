@@ -27,6 +27,10 @@ from typing import NamedTuple
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.resolver import (
+    list_entries,
+    list_scope_statements,
+)
 from compiler.frontend.syntax import (
     Separate_Module_Subprogram,
     find_header,
@@ -37,7 +41,6 @@ from compiler.frontend.syntax import (
     get_parent,
     get_result_name,
     kind_of,
-    list_children,
     list_prefix_specs,
     list_written_in,
     parse_fortran,
@@ -45,6 +48,7 @@ from compiler.frontend.syntax import (
     walk_ancestors,
 )
 from compiler.resident.editing import (
+    OPENMP_ONLY_LINE,
     Edit,
     apply_edits,
     read_indent,
@@ -600,9 +604,17 @@ _OWNERS = {
     Separate_Module_Subprogram.__name__,
 }
 
+
+class ImplicitType(NamedTuple):
+    """The type of undeclared names and where its kind names are resolved."""
+
+    dtype: str
+    scope: Base | None = None
+
+
 # The types that names have by their first letter without IMPLICIT statements.
 _DEFAULT_IMPLICIT_TYPES = {
-    letter: "INTEGER" if letter in "ijklmn" else "REAL"
+    letter: ImplicitType("INTEGER" if letter in "ijklmn" else "REAL")
     for letter in ascii_lowercase
 }
 
@@ -640,35 +652,6 @@ class _Variable(NamedTuple):
     attributes: set[str]
 
 
-def _list_statements(scope: Base) -> Iterator[Base]:
-    """
-    List the statements of a scope itself, without those inside constructs.
-
-    The parser takes a statement function for the first executable statement.
-    Declarations after it stand in another ``Specification_Part``, which
-    passes that read only the first do not see.
-    """
-    for part in list_children(scope):
-        if kind_of(part) not in {"Specification_Part", "Execution_Part"}:
-            continue
-
-        for statement in list_children(part):
-            # PARAMETER and ENTRY statements can stand among IMPLICIT ones.
-            if kind_of(statement) == "Implicit_Part":
-                yield from list_children(statement)
-            else:
-                yield statement
-
-
-def _list_declarations(scope: Base) -> list[TypeDeclaration]:
-    """List the type declarations of a scope itself."""
-    return [
-        TypeDeclaration.read(statement)
-        for statement in _list_statements(scope)
-        if kind_of(statement) == "Type_Declaration_Stmt"
-    ]
-
-
 def _read_storage_attributes(scope: Base) -> dict[str, set[str]]:
     """
     Read the attributes that statements other than type declarations give each
@@ -681,7 +664,7 @@ def _read_storage_attributes(scope: Base) -> dict[str, set[str]]:
     """
     found: dict[str, set[str]] = {}
     for name, given in read_separate_attributes(
-        _list_statements(scope)
+        list_scope_statements(scope)
     ).items():
         attributes = {
             _ATTRIBUTE_STATEMENTS[kind]
@@ -709,14 +692,14 @@ def _list_typing_scopes(scope: Base) -> list[Base]:
     return found
 
 
-def _find_implicit_types(scope: Base) -> dict[str, str]:
+def find_implicit_types(scope: Base) -> dict[str, ImplicitType]:
     """
     Find the type that a scope gives names without a type declaration, by
     their first letter.
     """
     types = dict(_DEFAULT_IMPLICIT_TYPES)
     for host in reversed(_list_typing_scopes(scope)):
-        for statement in _list_statements(host):
+        for statement in list_scope_statements(host):
             if kind_of(statement) != "Implicit_Stmt":
                 continue
 
@@ -724,11 +707,12 @@ def _find_implicit_types(scope: Base) -> dict[str, str]:
             if given is None:
                 types.clear()
             else:
-                types.update(given)
+                for letter, dtype in given.items():
+                    types[letter] = ImplicitType(dtype, host)
     return types
 
 
-def _collect_dummy_names(scope: Base) -> set[str]:
+def collect_dummy_names(scope: Base) -> set[str]:
     """
     Collect the lower-case names of a scope's dummy arguments, with those of
     its ENTRY statements.
@@ -737,9 +721,8 @@ def _collect_dummy_names(scope: Base) -> set[str]:
         return set()
 
     found = set(list_dummy_names(scope))
-    for statement in _list_statements(scope):
-        if kind_of(statement) == "Entry_Stmt":
-            found.update(get_entry_names(statement).dummy_arguments)
+    for statement in list_entries(scope):
+        found.update(get_entry_names(statement).dummy_arguments)
     return found
 
 
@@ -768,7 +751,7 @@ def _read_variables(
     """
     separate = _read_storage_attributes(scope)
     found: dict[str, _Variable] = {}
-    for declaration in _list_declarations(scope):
+    for declaration in list_type_declarations(scope):
         # ``INTENT(IN)`` gives ``intent``.
         inline = {
             item.split("(")[0].strip().lower()
@@ -785,9 +768,11 @@ def _read_variables(
     # Only a name without a type declaration needs the types of the hosts.
     untyped = separate.keys() - found.keys()
     if untyped:
-        implicit = _find_implicit_types(scope)
+        implicit = find_implicit_types(scope)
         types = {
-            name: implicit[name[0]] for name in untyped if name[0] in implicit
+            name: implicit[name[0]].dtype
+            for name in untyped
+            if name[0] in implicit
         }
         types.update(_read_result_type(scope))
 
@@ -798,7 +783,7 @@ def _read_variables(
         if any(
             kind_of(statement) == "Include_Stmt"
             for host in _list_typing_scopes(scope)
-            for statement in _list_statements(host)
+            for statement in list_scope_statements(host)
         ):
             types = {
                 name: types.get(name, "REAL") for name in untyped & set(dummies)
@@ -810,7 +795,13 @@ def _read_variables(
     return found
 
 
-def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
+def _collect_bindable_names(
+    scope: Base,
+    *,
+    own: bool,
+    required: Collection[str] | None,
+    dummies: set[str],
+) -> set[str]:
     """
     Collect the lower-case names of the variables declared in a scope that
     need TARGET.
@@ -828,7 +819,6 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
     if owner is None:
         return set()
 
-    dummies = _collect_dummy_names(scope)
     is_external = kind_of(get_parent(scope)) == "Program"
 
     def needs_target(name: str, variable: _Variable) -> bool:
@@ -842,10 +832,15 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
 
         allocatable = "allocatable" in attributes
         if name in dummies:
-            # With TARGET on a dummy argument of an external routine, every
-            # call would need an explicit interface.
-            # An ALLOCATABLE one needs it anyway.
-            return allocatable or ("intent" in attributes and not is_external)
+            if required is not None and name not in required:
+                return False
+
+            # Without project information an external definition can have
+            # callers with no explicit interface.
+            return allocatable or (
+                "intent" in attributes
+                and (required is not None or not is_external)
+            )
 
         # An interface body has no arrays of its own.
         # Its function result can bear the routine's name, which takes no
@@ -861,6 +856,14 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
         for name, variable in _read_variables(scope, dummies).items()
         if needs_target(name, variable)
     }
+
+
+def collect_dummy_targets(scope: Base) -> set[str]:
+    """Collect dummy arrays eligible for a new TARGET in a project."""
+    dummies = collect_dummy_names(scope)
+    return _collect_bindable_names(
+        scope, own=False, required=dummies, dummies=dummies
+    )
 
 
 def _write_targets(
@@ -900,7 +903,7 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
     ``read_attributed_names`` gives ``a``.
     """
     pending = set(names)
-    for statement in _list_statements(scope):
+    for statement in list_scope_statements(scope):
         listed = [
             name for name in read_attributed_names(statement) if name in pending
         ]
@@ -914,8 +917,10 @@ def _declare_targets(scope: Base, names: Collection[str]) -> Iterator[Edit]:
 
 def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     """
-    Add TARGET to the arrays a residency domain can bind, so their C addresses
-    are stable.
+    Add TARGET conservatively to one source without project binding information.
+
+    Project preparation instead calls ``write_targets`` with the dummy arguments
+    that bindings and matching interfaces require across all sources.
 
     Covers REAL, INTEGER and LOGICAL arrays and arrays of derived type: dummy
     arrays with INTENT or ALLOCATABLE and, where the source's ``own`` arrays
@@ -947,29 +952,148 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     left alone is split, in source order. An array without a type
     declaration gets a ``TARGET :: a`` statement. Returns the new text.
     """
-    tree = parse_fortran(text)
+    return write_targets(text, parse_fortran(text), own=own, required=None)
+
+
+def _promote_targets(
+    lines: Sequence[str], scope: Base, required: set[str]
+) -> Iterator[Edit]:
+    """Make an OpenMP-only TARGET unconditional for a shared binding."""
+    for statement in list_scope_statements(scope):
+        if kind_of(statement) != "Target_Stmt":
+            continue
+        first, last = get_item_span(statement)
+        if not OPENMP_ONLY_LINE.match(lines[first - 1]):
+            continue
+        specs = read_attributed_names(statement)
+        names = [name for name in specs if name in required]
+        if not names:
+            continue
+
+        # A dummy eligible in the ordinary source already has its shape.
+        replacement = wrap_statement(f"TARGET :: {', '.join(names)}", "")
+        remaining = [
+            name if bounds is None else f"{name}({bounds})"
+            for name, bounds in specs.items()
+            if name not in required
+        ]
+        if remaining:
+            conditional = wrap_statement(
+                f"TARGET :: {', '.join(remaining)}", ""
+            )
+            replacement.extend("!$ " + line for line in conditional)
+        yield Edit(first, last, replacement)
+
+
+def read_scope_span(scope: Base) -> tuple[int, int]:
+    """Match the same declaration scope in both OpenMP modes."""
+    header = find_header(scope)
+    return (
+        get_item_span(header) if header is not None else read_line_span(scope)
+    )
+
+
+def write_targets(
+    text: str,
+    tree: Base,
+    *,
+    own: bool,
+    required: Mapping[int, set[str]] | None,
+    ordinary: Base | None = None,
+) -> str:
+    """Add TARGET for required dummy arguments and eligible own arrays."""
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
 
-    # A scope can have several specification parts (see ``_list_statements``).
+    def collect(scope: Base) -> set[str]:
+        return _collect_bindable_names(
+            scope,
+            own=own,
+            dummies=collect_dummy_names(scope),
+            required=None
+            if required is None
+            else required.get(id(scope), set()),
+        )
+
+    # A conditional type or attribute can hide a missing TARGET in a
+    # build without OpenMP.
+    # Match the two declarations by header lines.
+    unconditional: list[Edit] = []
+    ordinary_scopes = {}
+    if ordinary is not None:
+        ordinary_scopes = {
+            read_scope_span(body): body
+            for body in map(
+                get_parent, walk(ordinary, Fortran2003.Specification_Part)
+            )
+            if kind_of(body) in _OWNERS
+        }
+
+    # A scope can have several specification parts after a statement function.
     # Nodes compare by content, so ``id`` tells the scopes apart.
     parts = walk(tree, Fortran2003.Specification_Part)
     scopes = {id(scope): scope for scope in map(get_parent, parts)}
     for scope in scopes.values():
-        bindable = _collect_bindable_names(scope, own=own)
-        for declaration in _list_declarations(scope):
-            chosen = bindable & {
+        bindable = collect(scope)
+        common = set()
+        plain = None
+        if ordinary_scopes and kind_of(scope) in _OWNERS:
+            plain = ordinary_scopes.get(read_scope_span(scope))
+            if plain is not None:
+                common = collect(plain)
+                if common:
+                    unconditional.extend(_promote_targets(lines, scope, common))
+
+        separate = set()
+        for declaration in list_type_declarations(scope):
+            declared = {
                 read_entity_name(entity) for entity in declaration.entities
             }
-            if not chosen:
+            chosen = bindable & declared
+            bindable -= chosen
+            if not chosen and common.isdisjoint(declared):
                 continue
 
-            bindable -= chosen
             first, last = get_item_span(declaration.statement)
+            if common and OPENMP_ONLY_LINE.match(lines[first - 1]):
+                # The ordinary source gives the shape in a separate
+                # statement.
+                # Place TARGET there in both builds.
+                shared = common & declared
+                separate.update(chosen & shared)
+                chosen -= shared
+                if shared and "target" in map(
+                    str.lower, declaration.attributes
+                ):
+                    separate.update(shared)
+                    chosen = declared - shared
+                    declaration = declaration._replace(
+                        attributes=[
+                            attr
+                            for attr in declaration.attributes
+                            if attr.lower() != "target"
+                        ]
+                    )
+                elif not chosen:
+                    continue
+            elif not chosen:
+                continue
             changes.append(
                 Edit(first, last, _write_targets(declaration, chosen))
             )
 
+        if plain is not None:
+            separate.update(bindable & common)
+            bindable -= separate
+            unconditional.extend(_declare_targets(plain, separate))
         changes += _declare_targets(scope, bindable)
 
+    # Keep conditional declarations conditional, including split lines.
+    for index, change in enumerate(changes):
+        if OPENMP_ONLY_LINE.match(lines[change.first - 1]):
+            changes[index] = change._replace(
+                lines=["!$ " + line for line in change.lines]
+            )
+
+    changes.extend(unconditional)
     return "".join(apply_edits(lines, changes, ties_by_text=True))

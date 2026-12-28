@@ -48,7 +48,7 @@ from compiler.frontend.syntax import (
     get_module_name,
     get_result_name,
     get_routine_name,
-    is_separate_module_procedure,
+    is_separate_module_body,
     kind_of,
     list_access_names,
     list_attributes,
@@ -405,21 +405,11 @@ def _list_interface_names(block: Base) -> Iterator[str]:
             yield get_routine_name(header)
 
 
-def _list_entries(routine: Base) -> Iterator[Base]:
+def list_entries(routine: Base) -> Iterator[Base]:
     """List the ENTRY statements of a routine."""
-    # An ENTRY statement among the declarations stands in a part of its own.
-    statements = [
-        *(
-            statement
-            for part in list_children(find_part(routine, "Specification_Part"))
-            if kind_of(part) == "Implicit_Part"
-            for statement in list_children(part)
-        ),
-        *list_children(find_part(routine, "Execution_Part")),
-    ]
     return (
         statement
-        for statement in statements
+        for statement in list_scope_statements(routine)
         if kind_of(statement) == "Entry_Stmt"
     )
 
@@ -438,15 +428,33 @@ def _list_header_names(node: Base) -> Iterator[str]:
         yield get_result_name(header)
 
 
-def _list_specification_statements(node: Base) -> Iterator[Base]:
-    """List the statements of a scope's specification part."""
-    for statement in list_children(find_part(node, "Specification_Part")):
-        # The parser holds PARAMETER, DATA and ENTRY statements among the
-        # IMPLICIT ones where they come first.
-        if kind_of(statement) == "Implicit_Part":
-            yield from list_children(statement)
-        else:
-            yield statement
+def list_scope_statements(
+    scope: Base, *, specification_only: bool = False
+) -> Iterator[Base]:
+    """
+    List the statements of a scope itself, without those inside constructs.
+
+    The parser takes a statement function for the first executable statement.
+    Declarations after it stand in another ``Specification_Part``, which
+    passes that read only the first do not see.
+    """
+    for part in list_children(scope):
+        if kind_of(part) != "Specification_Part" and (
+            specification_only or kind_of(part) != "Execution_Part"
+        ):
+            continue
+
+        for statement in list_children(part):
+            # PARAMETER and ENTRY statements can stand among IMPLICIT ones.
+            if kind_of(statement) == "Implicit_Part":
+                yield from list_children(statement)
+            else:
+                yield statement
+
+
+def list_specification_statements(node: Base) -> Iterator[Base]:
+    """List statements in every specification part of this scope."""
+    return list_scope_statements(node, specification_only=True)
 
 
 class ScopeNames(NamedTuple):
@@ -547,7 +555,7 @@ def _read_scope_names(node: Base) -> ScopeNames:
     undecided: set[str] = set()
     listed: set[str] = set()
     namelists: dict[str, frozenset[str]] = {}
-    for statement in _list_specification_statements(node):
+    for statement in list_specification_statements(node):
         kind = kind_of(statement)
         if kind == "Namelist_Stmt":
             for group in list_namelist_groups(statement):
@@ -580,12 +588,12 @@ def _read_scope_names(node: Base) -> ScopeNames:
         # The body of a separate module procedure names nothing: its name is
         # that of the interface body that a module or submodule declares.
         header = find_header(routine)
-        if header is not None and not is_separate_module_procedure(header):
+        if header is not None and not is_separate_module_body(node, header):
             not_variables.add(get_routine_name(header))
-        for entry in _list_entries(routine):
+        for entry in list_entries(routine):
             not_variables.add(get_entry_names(entry).name)
 
-    for entry in map(get_entry_names, _list_entries(node)):
+    for entry in map(get_entry_names, list_entries(node)):
         named.update((entry.name, *entry.dummy_arguments))
         named.update([entry.result] if entry.result is not None else [])
 
@@ -596,7 +604,7 @@ def _read_scope_names(node: Base) -> ScopeNames:
         generics=frozenset(generics),
         types=frozenset(
             name
-            for statement in _list_specification_statements(node)
+            for statement in list_specification_statements(node)
             if kind_of(statement) == "Derived_Type_Def"
             for name in _list_named_by(statement)
         ),

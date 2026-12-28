@@ -51,17 +51,17 @@ from compiler.resident.change_summaries import (
     ChangeSummaries,
     FollowedChanges,
     list_own_statements,
-    uncomment_openmp_line,
     write_openmp_source,
 )
 from compiler.resident.editing import (
     INTEGER_LITERAL,
+    OPENMP_ONLY_LINE,
     Edit,
     apply_edits,
     read_indent,
     shares_lines,
+    uncomment_openmp_line,
 )
-from compiler.resident.element_versions import OPENMP_ONLY_LINE
 from compiler.resident.named_constants import IntegerConstants
 from compiler.resident.names import (
     Names,

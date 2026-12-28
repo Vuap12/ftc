@@ -33,6 +33,7 @@ from compiler.resident.cache_forms import forward_scratch_arrays, join_strips
 from compiler.resident.change_summaries import (
     ChangeSummaries,
     summarize_changes,
+    write_openmp_source,
 )
 from compiler.resident.configure import configure_sources
 from compiler.resident.constant_arrays import fold_constant_arrays
@@ -65,13 +66,14 @@ from compiler.resident.specialize import specialize
 from compiler.resident.storage import (
     keep_automatic_arrays,
     lend_storage,
-    make_arrays_addressable,
+    write_targets,
 )
 from compiler.resident.switches import (
     SwitchBranches,
     find_switch_branches,
     write_switch,
 )
+from compiler.resident.targets import TargetSource, find_required_targets
 from compiler.scopes.line_maps import (
     LineMap,
     Locate,
@@ -312,8 +314,8 @@ class ResidentProject:
     - ``addressable`` lists the sources whose own arrays (those of modules,
       submodules and main programs, and allocatable locals) get the TARGET
       attribute a binding needs, as paths or, where a file name is unique, as
-      names; None means every source. Dummy arrays get it in every source (see
-      ``storage.make_arrays_addressable``).
+      names; None means every source. Dummy arrays in any source get it where
+      a binding or a matching interface needs it.
     """
 
     sources: tuple[Path, ...]
@@ -1963,7 +1965,6 @@ def prepare(
             directory / SOURCES,
             texts,
             touched,
-            pool,
             copies,
             sources.name_lines,
         )
@@ -2526,23 +2527,11 @@ def _find_host_access(
     )
 
 
-def _make_addressable(arguments: tuple[str, bool]) -> str:
-    """
-    Apply ``make_arrays_addressable`` to a text.
-
-    ``arguments`` are the text and whether its own arrays are bound: one value,
-    for a pool of processes.
-    """
-    text, own = arguments
-    return make_arrays_addressable(text, own=own)
-
-
 def _write_sources(
     project: ResidentProject,
     output: Path,
     texts: Mapping[Path, str],
     touched: Collection[Path],
-    pool: ProcessPoolExecutor | None,
     finish: Callable[[Path, str], str],
     name_lines: Callable[[Path, str], Callable[[int], str]],
 ) -> tuple[list[ResidentSource], int]:
@@ -2555,9 +2544,7 @@ def _write_sources(
     directive names its line as ``name_lines(original, text)`` names the lines
     of a source's text.
 
-    Returns one record per source and the number of directives expanded. Each
-    text is parsed for its arrays, in the processes of ``pool`` where there is
-    one.
+    Returns one record per source and the number of directives expanded.
     """
     bindable_sources = (
         None
@@ -2580,26 +2567,38 @@ def _write_sources(
         for original, text in texts.items()
     }
 
-    # Every source's dummy arrays get the attribute; the arrays of its own only
-    # where they are bound.
-    tasks = [
-        (
-            text,
+    sources = {}
+    for path, (text, _) in expanded.items():
+        # Include calls and pointer assignments that only OpenMP compiles.
+        # Removing the sentinel for analysis keeps original line locations.
+        active = write_openmp_source(text) or text
+        locate = name_lines(path, text)
+        ordinary = (
+            None
+            if active == text
+            else TargetSource(text, parse_fortran(text), locate)
+        )
+        sources[path] = TargetSource(
+            active, parse_fortran(active), locate, ordinary
+        )
+    required = find_required_targets(
+        list(sources.values()),
+        project.selection.outside_code,
+    )
+    for original, (text, found) in expanded.items():
+        own = (
             bindable_sources is None
             or original in bindable_sources
-            or original.name in bindable_sources,
+            or original.name in bindable_sources
         )
-        for original, (text, _directives) in expanded.items()
-    ]
-    bindable = list(
-        pool.map(_make_addressable, tasks)
-        if pool is not None
-        else map(_make_addressable, tasks)
-    )
-
-    for (original, (text, found)), bound in zip(
-        expanded.items(), bindable, strict=True
-    ):
+        source = sources[original]
+        bound = write_targets(
+            text,
+            source.tree,
+            own=own,
+            required=required,
+            ordinary=source.ordinary.tree if source.ordinary else None,
+        )
         bound = finish(original, bound)
         directives += len(found)
         changed = original in touched or bool(found) or bound != text

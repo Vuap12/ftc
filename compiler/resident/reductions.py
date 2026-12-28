@@ -147,6 +147,7 @@ from compiler.resident.change_summaries import (
 )
 from compiler.resident.editing import (
     INDENT,
+    OPENMP_ONLY_LINE,
     Code,
     Edit,
     Numbered,
@@ -161,7 +162,6 @@ from compiler.resident.editing import (
     rename_in_lines,
     split_comment,
 )
-from compiler.resident.element_versions import OPENMP_ONLY_LINE
 from compiler.resident.elements import (
     ELEMENT_OPERATIONS,
     list_element_places,

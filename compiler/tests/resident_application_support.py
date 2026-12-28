@@ -22,6 +22,7 @@ from compiler.resident.project import (
     Selection,
     prepare,
 )
+from compiler.runtime import RESIDENT_SOURCES
 from compiler.tests.native_support import detect_compute_capability
 from compiler.tests.source_paths import RUNTIME, resolve_source
 
@@ -61,16 +62,18 @@ BOX_SELECTION = Selection(
 )
 
 
+def list_resident_modules(entries: Sequence[str]) -> list[Path]:
+    """List runtime and Entry modules in compilation order."""
+    return [
+        *(RUNTIME / name for name in RESIDENT_SOURCES if name.endswith(".f90")),
+        *(Path(entry) / "shared_interface.f90" for entry in entries),
+    ]
+
+
 def list_prepared_fortran(prepared: PreparedProject) -> list[Path]:
     """List runtime modules, Entry interfaces and host sources."""
     return [
-        RUNTIME / "scoped_memory.f90",
-        RUNTIME / "resident_domain.f90",
-        RUNTIME / "resident_application.f90",
-        *(
-            Path(entry) / "shared_interface.f90"
-            for entry in prepared["entries"]
-        ),
+        *list_resident_modules(prepared["entries"]),
         *(Path(row["resident"]) for row in prepared["sources"]),
     ]
 
