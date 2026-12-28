@@ -91,6 +91,7 @@ from compiler.resident.editing import (
     Edit,
     read_comment,
     read_indent,
+    shares_lines,
     wrap_statement,
 )
 from compiler.resident.routines import (
@@ -1227,16 +1228,6 @@ def _find_strips(
 
         node = inner[0] if inner else node
 
-    # Removing a name can orphan END DO, and a branch to a label could
-    # lose its target or skip points in later strips.
-    for item in (*strips, *points):
-        if (
-            get_construct_name(item.loop.statement)
-            or get_label(item.loop.statement) is not None
-            or get_label(item.loop.end) is not None
-        ):
-            return None
-
     # An EXIT from a points loop must stop at this strip.
     # An EXIT inside a nested loop can still leave just that loop.
     innermost = points[-1].loop.node
@@ -1289,6 +1280,15 @@ def _list_unread_assignments(
     ]
 
 
+def _can_replace_statement(statement: Base, lines: Sequence[str]) -> bool:
+    """Keep branch targets, construct names and adjacent statements intact."""
+    if get_label(statement) is not None or get_construct_name(statement):
+        return False
+
+    first, last = read_line_span(statement)
+    return not shares_lines(lines[first - 1 : last])
+
+
 def _collect_name_ids(statement: Base) -> set[int]:
     """Collect the ids of the names in a statement."""
     return {id(name) for name in walk(statement) if kind_of(name) == "Name"}
@@ -1333,6 +1333,20 @@ def _join(
             unread = _list_unread_assignments(
                 top, execution, read_private_names(lines[opening - 1]), names
             )
+
+            # A branch to a points END DO could skip later strips even
+            # when the target itself survives the rewrite.
+            boundaries = [
+                statement
+                for item in (*strips, *points)
+                for statement in (item.loop.statement, item.loop.end)
+            ]
+            if not all(
+                _can_replace_statement(statement, lines)
+                for statement in (*boundaries, *unread)
+            ):
+                continue
+
             gone = {
                 id(name) for statement in unread for name in walk(statement)
             }

@@ -325,3 +325,20 @@ def test_keep_branch_to_end_of_points_or_strip_loop(sweep, counter):
     )
     text = serialize(replace_closing(source, counter, "100 end do"))
     assert join_strips(text, ROUTINES) == (text, [])
+
+
+@pytest.mark.parametrize("sweep", [SWEEP, UNIT_SWEEP], ids=["parity", "unit"])
+@pytest.mark.parametrize(
+    "target", ["100 li = i - bi", "li = i - bi; 100 continue"]
+)
+def test_keep_branch_target_on_unread_assignment_line(sweep, target):
+    source = (
+        sweep.replace("bi, bj, bk", "bi, bj, bk, li")
+        .replace("private(i,", "private(li,i,")
+        .replace(
+            "if (t(",
+            f"if (i == 1) go to 100\n              {target}\n              if (t(",
+        )
+    )
+    text = serialize(source)
+    assert join_strips(text, ROUTINES) == (text, [])
