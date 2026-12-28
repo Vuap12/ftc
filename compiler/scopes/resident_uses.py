@@ -1452,7 +1452,11 @@ def find_arrays_to_preserve(
         if scope is None:
             return False
         declared = facts.get_call_model().modules.read_scope(scope.node)
-        return owner.name in declared.targets
+
+        # A USE rename changes the local spelling, while the TARGET
+        # statement names the entity in its declaring scope.
+        entity = owner.root.rsplit("::", 1)[-1].split("%", 1)[0]
+        return entity in declared.targets
 
     # A TARGET dummy and the module object passed to it can name the
     # same storage even when the function reads only the module name.

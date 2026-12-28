@@ -10,7 +10,7 @@ from compiler.tests.resident_application_support import prepare_sources
 ALLOCATABLE = "real(8), allocatable :: c(:)"
 
 
-def write_declarations(component=ALLOCATABLE, bindings=""):
+def write_declarations(component=ALLOCATABLE, bindings="", *, separate=False):
     """Declare arrays and nested objects in the module that owns them."""
     return dedent(f"""\
         real(8), allocatable :: a(:), b(:)
@@ -22,7 +22,8 @@ def write_declarations(component=ALLOCATABLE, bindings=""):
           type(holder) :: in
         end type
         type(outer_t) :: out
-        type(holder), target :: obj, other
+        type(holder){"" if separate else ", target"} :: obj, other
+        {"target :: obj, other" if separate else ""}
         """)
 
 
@@ -464,10 +465,10 @@ ASSIGN_NUMBER = dedent("""\
     end subroutine""")
 
 
-def write_add_to(left, right, value="r%c"):
+def write_add_to(left, right, value="r%c", *, name="add_to"):
     """Read the old component through a defined assignment."""
     return dedent(f"""\
-        subroutine add_to(l, r)
+        subroutine {name}(l, r)
           {left}, intent(inout) :: l
           {right}, intent(in) :: r
           l%c = l%c + {value}
@@ -487,7 +488,7 @@ def write_assignment_bindings(
 
 
 def check_access_in_add_to(host, access, value):
-    """Check that add_to alone performs the handover before reading l%c."""
+    """Only add_to performs the handover before reading l%c."""
     caller, callee = host.split("subroutineadd_to(l,r)")
     assert "resident%" not in caller
     assert callee.index(access) < callee.index(f"l%c=l%c+{value}")
@@ -751,11 +752,7 @@ def test_array_operand_of_defined_assignment(tmp_path, rhs, defined, separate):
             integer :: values
             dimension :: values(2)""")
     routines = dedent(f"""\
-        subroutine add_to(l, r)
-          type(holder), intent(inout) :: l
-          integer, intent(in) :: r(:)
-          l%c = l%c + r(1)
-        end subroutine
+        {write_add_to("type(holder)", "integer, dimension(:)", "r(1)")}
         function make() result(values)
           {declaration}
           values = [3, 4]
@@ -829,17 +826,27 @@ def test_failed_deallocation_can_leave_another_array_allocated(
 
 
 @pytest.mark.parametrize(
-    ("statement", "array"),
+    ("action", "held"),
     [
         ("x = made()", "x%c"),
-        ("x = obj", "x%c"),
-        ("obj = x", "obj%c"),
+        ("x = {obj}", "x%c"),
+        ("{obj} = x", "{obj}%c"),
     ],
 )
 @pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("obj", ["obj", "alias"])
 def test_dummy_target_can_alias_module_object(
-    tmp_path, statement, array, separate
+    tmp_path, action, held, separate, obj
 ):
+    modules = imports = ""
+    if obj == "alias":
+        modules = dedent(f"""\
+            module data
+              {write_declarations(separate=separate)}
+            end module""")
+        imports = "use data, only: holder, alias => obj"
+    statement = action.format(obj=obj)
+    array = held.format(obj=obj)
     routine = dedent(f"""\
         subroutine repl(x)
           type(holder), intent(inout){"" if separate else ", target"} :: x
@@ -849,10 +856,12 @@ def test_dummy_target_can_alias_module_object(
     host = extract_host_code(
         prepare_step(
             tmp_path,
-            "call repl(obj)",
-            array="obj%c",
+            f"call repl({obj})",
+            array=f"{obj}%c",
+            modules=modules,
+            imports=imports,
             routines=dedent(f"""\
-                {MAKE_FROM_MODULE_OBJECT}
+                {write_made(f"{obj}%c * 2")}
                 {routine}"""),
         )
     )
@@ -1010,7 +1019,7 @@ def test_nested_object_uses_declaring_scope(
 
 
 @pytest.mark.parametrize(
-    ("use", "visibility", "access"),
+    ("use", "visibility", "caller_access"),
     [
         ("", "", release),
         ("use arithmetic, only: add_to", "", release),
@@ -1026,7 +1035,9 @@ def test_nested_object_uses_declaring_scope(
         ),
     ],
 )
-def test_assignment_uses_visible_interfaces(tmp_path, use, visibility, access):
+def test_assignment_uses_visible_interfaces(
+    tmp_path, use, visibility, caller_access
+):
     routines = dedent(f"""\
         contains
         {ASSIGN_NUMBER}""")
@@ -1051,14 +1062,14 @@ def test_assignment_uses_visible_interfaces(tmp_path, use, visibility, access):
         routines=routines,
         modules=modules,
     )
-    if access is None:
+    if caller_access is None:
         assert "resident%" not in host
     else:
-        check_access_before(host, statement, "obj%c", access)
+        check_access_before(host, statement, "obj%c", caller_access)
 
 
 @pytest.mark.parametrize(
-    ("default", "access", "public"),
+    ("default", "binding_access", "public"),
     [
         ("", "", True),
         ("", ", private", False),
@@ -1070,10 +1081,10 @@ def test_assignment_uses_visible_interfaces(tmp_path, use, visibility, access):
     "imports", ["use data", "use data, only: obj, other", ""]
 )
 def test_assignment_uses_accessible_bindings(
-    tmp_path, default, access, public, imports
+    tmp_path, default, binding_access, public, imports
 ):
     statement = "obj = other"
-    bindings = write_assignment_bindings(default=default, access=access)
+    bindings = write_assignment_bindings(default=default, access=binding_access)
     routine = write_add_to("class(holder)", "type(holder)")
     if imports:
         caller = prepare_imported_step(
@@ -1123,9 +1134,11 @@ def test_whole_object_uses_imported_name(
 
 
 @pytest.mark.parametrize(
-    ("target", "access"), [("obj", release), ("ext", None)]
+    ("target", "caller_access"), [("obj", release), ("ext", None)]
 )
-def test_assignment_generic_belongs_to_extension(tmp_path, target, access):
+def test_assignment_generic_belongs_to_extension(
+    tmp_path, target, caller_access
+):
     modules = dedent("""\
         module extra
           use data
@@ -1154,7 +1167,34 @@ def test_assignment_generic_belongs_to_extension(tmp_path, target, access):
         routines=routines,
         modules=modules,
     )
-    if access is None:
+    if caller_access is None:
         assert "resident%" not in host
     else:
-        check_access_before(host, statement, array, access)
+        check_access_before(host, statement, array, caller_access)
+
+
+@pytest.mark.parametrize("explicit_call", [False, True])
+def test_inherited_assignment_uses_overriding_binding(tmp_path, explicit_call):
+    extra = dedent("""\
+        type, extends(holder) :: extended
+        contains
+          procedure :: add_to => add_child
+        end type
+        type(extended) :: ext""")
+    routines = dedent(f"""\
+        {write_add_to("class(holder)", "type(holder)")}
+        {write_add_to("class(extended)", "type(holder)", name="add_child")}""")
+    statement = "call ext%add_to(other)" if explicit_call else "ext = other"
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            statement,
+            array="ext%c",
+            extra=extra,
+            bindings=write_assignment_bindings(),
+            routines=routines,
+        )
+    )
+    caller, _, child = host.partition("subroutineadd_child(l,r)")
+    assert "resident%" not in caller.split("endsubroutine")[0]
+    check_access_before(child, "l%c = l%c + r%c", "l%c", take)

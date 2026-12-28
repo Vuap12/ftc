@@ -683,6 +683,13 @@ def join_callees(found: Iterable[Callees]) -> Callees:
     )
 
 
+def _join_callee_groups[K](
+    groups: Mapping[K, list[Callees]],
+) -> dict[K, Callees]:
+    """Combine the alternatives of each generic spec or declaring scope."""
+    return {key: join_callees(group) for key, group in groups.items()}
+
+
 class SourceRoutines(NamedTuple):
     """
     What a call needs to know of the routines of the sources, each by its
@@ -899,7 +906,7 @@ def _read_derived_types(
     operators: dict[str, list[Callees]] = {}
     assignments: dict[int, list[Callees]] = {}
     type_assignments: dict[int | None, list[Callees]] = {}
-    inherited: list[_AssignmentBinding] = []
+    assignment_bindings: list[_AssignmentBinding] = []
     pointer_components: set[str] = set()
     pointer_targets: set[str] = set()
 
@@ -908,12 +915,6 @@ def _read_derived_types(
     parents: dict[str, str | None] = {}
     overrides: dict[str, set[str]] = {}
     finalizes = False
-
-    def register(assignment: _AssignmentBinding, found: Callees) -> None:
-        """Keep the declaring type and visibility of the generic."""
-        type_assignments.setdefault(assignment.scope, []).append(
-            _bind_operation(found, assignment_owner=assignment.owner)
-        )
 
     for lookup in lookups:
         owner = lookup.list_scopes()[0]
@@ -924,8 +925,6 @@ def _read_derived_types(
                 header = require_part(item, "Derived_Type_Stmt")
                 (name,) = list_declared_names(header)
                 parents[name] = get_extended_type(header)
-                specific_bindings: dict[str, Callees] = {}
-                assignment_bindings: list[_AssignmentBinding] = []
                 default = "public"
                 for binding in walk(item):
                     if kind_of(binding) == "Binding_Private_Stmt":
@@ -944,7 +943,6 @@ def _read_derived_types(
                             specific.attributes,
                             known,
                         )
-                        specific_bindings[specific.name] = found
                         bound.setdefault(specific.name, []).append(found)
                         overrides.setdefault(name, set()).update(
                             callee.routine for callee in found.routines
@@ -971,12 +969,6 @@ def _read_derived_types(
                             )
                     elif kind_of(binding) == "Proc_Component_Def_Stmt":
                         pointer_components.update(list_declared_names(binding))
-
-                for assignment in assignment_bindings:
-                    if assignment.name in specific_bindings:
-                        register(assignment, specific_bindings[assignment.name])
-                    else:
-                        inherited.append(assignment)
             elif kind == "Proc_Decl":
                 target = get_initial_target(item)
                 if kind_of(target) == "Name":
@@ -1001,10 +993,16 @@ def _read_derived_types(
 
     bindings = {name: join_callees(found) for name, found in bound.items()}
 
-    # For inherited and deferred bindings, keep all possible implementations.
-    for assignment in inherited:
+    # A child can override the specific binding without repeating its
+    # parent's generic.
+    # Keep every implementation until the export matches the receiver.
+    for assignment in assignment_bindings:
         if assignment.name in bindings:
-            register(assignment, bindings[assignment.name])
+            type_assignments.setdefault(assignment.scope, []).append(
+                _bind_operation(
+                    bindings[assignment.name], assignment_owner=assignment.owner
+                )
+            )
 
     for name, listed in generic.items():
         found = [bindings[each] for each in listed if each in bindings]
@@ -1029,15 +1027,9 @@ def _read_derived_types(
             if _extends_outside(name, parents)
             for routine in routines
         ),
-        operators={
-            spec: join_callees(found) for spec, found in operators.items()
-        },
-        assignments={
-            key: join_callees(group) for key, group in assignments.items()
-        },
-        type_assignments={
-            key: join_callees(group) for key, group in type_assignments.items()
-        },
+        operators=_join_callee_groups(operators),
+        assignments=_join_callee_groups(assignments),
+        type_assignments=_join_callee_groups(type_assignments),
         defines_final=finalizes,
         # A polymorphic object of a type without FINAL may be of an
         # extension with FINAL, or with a component of one.
