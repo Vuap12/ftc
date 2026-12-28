@@ -1254,6 +1254,7 @@ def test_nest_without_order_that_keeps_each_value_is_not_split(body):
         ("k,j,i", True),
         # Several iterations share an element.
         ("i,j,1", False),
+        # Only bare iterators are known to give each iteration its own.
         ("i,j+k,k", False),
     ],
 )
