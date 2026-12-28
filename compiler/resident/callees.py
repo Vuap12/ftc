@@ -1829,6 +1829,20 @@ def _infer_subscript_rank(
     return OperandRank(count, exact)
 
 
+def _find_rank_argument(
+    actuals: Sequence[Base], dummies: Sequence[str], wanted: str
+) -> Base | None:
+    """Find the argument that determines rank, by position or keyword."""
+    return next(
+        (
+            value
+            for value, key in pair_actuals(dummies, actuals)
+            if key == wanted
+        ),
+        None,
+    )
+
+
 class OperandRanks(NamedTuple):
     """Infer ranks of assignment operands with the current source bindings."""
 
@@ -1862,20 +1876,18 @@ class OperandRanks(NamedTuple):
         first = (
             "mask" if name in _REDUCED_RESULTS or name == "parity" else "array"
         )
-        source = next(
-            (
-                value
-                for value, key in pair_actuals((first,), actuals)
-                if key == first
-            ),
-            None,
-        )
+        source = _find_rank_argument(actuals, (first,), first)
         rank = self.infer_rank(source) if source is not None else _UNKNOWN_RANK
         with_dim = OperandRank(max(0, rank.minimum - 1), rank.exact)
-        if get_keyword(candidate) is not None:
+        if (
+            get_keyword(candidate) is not None
+            or first == "mask"
+            or name == "norm2"
+        ):
             return with_dim
 
         # Only an integer scalar can supply DIM.
+        candidate = unwrap_parentheses(candidate)
         typed = _read_operand_type(candidate, candidate, self.scopes)
         if typed is not None:
             if typed.category == _Category.LOGICAL or typed.rank:
@@ -1883,6 +1895,13 @@ class OperandRanks(NamedTuple):
             return with_dim
         if self.infer_rank(candidate).minimum:
             return without_dim
+        if kind_of(candidate) == "Intrinsic_Function_Reference":
+            conversion = get_reference_name(candidate)
+            if means_intrinsic(conversion, candidate, self.scopes):
+                if conversion == "logical":
+                    return without_dim
+                if conversion in {"int", "nint", "floor", "ceiling"}:
+                    return with_dim
         if without_dim == with_dim:
             return without_dim
         return OperandRank(
@@ -1905,11 +1924,11 @@ class OperandRanks(NamedTuple):
             and get_reference_name(shape) == "shape"
             and means_intrinsic("shape", shape, self.scopes)
         ):
-            for source, key in pair_actuals(
-                ("source", "kind"), list_actual_arguments(shape)
-            ):
-                if key == "source":
-                    return self.infer_rank(source)
+            source = _find_rank_argument(
+                list_actual_arguments(shape), ("source", "kind"), "source"
+            )
+            if source is not None:
+                return self.infer_rank(source)
         return OperandRank(1, exact=False)
 
     def _infer_selection_rank(self, value: Base) -> OperandRank:
@@ -1970,20 +1989,25 @@ class OperandRanks(NamedTuple):
                 return OperandRank(2)
             return OperandRank(1, exact=False)
         if name == "reshape":
-            for value, key in pair_actuals(("source", "shape"), actuals):
-                if key == "shape":
-                    return self._infer_reshape_rank(value)
+            shape = _find_rank_argument(actuals, ("source", "shape"), "shape")
+            if shape is not None:
+                return self._infer_reshape_rank(shape)
             return OperandRank(1, exact=False)
         if name in {"cshift", "eoshift", "spread", "unpack"}:
-            first = {"spread": "source", "unpack": "vector"}.get(name, "array")
-            wanted = "mask" if name == "unpack" else first
-            for value, key in pair_actuals((first, "mask"), actuals):
-                if key == wanted:
-                    rank = self.infer_rank(value)
-                    return OperandRank(
-                        max(1, rank.minimum + (name == "spread")), rank.exact
-                    )
-            return OperandRank(1, exact=False)
+            if name == "unpack":
+                source = _find_rank_argument(
+                    actuals, ("vector", "mask"), "mask"
+                )
+            elif name == "spread":
+                source = _find_rank_argument(actuals, ("source",), "source")
+            else:
+                source = _find_rank_argument(actuals, ("array",), "array")
+            if source is None:
+                return OperandRank(1, exact=False)
+            rank = self.infer_rank(source)
+            if name == "spread":
+                return OperandRank(rank.minimum + 1, rank.exact)
+            return OperandRank(max(1, rank.minimum), rank.exact)
         if name == "transfer":
             mold = _UNKNOWN_RANK
             for value, dummy in pair_actuals(
