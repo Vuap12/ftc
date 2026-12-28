@@ -42,9 +42,9 @@ elements it also assigns, so a statement is rewritten only when
   another or none: the nest runs where the array is allocated with that
   shape already, and the statement as it stands where it is not.
 
-Anything else stays as it is, with the reason in the record. So does every
-array assignment in a WHERE construct or in a FORALL, where Fortran allows no
-loop.
+Anything else stays as it is, with the reason in the record. So does an array
+assignment in a WHERE construct or in a FORALL, where Fortran allows no loop.
+A target that ``_find_assigned_array`` does not find has no record.
 """
 
 from __future__ import annotations
@@ -391,7 +391,8 @@ def _find_assigned_array(target: Base, names: Names) -> str | None:
 
     * a scalar, an element or a component;
     * a vector subscript without a section, as in ``a(list)``;
-    * an array that the sources do not declare;
+    * an array that the sources do not declare with all its attributes (see
+      ``Names.is_array``);
     * working storage of the routine (see ``Names.is_private``).
     """
     kind = kind_of(target)

@@ -171,9 +171,8 @@ Supported operations include `SUM`, `MAXVAL` and `MINVAL` with optional `MASK`, 
 `ANY`, `ALL` and `SPREAD` along a constant dimension.
 **FTC rewrites REAL `MAXVAL` and `MINVAL` only outside Nests.** Calls in the loop can prevent this rewrite.
 Assignments in `WHERE` constructs and in both forms of `FORALL` stay as written, since Fortran allows
-no loop there. Outside Nests, `array_statements` gives the `reason` for each assignment to a whole array
-or a section such as `a(1:n,j)`, unless `section_operations` already gives one. It has no record for
-components, local working arrays or vector subscripts without a section, as in `a(list)`.
+no loop there. `array_statements` gives the `reason` for assignments it would consider outside the construct,
+unless `section_operations` already gives one.
 Outside those constructs, a one-line `where (b > 0) a = b` can still become a Nest.
 
 ### Scratch storage
