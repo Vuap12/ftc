@@ -258,8 +258,8 @@ def test_rejected_span_publishes_first_unless_caller_supplies_its_text(
     block
       use fort_resident_application, only: resident
       if (resident%active) call resident%publish()
-  mask=0
     end block
+  mask=0
 """
     ) in generated
     assert (
