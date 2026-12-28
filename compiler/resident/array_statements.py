@@ -63,7 +63,6 @@ from compiler.frontend.syntax import (
     find_parent_past,
     find_statement_of,
     get_assignment_target,
-    get_assignment_value,
     get_condition,
     get_conditional_statement,
     get_literal_kind,
@@ -391,7 +390,7 @@ def _find_assigned_array(target: Base, names: Names) -> str | None:
     Returns None for
 
     * a scalar, an element or a component;
-    * the elements that a vector subscript names, as in ``a(list)``;
+    * a vector subscript without a section, as in ``a(list)``;
     * an array that the sources do not declare;
     * working storage of the routine (see ``Names.is_private``).
     """
@@ -1910,25 +1909,6 @@ def _write_section_statement(
     )
 
 
-def _names_section_operation(statement: Base, nested: bool) -> bool:
-    """
-    Check whether an assignment names a reduction or, in a nest (``nested``),
-    a section with a bound such as ``a(1:n)``.
-
-    It may still hold no operation of run-time extent (see
-    ``_is_section_operation``).
-    """
-    return bool(
-        _list_outermost_reductions(get_assignment_value(statement))
-    ) or (
-        nested
-        and any(
-            kind_of(item) == "Subscript_Triplet" and not is_whole_axis(item)
-            for item in walk(statement)
-        )
-    )
-
-
 def _is_section_operation(statement: Base, names: Names, nested: bool) -> bool:
     """
     Check whether ``lower_section_operations`` records a statement in a WHERE
@@ -1947,7 +1927,7 @@ def _is_section_operation(statement: Base, names: Names, nested: bool) -> bool:
             statement, names, Numbered(Prefix.SECTION_LOOP), set(), "", nested
         )
     except Unchanged:
-        return _names_section_operation(statement, nested)
+        return True
     return written is not None
 
 
@@ -2112,16 +2092,14 @@ def lower_section_operations(
                         )
             except Unchanged as reason:
                 # The numbers that the statement took are free again.
-                # It is recorded only where it holds such an operation.
                 numbers.taken = taken
-                if _names_section_operation(statement, nested):
-                    records.append(
-                        {
-                            "routine": scope.qualified,
-                            "line": first,
-                            "reason": str(reason),
-                        }
-                    )
+                records.append(
+                    {
+                        "routine": scope.qualified,
+                        "line": first,
+                        "reason": str(reason),
+                    }
+                )
                 continue
 
             if written is None:
