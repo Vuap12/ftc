@@ -39,6 +39,7 @@ from fparser.common.readfortran import (
 from fparser.two.Fortran2003 import (
     Execution_Part,
     Function_Subprogram,
+    Generic_Binding,
     Internal_Subprogram_Part,
     Main_Program0,
     Module_Stmt,
@@ -180,6 +181,15 @@ def load_parser() -> type[Program]:
         # Only after CONTAINS, where a routine list cannot appear.
         Base.subclasses["Module_Subprogram"].append(Separate_Module_Subprogram)
         Base.subclasses[End_Routine_Stmt.__name__] = []
+
+        # fparser 0.2.5 skips three characters at => in a generic binding.
+        # Supply the space it assumes so run=>one,two keeps the name one.
+        match_binding = Generic_Binding.match
+
+        def match_generic_binding(string: str):
+            return match_binding(string.replace("=>", "=> ", 1))
+
+        Generic_Binding.match = staticmethod(match_generic_binding)
 
         # Without a PROGRAM statement, fparser drops the other units.
         parser.match = staticmethod(_match_units)

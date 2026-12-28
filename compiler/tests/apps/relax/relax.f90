@@ -9,6 +9,14 @@ program relax
   integer :: n, sweeps, sweep, i, j, unit
   character(32) :: argument
 
+  interface
+    subroutine damp(a, m, top)
+      integer, intent(in) :: m
+      real(kind(1d0)), intent(inout) :: a(0:m+1, 0:m+1)
+      real(kind(1d0)), intent(out) :: top
+    end subroutine
+  end interface
+
   n = 64
   sweeps = 40
   if (command_argument_count() >= 1) then

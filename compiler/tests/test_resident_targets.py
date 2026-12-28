@@ -219,6 +219,16 @@ def test_unprepared_callback_interface_accepts_unbound_routine(
     check_syntax(tmp_path, {"api.f90": API, **texts})
 
 
+def check_client(tmp_path, module):
+    """Compile the client with its matching interface and return its source."""
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
+    check_syntax(tmp_path, texts)
+    return texts["client.f90"]
+
+
 def test_callback_argument_requires_target_through_renamed_import(tmp_path):
     module = dedent("""\
         module client
@@ -230,11 +240,7 @@ def test_callback_argument_requires_target_through_renamed_import(tmp_path):
         {work}
         end module
         """).format(work=WORK)
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
-    check_syntax(tmp_path, texts)
+    check_client(tmp_path, module)
 
 
 @pytest.mark.parametrize("inherit", [False, True])
@@ -341,12 +347,8 @@ def test_pointer_initializer_transmits_binding_through_callback_and_call(
         end subroutine
         end module
         """).format(work=WORK)
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
-    assert "TARGET :: y(3)" in texts["client.f90"]
-    check_syntax(tmp_path, texts)
+    client = check_client(tmp_path, module)
+    assert "TARGET :: y(3)" in client
 
 
 @pytest.mark.parametrize("declaration", [False, True])
@@ -379,28 +381,12 @@ def test_external_definition_matches_explicit_interface_by_position(
 
 
 def test_external_c_interface_cannot_take_required_target(tmp_path):
-    module = dedent("""\
-        module m
-        interface
-        subroutine outside(a) bind(c)
-        integer, intent(in) :: a(3)
-        end subroutine
-        end interface
-        contains
-        subroutine work(x) bind(c)
-        integer, intent(in) :: x(3)
-        !$fort observe(x)
-        end subroutine
-        subroutine choose()
-        procedure(outside), pointer :: p
-        p => work
-        end subroutine
-        end module
-        """)
     with pytest.raises(
         ValueError, match=r"(?i)work\(x\).*TARGET.*outside\(a\).*BIND\(C\)"
     ):
-        prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+        prepare_sources(
+            tmp_path, [RESIDENT / "target_external_c.f90"], ("m::choose",)
+        )
 
 
 @pytest.mark.parametrize(
@@ -410,6 +396,16 @@ def test_external_c_interface_cannot_take_required_target(tmp_path):
         "q => p%run",
         "w%p%run => work",
         "q => w%p%run",
+        "w%parent%p%run => work",
+        "copied = child(run=work)",
+        dedent("""\
+            associate (v => p)
+            v%run => work
+            end associate"""),
+        dedent("""\
+            associate (v => w%p)
+            v%run => work
+            end associate"""),
         "p = callbacks(42,work)",
         "p = callbacks(run=work)",
     ],
@@ -424,8 +420,12 @@ def test_pointer_component_in_block_uses_declared_interface(
         integer :: field=1
         procedure(work_i), nopass, pointer :: run
         end type
-        type :: wrapper
+        type :: parent
         type(callbacks) :: p
+        end type
+        type, extends(parent) :: wrapper
+        end type
+        type, extends(callbacks) :: child
         end type
         contains
         {work}
@@ -433,17 +433,14 @@ def test_pointer_component_in_block_uses_declared_interface(
         block
           type(callbacks) :: p
           type(wrapper) :: w
+          type(child) :: copied
           procedure(work), pointer :: q
           {assignment}
         end block
         end subroutine
         end module
         """).format(work=WORK, assignment=assignment)
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
-    check_syntax(tmp_path, texts)
+    check_client(tmp_path, module)
 
 
 def test_implicit_call_cannot_follow_bound_external_definition(tmp_path):
@@ -482,46 +479,39 @@ def test_block_pointer_matches_unseen_routine_with_explicit_interface(tmp_path):
         end subroutine
         end module
         """).format(work=WORK)
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
-    assert "TARGET :: b(3)" in texts["client.f90"]
-    check_syntax(tmp_path, texts)
+    client = check_client(tmp_path, module)
+    assert "TARGET :: b(3)" in client
 
 
 def test_user_binding_named_bind_forwards_only_registered_argument(tmp_path):
-    module = dedent("""\
-        module m
-        type :: callbacks
-        contains
-        procedure, nopass :: bind => work
-        end type
-        contains
-        subroutine work(x, y)
-        integer, intent(in) :: x(3), y(3)
-        !$fort observe(y)
-        end subroutine
-        subroutine run(first, second)
-        integer, intent(in) :: first(3), second(3)
-        type(callbacks) :: p
-        call p%bind(first, second)
-        end subroutine
-        end module
-        """)
-    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
-    text = texts["m.f90"]
+    _, texts = prepare_sources(
+        tmp_path, [RESIDENT / "target_user_bind.f90"], ("m::work",)
+    )
+    text = texts["target_user_bind.f90"]
     assert "TARGET :: second(3)" in text
     assert "TARGET :: first" not in text
     check_syntax(tmp_path, texts)
 
 
-def test_generic_call_excludes_incompatible_overload(tmp_path):
-    module = dedent("""\
-        module m
+@pytest.mark.parametrize("binding", [None, " => ", "=>"])
+def test_generic_call_excludes_incompatible_overload(tmp_path, binding):
+    generic = (
+        dedent("""\
         interface run
         module procedure work, quiet
-        end interface
+        end interface""")
+        if binding is None
+        else dedent(f"""\
+        type :: callbacks
+        contains
+        procedure, nopass :: one => work
+        procedure, nopass :: two => quiet
+        generic :: run{binding}one,two
+        end type""")
+    )
+    module = dedent("""\
+        module m
+        {generic}
         contains
         {work}
         subroutine quiet(y)
@@ -530,11 +520,17 @@ def test_generic_call_excludes_incompatible_overload(tmp_path):
         subroutine choose(first, second)
         integer, intent(in) :: first(3)
         real, intent(in) :: second(3)
-        call run(first)
-        call run(second)
+        {receiver}
+        call {run}(first)
+        call {run}(second)
         end subroutine
         end module
-        """).format(work=WORK)
+        """).format(
+        work=WORK,
+        generic=generic,
+        receiver="type(callbacks) :: obj" if binding else "",
+        run="obj%run" if binding else "run",
+    )
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
     text = texts["m.f90"]
     assert "TARGET :: first(3)" in text
@@ -543,32 +539,10 @@ def test_generic_call_excludes_incompatible_overload(tmp_path):
 
 
 def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
-    module = dedent("""\
-        module m
-        type :: active
-        contains
-        procedure, nopass :: run => work
-        end type
-        type :: passive
-        contains
-        procedure, nopass :: run => quiet
-        end type
-        contains
-        {work}
-        subroutine quiet(y)
-        integer, intent(in) :: y(3)
-        end subroutine
-        subroutine choose(first, second)
-        integer, intent(in) :: first(3), second(3)
-        type(active) :: p
-        type(passive) :: q
-        call p%run(first)
-        call q%run(second)
-        end subroutine
-        end module
-        """).format(work=WORK)
-    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
-    text = texts["m.f90"]
+    _, texts = prepare_sources(
+        tmp_path, [RESIDENT / "target_unrelated_types.f90"], ("m::work",)
+    )
+    text = texts["target_unrelated_types.f90"]
     assert "TARGET :: first(3)" in text
     assert "INTENT(IN) :: second(3)" in text
     check_syntax(tmp_path, texts)
@@ -660,12 +634,8 @@ def test_matching_routines_match_their_callback_interfaces(tmp_path):
         end subroutine
         end module
         """).format(work=WORK)
-    _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
-    )
-    assert "TARGET :: a(3)" in texts["api.f90"]
-    assert "TARGET :: b(3)" in texts["client.f90"]
-    check_syntax(tmp_path, texts)
+    client = check_client(tmp_path, module)
+    assert "TARGET :: b(3)" in client
 
 
 def test_defined_operations_forward_arrays_by_position(tmp_path):
@@ -674,3 +644,42 @@ def test_defined_operations_forward_arrays_by_position(tmp_path):
     )
     assert "TARGET :: y(3), z(3)" in texts["target_operations.f90"]
     check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("attribute", ["", ", pointer"])
+def test_pointer_interface_follows_procedure_declaration(tmp_path, attribute):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine choose()
+        procedure(work_i){attribute} :: ext
+        procedure(ext), pointer :: p
+        p => work
+        end subroutine
+        end module
+        """).format(work=WORK, attribute=attribute)
+    check_client(tmp_path, module)
+
+
+@pytest.mark.parametrize(
+    "assignment", ["obj%p => work", "obj = callbacks(work)", "q => obj%p"]
+)
+def test_implicit_pointer_component_reports_conflict(tmp_path, assignment):
+    module = dedent("""\
+        module m
+        type :: callbacks
+        procedure(), nopass, pointer :: p
+        end type
+        contains
+        {work}
+        subroutine choose()
+        type(callbacks) :: obj
+        procedure(work), pointer :: q
+        {assignment}
+        end subroutine
+        end module
+        """).format(work=WORK, assignment=assignment)
+    with pytest.raises(ValueError, match=r"(?i)work\(x\).*explicit interface"):
+        prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))

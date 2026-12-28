@@ -1042,6 +1042,10 @@ class Scopes:
         if path is None:
             return None
 
+        return self.follow_path(path, at)
+
+    def follow_path(self, path: Sequence[str], at: Base) -> _Start | None:
+        """Follow associate names to the variable and components they select."""
         return self._follow(self.find(path[0], at), path[1:])
 
     def _follow(

@@ -124,10 +124,8 @@ def test_main_program_with_its_time_loop_is_prepared(tmp_path):
     )
     assert "call damp(u, n, top)" in sweeps
 
-    # An external routine's dummies get no TARGET: its callers have no
-    # interface to learn it from.
-    damp = text[text.index("subroutine damp") :]
-    assert "TARGET" not in damp.split("integer :: i, j")[0]
+    # The binding in damp requires TARGET on the definition and its interface.
+    assert text.count("TARGET :: a(") == 2
     assert "ALLOCATABLE, TARGET :: u" in text
 
 

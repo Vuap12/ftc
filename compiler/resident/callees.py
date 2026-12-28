@@ -2317,7 +2317,7 @@ def _resolve_declared(
         return Callees((Callee(qualified),))
 
     declaration = _find_routine_declaration(node, name)
-    if declaration is not None:
+    if declaration is not None and not declares_routine_pointers(declaration):
         return _resolve_declared_routine(
             name, declaration, lookup.enter(node), routines
         )
@@ -2379,7 +2379,7 @@ def _may_redirect_call(body: Base) -> bool:
 
 def _find_routine_declaration(node: Base, name: str) -> Base | None:
     """
-    Find the PROCEDURE declaration of the external routine ``name``.
+    Find the PROCEDURE declaration of a routine or procedure pointer.
 
     For example, ``procedure(work_i) :: work`` declares an external routine.
     Adding POINTER would declare a procedure pointer.
@@ -2390,7 +2390,6 @@ def _find_routine_declaration(node: Base, name: str) -> Base | None:
             for statement in _list_specification_statements(node)
             if kind_of(statement) == "Procedure_Declaration_Stmt"
             and name in list_declared_names(statement)
-            and not declares_routine_pointers(statement)
         ),
         None,
     )
@@ -2445,13 +2444,22 @@ def find_declared_interface(
 
     None for ``procedure() :: work`` and where the sources do not show it.
     """
-    interface = get_routine_interface(declaration)
-    found = None if interface is None else lookup.find_meaning(interface)
-    if not isinstance(found, Declared):
-        return None
-    return _find_interface_named(
-        lookup.modules.resolver.find_declaring_node(found), found.name
-    )
+    # A declaration can name another PROCEDURE declaration, as in
+    # procedure(work_i) :: ext followed by procedure(ext), pointer :: p.
+    seen: set[int] = set()
+    while id(declaration) not in seen:
+        seen.add(id(declaration))
+        interface = get_routine_interface(declaration)
+        found = None if interface is None else lookup.find_meaning(interface)
+        if not isinstance(found, Declared):
+            return None
+        owner = lookup.modules.resolver.find_declaring_node(found)
+        alias = _find_routine_declaration(owner, found.name)
+        if alias is None:
+            return _find_interface_named(owner, found.name)
+        declaration = alias
+        lookup = lookup.enter(owner)
+    return None
 
 
 def _find_interface_named(node: Base, name: str) -> Base | None:
