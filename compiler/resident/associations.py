@@ -108,7 +108,7 @@ from compiler.frontend.syntax import (
     read_index_scope,
     unwrap_substring,
     walk_ancestors,
-    walk_nodes,
+    walk_variable_names,
 )
 from compiler.resident.editing import (
     Edit,
@@ -501,7 +501,7 @@ def _can_replace_rank_aliases(
     construct: Base, aliases: set[str], lines: Sequence[str]
 ) -> bool:
     """
-    Check that text substitution sees the same names as the parser.
+    Compare the words to replace with the variable names in the body.
 
     A keyword can look like an alias on the page, as in DO when the
     association is do => v. With a name split across lines, replacing
@@ -515,10 +515,13 @@ def _can_replace_rank_aliases(
     words = Counter(
         word for word in re.findall(r"\w+", code) if word in aliases
     )
+
+    # A continuation can separate a component from its percent sign
+    # or a keyword from the opening parenthesis of an argument list.
     names = Counter(
         str(item).lower()
-        for item in walk_nodes(_list_body(construct))
-        if kind_of(item) == "Name" and str(item).lower() in aliases
+        for item in walk_variable_names(_list_body(construct))
+        if str(item).lower() in aliases
     )
     return words == names
 

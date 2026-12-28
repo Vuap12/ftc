@@ -289,6 +289,28 @@ def check_rank_source(tmp_path, source):
     check_host_only_rank_nest(tmp_path, prepared)
 
 
+@pytest.mark.parametrize("parameter", ["resident", "c_loc", "fort_local", "k"])
+def test_rank_guard_needs_no_runtime_access(tmp_path, parameter):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..), a(:)
+          integer :: i
+          integer, parameter :: {parameter} = 1
+          select rank (v => x)
+          rank ({parameter})
+            do i = 1, 10
+              a(i) = v(i)
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    check_rank_source(tmp_path, source)
+
+
 @pytest.mark.parametrize("bound", ["size(v)", "int(v(1))"])
 def test_rank_access_precedes_block_declarations(tmp_path, bound):
     source = dedent(f"""\

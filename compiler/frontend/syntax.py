@@ -2563,6 +2563,14 @@ def is_variable_name(node: Base, non_variable_ids: set[int]) -> bool:
     return kind_of(node) == "Name" and id(node) not in non_variable_ids
 
 
+def walk_variable_names(node: NodeOrSequence) -> Iterator[Base]:
+    """Yield names that can refer to variables in the enclosing scope."""
+    other = collect_other_names(node)
+    for item in walk_nodes(node):
+        if is_variable_name(item, other):
+            yield item
+
+
 class IndexScope(NamedTuple):
     """Indices local to a construct and the parts where they are visible."""
 
@@ -2601,7 +2609,7 @@ def read_index_scope(node: Base) -> IndexScope:
     return IndexScope(construct, indices, body)
 
 
-def collect_other_names(node: Base) -> set[int]:
+def collect_other_names(node: NodeOrSequence) -> set[int]:
     """
     Collect the ids of the names in ``node`` that are no variables of the
     scope.

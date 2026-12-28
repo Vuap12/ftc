@@ -112,7 +112,6 @@ from compiler.frontend.openmp import is_ordinary_comment
 from compiler.frontend.resolver import Resolver
 from compiler.frontend.syntax import (
     ASSOCIATION_HEADERS,
-    collect_other_names,
     find_header,
     find_index_of,
     find_parent_begun_by,
@@ -127,7 +126,6 @@ from compiler.frontend.syntax import (
     get_reference_name,
     get_source_line,
     is_inside,
-    is_variable_name,
     kind_of,
     list_children,
     list_constructor_values,
@@ -135,8 +133,8 @@ from compiler.frontend.syntax import (
     parse_fortran_once,
     require_part,
     walk_ancestors,
-    walk_nodes,
     walk_parent_pairs,
+    walk_variable_names,
     widen_to_one_line_if,
 )
 from compiler.frontend.uses import read_use_statement
@@ -1543,11 +1541,9 @@ class _Routine:
             # argument, even through a nested ASSOCIATE.
             if is_inside(nest, {"Select_Rank_Construct"}, self.execution):
                 scopes = Scopes(self.scope, self.names)
-                non_variable_ids = collect_other_names(nest)
                 if any(
                     scopes.is_associate_name(str(item).lower(), nest)
-                    for item in walk_nodes(nest)
-                    if is_variable_name(item, non_variable_ids)
+                    for item in walk_variable_names(nest)
                 ):
                     continue
 

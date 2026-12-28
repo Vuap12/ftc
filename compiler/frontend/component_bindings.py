@@ -32,19 +32,17 @@ from compiler.frontend.syntax import (
     ASSOCIATION_HEADERS,
     KEYWORD_ARGUMENTS,
     NodeOrSequence,
-    collect_other_names,
     find_part,
     get_association_header,
     get_extended_type,
     get_intrinsic_type_spec,
-    is_variable_name,
     kind_of,
     list_associations,
     list_children,
     list_declared_names,
     list_type_parameters,
     parse_alone,
-    walk_nodes,
+    walk_variable_names,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.integers import fits_integer
@@ -1203,11 +1201,8 @@ def find_assumed_rank_reference(
     if not scope.has_assumed_rank():
         return None
 
-    non_variable_ids = collect_other_names(node)
-    for item in walk_nodes(node):
-        if is_variable_name(item, non_variable_ids) and (
-            find_assumed_rank_scope(analysis, scope, item) is not None
-        ):
+    for item in walk_variable_names(node):
+        if find_assumed_rank_scope(analysis, scope, item) is not None:
             return item
     return None
 

@@ -1265,10 +1265,7 @@ class _ArrayUses:
         skipped = {*inquired, *self.moved}
         scope = find_source_scope(self.analysis, node, self.routine.scope)
 
-        # SELECT RANK itself only inspects the descriptor.
-        has_assumed_rank = (
-            kind_of(node) != "Select_Rank_Stmt" and scope.has_assumed_rank()
-        )
+        has_assumed_rank = scope.has_assumed_rank()
 
         # Check indirect calls too, as a fixed-rank wrapper may pass
         # the caller's array to an assumed-rank Routine.
