@@ -22,7 +22,6 @@ from fparser.two.utils import Base, NoMatchError, walk
 
 from compiler.frontend.arguments import (
     Actual,
-    find_sole_actual,
     list_explicit_dummies,
     map_actual_arguments,
     pair_actuals,
@@ -249,8 +248,7 @@ _INQUIRY_ARGUMENTS = {
     "storage_size": ("a", "kind"),
 }
 
-# Those whose result is a scalar where only their mask is given, no DIM:
-# ``any(a > 0)``.
+# Reductions give a scalar without DIM and lower the mask rank with it.
 _REDUCED_RESULTS = {
     "all": _Category.LOGICAL,
     "any": _Category.LOGICAL,
@@ -2083,16 +2081,26 @@ def _read_intrinsic_result(
     """
     name = str(get_designator(reference)).lower()
     category = _SCALAR_RESULTS.get(name)
+    rank = 0
     if name in _REDUCED_RESULTS:
-        dummies = _INQUIRY_ARGUMENTS.get(name, ("mask", "dim"))
-        arguments = map_actual_arguments(
-            dummies, list_actual_arguments(reference)
-        )
-        if arguments and "dim" not in arguments:
-            category = _REDUCED_RESULTS[name]
+        arguments = _map_reduction(name, reference)
+        if not arguments or "mask" not in arguments:
+            return None
+        category = _REDUCED_RESULTS[name]
+        if "dim" in arguments:
+            mask = _read_operand_type(arguments["mask"], at, scopes)
+            if mask is None or not mask.rank:
+                return None
+            rank = mask.rank - 1
     if category is None or not means_intrinsic(name, at, scopes):
         return None
-    return _OperandType(category, 0)
+    return _OperandType(category, rank)
+
+
+def _map_reduction(name: str, reference: Base) -> dict[str, Base] | None:
+    """Map MASK and DIM, including the optional KIND of COUNT."""
+    dummies = _INQUIRY_ARGUMENTS.get(name, ("mask", "dim"))
+    return map_actual_arguments(dummies, list_actual_arguments(reference))
 
 
 def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
@@ -2242,10 +2250,78 @@ def _read_arithmetic_type(operands: Sequence[_IntrinsicType]) -> _IntrinsicType:
     return _IntrinsicType(base, max(kind for kind in kinds if kind is not None))
 
 
+def _read_result_kind(
+    arguments: Mapping[str, Base], lookup: VisibleNames
+) -> int | None:
+    """Read an intrinsic function's optional KIND argument."""
+    if "kind" not in arguments:
+        return DEFAULT_KIND
+    return _evaluate_selector(str(arguments["kind"]), lookup)
+
+
+def _read_intrinsic_actual(
+    value: Base, at: Base, scopes: Scopes
+) -> _ActualType | None:
+    """Read the result of a scalar inquiry, reduction or conversion."""
+    conversion = str(get_designator(value)).lower()
+    result = _read_intrinsic_result(value, at, scopes)
+    if result is not None:
+        base = "logical" if result.category == _Category.LOGICAL else "integer"
+        kind = DEFAULT_KIND
+        if conversion in {"all", "any"}:
+            arguments = _map_reduction(conversion, value)
+            mask = arguments.get("mask") if arguments else None
+            argument = (
+                _read_actual_type(mask, at, scopes)
+                if mask is not None
+                else None
+            )
+            kind = (
+                argument.intrinsic.kind
+                if argument and argument.intrinsic
+                else None
+            )
+        elif dummies := _INQUIRY_ARGUMENTS.get(conversion):
+            arguments = map_actual_arguments(
+                dummies, list_actual_arguments(value)
+            )
+            kind = (
+                _read_result_kind(arguments, scopes.names.look_at(at))
+                if arguments
+                else None
+            )
+        return _ActualType(result.rank, _IntrinsicType(base, kind))
+
+    if conversion not in {"int", "real", "logical"} or not means_intrinsic(
+        conversion, at, scopes
+    ):
+        return None
+
+    name = "l" if conversion == "logical" else "a"
+    arguments = map_actual_arguments(
+        (name, "kind"), list_actual_arguments(value)
+    )
+    if not arguments or name not in arguments:
+        return None
+    operand = _read_actual_type(arguments[name], at, scopes)
+    if operand is None:
+        return None
+
+    kind = _read_result_kind(arguments, scopes.names.look_at(at))
+    if conversion == "real" and "kind" not in arguments:
+        # REAL of a complex value preserves the kind of its real part.
+        if operand.intrinsic is None:
+            kind = None
+        elif operand.intrinsic.base == "complex":
+            kind = operand.intrinsic.kind
+    base = "integer" if conversion == "int" else conversion
+    return _ActualType(operand.rank, _IntrinsicType(base, kind))
+
+
 def _read_actual_type(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
-    """Read the type and rank of a reference or a signed literal."""
+    """Read the type and rank of an actual argument where known."""
     value = unwrap_parentheses(value)
     if kind_of(value) in _INTRINSIC_OPERATIONS:
         operands = []
@@ -2282,65 +2358,8 @@ def _read_actual_type(
         and str(get_designator(value)).lower() in _SCALAR_RESULTS
         and means_intrinsic(str(get_designator(value)).lower(), at, scopes)
     ):
-        conversion = str(get_designator(value)).lower()
-        result = _read_intrinsic_result(value, at, scopes)
-        if result is not None:
-            base = (
-                "logical" if result.category == _Category.LOGICAL else "integer"
-            )
-            kind = DEFAULT_KIND
-            if conversion in {"all", "any"}:
-                mask = find_sole_actual(get_argument_list(value), "mask")
-                argument = (
-                    _read_actual_type(mask, at, scopes)
-                    if mask is not None
-                    else None
-                )
-                kind = (
-                    argument.intrinsic.kind
-                    if argument and argument.intrinsic
-                    else None
-                )
-            elif dummies := _INQUIRY_ARGUMENTS.get(conversion):
-                arguments = map_actual_arguments(
-                    dummies, list_actual_arguments(value)
-                )
-                if not arguments:
-                    kind = None
-                elif "kind" in arguments:
-                    kind = _evaluate_selector(
-                        str(arguments["kind"]), scopes.names.look_at(at)
-                    )
-            return _ActualType(result.rank, _IntrinsicType(base, kind))
+        return _read_intrinsic_actual(value, at, scopes)
 
-        if conversion not in {"int", "real", "logical"} or not means_intrinsic(
-            conversion, at, scopes
-        ):
-            return None
-
-        name = "l" if conversion == "logical" else "a"
-        arguments = map_actual_arguments(
-            (name, "kind"), list_actual_arguments(value)
-        )
-        if not arguments or name not in arguments:
-            return None
-        operand = _read_actual_type(arguments[name], at, scopes)
-        if operand is None:
-            return None
-
-        kind = DEFAULT_KIND
-        if "kind" in arguments:
-            kind = _evaluate_selector(
-                str(arguments["kind"]), scopes.names.look_at(at)
-            )
-        elif conversion == "real":
-            # REAL of a complex value preserves the kind of its real part.
-            if operand.intrinsic is None:
-                kind = None
-            elif operand.intrinsic.base == "complex":
-                kind = operand.intrinsic.kind
-        base = "integer" if conversion == "int" else conversion
-        return _ActualType(operand.rank, _IntrinsicType(base, kind))
     base = _LITERAL_TYPES.get(kind_of(value).removeprefix("Signed_"))
     if base is None:
         reference = _read_reference_type(value, at, scopes)

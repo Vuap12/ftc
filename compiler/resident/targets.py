@@ -103,7 +103,7 @@ class TargetSource(NamedTuple):
     ordinary: "TargetSource | None" = None
 
 
-def _registers_array(call: Call, node: Base, scopes: Scopes) -> bool:
+def _requires_array_address(call: Call, node: Base, scopes: Scopes) -> bool:
     """Distinguish runtime functions from user bindings with the same name."""
     # A list gather identifies a dummy table by its own address.
     # A pointer component can have a target independent of its parent.
@@ -934,9 +934,10 @@ class _Targets:
     def require(self, scopes: Scopes, value: Base, node: Base) -> None:
         dummy = self.find_dummy(scopes, get_actual_value(value), node)
         if dummy:
+            owner = self.scopes[dummy.scope]
             self.required[dummy] = _Binding(
-                f"{scopes.routine.qualified}({dummy.name})",
-                read_header(scopes.routine.node),
+                f"{owner.qualified}({dummy.name})",
+                read_header(owner.list_scopes()[0]),
             )
 
     def forward_interface(
@@ -1094,7 +1095,7 @@ class _Targets:
                     value = find_sole_actual(get_argument_list(address), "x")
                     if value is not None:
                         self.require(scopes, value, node)
-        elif _registers_array(call, node, scopes):
+        elif _requires_array_address(call, node, scopes):
             values = next(
                 (
                     arg
@@ -1149,8 +1150,17 @@ class _Targets:
             if accepted and isinstance(candidate, MissingBody):
                 matched_missing_body = True
 
+        # A generated call to resident%held only checks an address.
+        # An imported routine with no visible interface may forward it.
+        opaque = method is None and any(
+            code.interface is None
+            and not code.described
+            and not code.defines_operation
+            for code in call.callees.outside
+        )
         if (
-            matched_missing_body
+            opaque
+            or matched_missing_body
             or call.callees.unresolved
             or call.callees.dummies
         ):

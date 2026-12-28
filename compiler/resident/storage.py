@@ -1047,6 +1047,16 @@ def write_targets(
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
 
+    def collect(scope: Base) -> set[str]:
+        return _collect_bindable_names(
+            scope,
+            own=own,
+            dummies=collect_dummy_names(scope),
+            required=None
+            if required is None
+            else required.get(id(scope), set()),
+        )
+
     # A conditional type or attribute can hide a missing TARGET in a
     # build without OpenMP.
     # Match the two declarations by header lines.
@@ -1066,27 +1076,13 @@ def write_targets(
     parts = walk(tree, Fortran2003.Specification_Part)
     scopes = {id(scope): scope for scope in map(get_parent, parts)}
     for scope in scopes.values():
-        bindable = _collect_bindable_names(
-            scope,
-            own=own,
-            dummies=collect_dummy_names(scope),
-            required=None
-            if required is None
-            else required.get(id(scope), set()),
-        )
+        bindable = collect(scope)
         common = set()
         plain = None
         if ordinary_scopes and kind_of(scope) in _OWNERS:
             plain = ordinary_scopes.get(read_scope_span(scope))
             if plain is not None:
-                common = _collect_bindable_names(
-                    plain,
-                    own=own,
-                    dummies=collect_dummy_names(plain),
-                    required=None
-                    if required is None
-                    else required.get(id(plain), set()),
-                )
+                common = collect(plain)
                 if common:
                     unconditional.extend(_promote_targets(lines, scope, common))
 

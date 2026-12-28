@@ -339,6 +339,46 @@ def test_unknown_call_keeps_possible_binding_but_c_interface_stays_unchanged(
     check_syntax(tmp_path, texts)
 
 
+@pytest.mark.parametrize(
+    "imports",
+    ["use api", "use api, only: unknown", "use api, only: run => unknown"],
+)
+def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
+    api = dedent("""\
+        module api
+        contains
+        subroutine unknown(cb,v)
+        interface
+        subroutine cb(w)
+        integer,intent(in),target :: w(3)
+        end subroutine
+        end interface
+        integer,intent(in),target :: v(3)
+        call cb(v)
+        end subroutine
+        end module
+        """)
+    name = "run" if "=>" in imports else "unknown"
+    module = dedent(f"""\
+        module m
+        {imports}
+        implicit none
+        contains
+        subroutine choose(x)
+        integer,intent(in) :: x(3)
+        call {name}(work,x)
+        end subroutine
+        subroutine work(y)
+        integer,intent(in),target :: y(3)
+        !$fort observe(y)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    assert "TARGET :: x(3)" in texts["m.f90"]
+    check_syntax(tmp_path, {"api.f90": api, **texts})
+
+
 def test_pointer_initializer_transmits_binding_through_callback_and_call(
     tmp_path,
 ):
@@ -1099,6 +1139,12 @@ OVERLOADS = (
     OverloadCase("all(v==1)", "flag", "logical(8) :: flag", "logical(4)"),
     OverloadCase("any(mask)", "flag", "logical(4) :: flag", "logical(8)"),
     OverloadCase("count(v==1,kind=4)", "flag", "integer(8) :: flag"),
+    OverloadCase("count(v==1,dim=1,kind=4)", "flag", "integer(8) :: flag"),
+    OverloadCase("count(v==1,1,4)", "flag", "integer(8) :: flag"),
+    OverloadCase(
+        "count(matrix==1,1)", "flag", "integer :: flag", "integer,dimension(:)"
+    ),
+    OverloadCase("any(mask,1)", "flag", "logical(4) :: flag", "logical(8)"),
     OverloadCase("1+2", "flag", "real :: flag"),
     OverloadCase("int(1.)", "flag", "real :: flag"),
     OverloadCase(
@@ -1220,6 +1266,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         type(wrapper) :: box
         complex(8) :: c
         logical(8) :: mask(1)
+        integer :: matrix(1,1)
         character(kind=1) :: ch
         integer :: n, v(1)
         procedure(quiet_i),pointer :: p
