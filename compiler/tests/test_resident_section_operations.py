@@ -4,7 +4,7 @@ for.
 """
 
 from operator import itemgetter
-from textwrap import dedent
+from textwrap import dedent, indent
 from typing import NamedTuple
 
 import pytest
@@ -799,3 +799,126 @@ def test_equal_reductions_in_one_expression_stay():
         write_column_loop("a(1, j) = sum(b(:, j)) + sum(b(:, j))")
     )
     assert lower_section_operations(source, ["work::step"]) == (source, [])
+
+
+def write_column_source(statement):
+    """Write a loop over the columns of two integer arrays."""
+    return dedent("""\
+        module columns
+        implicit none
+        contains
+        subroutine step(a, b, n)
+          integer, intent(in) :: n, b(n,n)
+          integer, intent(inout) :: a(n,n)
+          integer :: i, j
+          do j = 1, n
+        {body}
+          end do
+        end subroutine
+        end module
+        """).format(body=indent(statement, "    "))
+
+
+COLUMN_PRODUCT = "a(1:n, j) = b(1:n, j) * sum(b(:, j))"
+
+
+@pytest.mark.parametrize(
+    ("statement", "loops", "first_column"),
+    [
+        (COLUMN_PRODUCT, ["sum", "assignment"], [36, 27, 18]),
+        ("if (j > 1) " + COLUMN_PRODUCT, ["sum", "assignment"], [1, 2, 3]),
+        (
+            "a(1:n, j) = b(1:n, j) * sum(a(:, j))",
+            ["sum", "assignment"],
+            [-24, -18, -12],
+        ),
+        (
+            COLUMN_PRODUCT + " + count(b(:, j) > 0)",
+            ["sum", "count", "assignment"],
+            [36, 27, 18],
+        ),
+        (
+            "a(:, j) = b(1:n, j) * sum(b(:, j))",
+            ["sum", "assignment"],
+            [36, 27, 18],
+        ),
+        ("a(1:n, j) = sum(b(:, j))", ["sum", "assignment"], [-9, -9, -9]),
+        (
+            "a(1:n, j) = b(1:n, max(1, count(b(:, j) > 0)))",
+            ["count", "assignment"],
+            [-4, -3, -2],
+        ),
+    ],
+)
+def test_section_assignment_with_reduction_becomes_one_entry(
+    tmp_path, statement, loops, first_column
+):
+    source = write_column_source(statement)
+    prepared, _ = prepare_sources(
+        tmp_path, {"columns.f90": source}, ("columns::step",)
+    )
+    assert prepared["section_operations"] == [
+        {
+            "source": str(tmp_path / "columns.f90"),
+            "routine": "columns::step",
+            "line": 9,
+            "loops": loops,
+        }
+    ]
+    assert prepared["selection"]["entries"] == 1
+    assert prepared["selection"]["rejected"] == []
+
+    text, _ = lower_section_operations(source, ["columns::step"])
+    before, after = run_before_and_after(
+        tmp_path, source, RESIDENT / "section_operations/columns_main.f90", text
+    )
+    assert after == before
+    assert list(map(int, after[:3])) == first_column
+
+
+@pytest.mark.parametrize(
+    ("statement", "reason"),
+    [
+        (
+            "a(2:n, j) = sum(b(:, j)) + a(1:n-1, j)",
+            "it reads other elements of a than it assigns",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + missing",
+            "missing is not declared in the project's sources with all its attributes",
+        ),
+        (
+            "a(1:n, j) = sum(b(:, j)) + FORT_aop1",
+            "fort_aop1 is not declared in the project's sources with all its attributes",
+        ),
+    ],
+)
+def test_rejected_section_keeps_reduction_and_names_source(statement, reason):
+    source = write_column_source(statement)
+    text, records = lower_section_operations(source, ["columns::step"])
+    assert records == [
+        {"routine": "columns::step", "line": 9, "reason": reason}
+    ]
+    assert text == source
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "a(:, j) = b(:, j) * sum(b(:, j))",
+        "a(1, j) = b(1, j) * sum(b(1:n, j))",
+        dedent("""\
+            i = sum(b(:, j))
+            a(1:n, j) = b(1:n, j) * i"""),
+    ],
+)
+def test_column_reduction_without_combined_loops_keeps_entry(
+    tmp_path, statement
+):
+    prepared, _ = prepare_sources(
+        tmp_path,
+        {"columns.f90": write_column_source(statement)},
+        ("columns::step",),
+    )
+    assert prepared["selection"]["entries"] == 1
+    assert prepared["selection"]["rejected"] == []

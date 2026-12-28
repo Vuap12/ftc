@@ -179,6 +179,7 @@ def _collect_operands(
     found: list[Base],
     scalar_arrays: set[str] | None = None,
     spread: bool = False,
+    reductions: Collection[str] = (),
 ) -> None:
     """
     Collect the array-valued references of an expression into ``found``.
@@ -202,7 +203,7 @@ def _collect_operands(
         return
 
     if kind == "Name":
-        if names.read_rank(str(node)):
+        if str(node).lower() not in reductions and names.read_rank(str(node)):
             found.append(node)
     elif kind == "Part_Ref":
         base = str(node.items[0])
@@ -221,7 +222,7 @@ def _collect_operands(
 
         for item in list_subscripts(node):
             if kind_of(item) != "Subscript_Triplet":
-                _require_scalar(item, names)
+                _require_scalar(item, names, reductions)
     elif kind == "Intrinsic_Function_Reference":
         function = str(node.items[0]).lower()
         if spread and function == "spread":
@@ -243,11 +244,15 @@ def _collect_operands(
                     f"the intrinsic {function} is called with a keyword"
                 )
 
-            _collect_operands(item, names, found, scalar_arrays, spread)
+            _collect_operands(
+                item, names, found, scalar_arrays, spread, reductions
+            )
     elif kind in ELEMENTWISE_OPERATIONS:
         for item in node.items:
             if item is not None:
-                _collect_operands(item, names, found, scalar_arrays, spread)
+                _collect_operands(
+                    item, names, found, scalar_arrays, spread, reductions
+                )
     else:
         raise Unchanged(
             "a part of the statement is neither a scalar nor an array of this file: "
@@ -255,13 +260,15 @@ def _collect_operands(
         )
 
 
-def _require_scalar(node: Base, names: Names) -> None:
+def _require_scalar(
+    node: Base, names: Names, reductions: Collection[str]
+) -> None:
     """
     Check that a subscript names no whole array or section, as ``a(list, 1)``
     does with the array ``list``.
     """
     found: list[Base] = []
-    _collect_operands(node, names, found)
+    _collect_operands(node, names, found, reductions=reductions)
     if found:
         raise Unchanged(
             "an array is used as a subscript: " + collapse_blanks(node)
@@ -364,6 +371,7 @@ def write_nest(
     prefix: str = Prefix.ARRAY_NEST,
     shaped: Collection[str] = (),
     otherwise: Sequence[str] | None = None,
+    reductions: Collection[str] = (),
 ) -> LoopNest | None:
     """
     Write the nest of one array assignment or WHERE statement.
@@ -385,6 +393,9 @@ def write_nest(
     of each element: ``if (<mask of the element>) <assignment>``.
     The statement evaluates the mask before it assigns any element, so the mask
     may read of the assigned array only the element that is assigned.
+
+    ``reductions`` names the scalars that replace reductions in the value.
+    Their declarations will be added only once the statement has its loops.
 
     ``shaped`` are the allocatable arrays whose shape no assignment changes.
     Any other allocatable array that is assigned as a whole may get the shape
@@ -427,7 +438,9 @@ def write_nest(
     _collect_operands(target, names, [])
     operands: list[Base] = []
     scalar_arrays: set[str] = set()
-    _collect_operands(value, names, operands, scalar_arrays)
+    _collect_operands(
+        value, names, operands, scalar_arrays, reductions=reductions
+    )
     masking: list[Base] = []
     if mask is not None:
         _collect_operands(mask, names, masking, scalar_arrays)
@@ -1651,6 +1664,7 @@ def _write_section_statement(
     Raises ``Unchanged``, with the reason, where one has to stay.
     """
     written = _Written([], [], [], [])
+    reductions: set[str] = set()
     text = collapse_blanks(statement)
     for call in _list_outermost_reductions(statement.items[2]):
         reduced = _write_reduction(
@@ -1659,17 +1673,14 @@ def _write_section_statement(
         if reduced is None:
             continue
 
-        numbers.take()
+        scalar = numbers.take_name()
+        reductions.add(scalar)
         found = _find_in_code(text, [collapse_blanks(call)])
         if not found:
             raise Unchanged("the statement could not be taken apart")
 
         first = found[0]
-        text = (
-            text[: first.start()]
-            + f"{Prefix.SECTION_LOOP}{numbers.taken}"
-            + text[first.end() :]
-        )
+        text = text[: first.start()] + scalar + text[first.end() :]
         written = _Written(
             [*written.lines, *reduced.lines],
             [*written.variables, *reduced.variables],
@@ -1724,6 +1735,7 @@ def _write_section_statement(
             numbers.take(),
             indent,
             prefix=Prefix.SECTION_LOOP,
+            reductions=reductions,
         )
         if made is None:
             raise Unchanged("it assigns no array of this file")
@@ -1834,7 +1846,7 @@ def lower_section_operations(
 
     lines, edits = rewrite.lines, rewrite.edits
     records: list[SectionOperationRecord] = []
-    numbers = Numbered(Prefix.SECTION_LOOP)
+    numbers = Numbered.start_after(Prefix.SECTION_LOOP, text)
     modules = Modules.read(text, sources)
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
