@@ -753,12 +753,13 @@ def test_entry_with_old_routine_key_is_incomplete_preparation(tmp_path):
         read_preparation(base)
 
 
-def write_generated(folder, files, entries=None, sources=()):
+def write_generated(folder, files, entries=None, sources=(), rewritten=None):
     """
     Write a preparation of generated `files`, texts by path, into `folder`.
 
     `entries` gives the **Routine key** and lines of the **Entry** in each
-    folder, and `sources` the paths of the originals.
+    folder, `sources` the paths of the originals, and `rewritten` the names in
+    `resident/sources` of those that the compiler rewrote.
     Returns the side whose preparation it is.
     """
     side = Side(folder.name, "0" * 40, folder)
@@ -774,7 +775,17 @@ def write_generated(folder, files, entries=None, sources=()):
             ]
         },
         "prepared.json": {
-            "sources": [{"original": str(folder / path)} for path in sources]
+            "sources": [
+                {
+                    "original": str(folder / path),
+                    "resident": str(
+                        side.preparation / "resident/sources" / rewritten[path]
+                        if rewritten and path in rewritten
+                        else folder / path
+                    ),
+                }
+                for path in sources
+            ]
         },
     }
     texts = {path: json.dumps(record) for path, record in records.items()}
@@ -1295,7 +1306,7 @@ def test_folders_sharing_first_digits_stay_apart(tmp_path, capsys):
     )
 
 
-def write_copies(folder, texts):
+def write_source_copies(folder, texts):
     """
     Write a copy of each source in `texts`, which gives their texts by path.
 
@@ -1315,20 +1326,56 @@ def test_exchanged_copies_of_same_named_sources_count_as_changed(
     tmp_path, capsys
 ):
     first, second = "export/one/flow.f90", "export/two/flow.f90"
-    base = write_copies(tmp_path / "base", {first: "x\n", second: "y\n"})
-    head = write_copies(tmp_path / "head", {first: "y\n", second: "x\n"})
+    base = write_source_copies(tmp_path / "base", {first: "x\n", second: "y\n"})
+    head = write_source_copies(tmp_path / "head", {first: "y\n", second: "x\n"})
 
     compare_files(base, head)
     assert "2 compared, 2 changed, 0 only in base" in capsys.readouterr().out
 
 
 def test_missing_copy_is_not_paired_with_that_of_other_source(tmp_path, capsys):
-    base = write_copies(tmp_path / "base", {"export/one/flow.f90": "x\n"})
-    head = write_copies(tmp_path / "head", {"export/two/flow.f90": "x\n"})
+    base = write_source_copies(
+        tmp_path / "base", {"export/one/flow.f90": "x\n"}
+    )
+    head = write_source_copies(
+        tmp_path / "head", {"export/two/flow.f90": "x\n"}
+    )
 
     compare_files(base, head)
     assert "0 compared, 0 changed, 1 only in base, 1 only in head" in (
         capsys.readouterr().out
+    )
+
+
+def test_rewritten_source_pairs_when_other_of_same_name_is_lost(
+    tmp_path, capsys
+):
+    first, second = "export/one/flow.f90", "export/two/flow.f90"
+
+    # Only the first rewritten source of a name keeps it.
+    hashed = make_distinct_name(tmp_path / "base" / second)
+    base = write_generated(
+        tmp_path / "base",
+        {
+            "resident/sources/flow.f90": "module one\n",
+            f"resident/sources/{hashed}": "module two\n",
+        },
+        sources=[first, second],
+        rewritten={first: "flow.f90", second: hashed},
+    )
+    head = write_generated(
+        tmp_path / "head",
+        {"resident/sources/flow.f90": "module two\n"},
+        sources=[first, second],
+        rewritten={second: "flow.f90"},
+    )
+
+    compare_files(base, head)
+    assert capsys.readouterr().out == (
+        "Generated files: 1 compared, 0 changed, 1 only in base, "
+        "0 only in head\n"
+        "Generated files only in base (1):\n"
+        "  resident/sources/flow.f90\n"
     )
 
 

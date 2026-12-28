@@ -570,8 +570,7 @@ class GroupKey(NamedTuple):
 
 class FileGroup(NamedTuple):
     """
-    Generated files that share the hash in their paths, or one file whose path
-    holds none.
+    Generated files that share the hash in their paths, or one file on its own.
 
     An **Entry**'s files and the module of its **Entry nests** form a group,
     and so do the copies of one source.
@@ -792,19 +791,41 @@ def read_entry_keys(preparation: Path) -> dict[str, EntryKey]:
     return keys
 
 
-def read_copied_sources(preparation: Path, side_root: str) -> dict[str, str]:
+def read_copied_sources(
+    records: Sequence[Mapping[str, str]], side_root: str
+) -> dict[str, str]:
     """
     Read which source the copies with each hash are of.
 
-    `make_distinct_name` of the compiler hashes the path of the source, which
-    depends on the `side_root`.
+    The compiler hashes the path of the source, which depends on the
+    `side_root`.
     """
-    record = json.loads((preparation / "prepared.json").read_text())
+    from compiler.resident.files import make_distinct_name
+
     return {
-        hashlib.sha256(path.encode()).hexdigest()[:12]: path.replace(
+        make_distinct_name(Path(path)).partition("_")[0]: path.replace(
             side_root, ROOT, 1
         )
-        for path in (source["original"] for source in record["sources"])
+        for path in (record["original"] for record in records)
+    }
+
+
+def read_hashed_paths(records: Sequence[Mapping[str, str]]) -> dict[str, str]:
+    """
+    Read the path with a hash for each source that the compiler rewrote.
+
+    Its path has none if it was the first of its name, and which source is the
+    first can differ between the sides.
+    """
+    from compiler.resident.files import make_distinct_name
+
+    folder = "resident/sources"
+    return {
+        f"{folder}/{Path(record['resident']).name}": (
+            f"{folder}/{make_distinct_name(Path(record['original']))}"
+        )
+        for record in records
+        if record["resident"] != record["original"]
     }
 
 
@@ -881,7 +902,9 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
 
     try:
         entries = read_entry_keys(preparation)
-        sources = read_copied_sources(preparation, side_root)
+        records = json.loads((preparation / "prepared.json").read_text())
+        sources = read_copied_sources(records["sources"], side_root)
+        hashed_paths = read_hashed_paths(records["sources"])
     except (
         AttributeError,
         KeyError,
@@ -891,7 +914,8 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
     ) as error:
         raise SetupError(
             f"cannot tell the generated files of {side.describe()} apart by "
-            f"{ENTRIES_RECORD} and prepared.json: {error!r}"
+            f"{ENTRIES_RECORD} and prepared.json: "
+            f"{type(error).__name__}: {error}"
         ) from None
 
     entry_hashes = {
@@ -905,11 +929,12 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
             continue
 
         path = file.relative_to(preparation).as_posix()
-        key = read_group_key(path, entry_hashes, sources)
+        hashed = hashed_paths.get(path, path)
+        key = read_group_key(hashed, entry_hashes, sources)
         group = groups.setdefault(
             key, FileGroup(key.identity, entries.get(key.identity), {})
         )
-        group.files[mask_path(path)] = read_generated_file(
+        group.files[mask_path(hashed)] = read_generated_file(
             file, path, side_root, sources
         )
 
