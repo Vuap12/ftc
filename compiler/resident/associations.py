@@ -83,20 +83,22 @@ from compiler.frontend.changed_references import (
 )
 from compiler.frontend.resolver import Declared, Unknown
 from compiler.frontend.syntax import (
+    ASSOCIATION_HEADERS,
+    Association,
     find_index_of,
     find_parent_of_kind,
     find_part,
     get_actual_value,
     get_assignment_target,
+    get_association_header,
     get_counted_variable,
     get_keyword_argument,
     get_namelist_group,
     get_reference_name,
-    get_select_association,
     is_inside,
     kind_of,
     list_actual_arguments,
-    list_children,
+    list_associations,
     list_reference_parts,
     parse_fortran,
     read_base_name,
@@ -168,14 +170,6 @@ _REDUCTIONS = frozenset(
 # they are given it: ``lbound(a, 1)`` and ``lbound(a, dim=1)``, but not
 # ``lbound(a)``.
 _BOUNDS = frozenset({"lbound", "ubound"})
-
-# The constructs that give associate names, each with the statement that gives
-# them.
-_OPENINGS = {
-    "Associate_Construct": "Associate_Stmt",
-    "Select_Type_Construct": "Select_Type_Stmt",
-    "Select_Rank_Construct": "Select_Rank_Stmt",
-}
 
 
 class AssociationRecord(TypedDict, total=False):
@@ -347,7 +341,7 @@ def write_out_association(
     )
 
 
-def _list_associations(construct: Base) -> list[tuple[Base, Base]]:
+def _list_associations(construct: Base) -> list[Association]:
     """
     List the ``(associate name, selector)`` pairs of an ASSOCIATE or a SELECT
     TYPE or SELECT RANK construct.
@@ -356,17 +350,7 @@ def _list_associations(construct: Base) -> list[tuple[Base, Base]]:
     and ``(w, a(j))``. ``select type (shape)`` gives the name of its selector
     anew: its pair is ``(shape, shape)``.
     """
-    return _pair_associations(_read_opening(construct))
-
-
-def _pair_associations(opening: Base) -> list[tuple[Base, Base]]:
-    """List the associate names and selectors of one opening statement."""
-    if kind_of(opening) in {"Select_Type_Stmt", "Select_Rank_Stmt"}:
-        return [get_select_association(opening)]
-    return [
-        (item.items[0], item.items[2])
-        for item in list_children(opening.items[1])
-    ]
+    return list_associations(get_association_header(construct))
 
 
 def list_associate_names(construct: Base) -> list[str]:
@@ -375,16 +359,6 @@ def list_associate_names(construct: Base) -> list[str]:
     ``associate(p => points(j), w => a(j))``.
     """
     return [str(name).lower() for name, _ in _list_associations(construct)]
-
-
-def _read_opening(construct: Base) -> Base:
-    """
-    Read the statement that introduces the associate names.
-
-    It need not be the first node: comments before it belong to the construct
-    too.
-    """
-    return require_part(construct, _OPENINGS[kind_of(construct)])
 
 
 def _find_reason_to_keep(
@@ -542,7 +516,7 @@ def _shares_associate_lines(construct: Base, lines: Sequence[str]) -> bool:
             *walk(_list_body(construct), Associate_Construct),
         )
         for first, last in (
-            read_line_span(_read_opening(checked)),
+            read_line_span(get_association_header(checked)),
             read_line_span(checked.content[-1]),
         )
     )
@@ -592,7 +566,7 @@ def _list_inner_scopes(
     }
     for node in walk(_list_body(construct)):
         kind = kind_of(node)
-        if kind in _OPENINGS:
+        if kind in ASSOCIATION_HEADERS:
             yield _InnerScope(
                 node, set(list_associate_names(node)), _list_body(node)
             )
@@ -1262,7 +1236,10 @@ class Scopes:
 
             # A selector reads the names around its own construct.
             kind = kind_of(outer)
-            if kind in _OPENINGS and below is not _read_opening(outer):
+            if (
+                kind in ASSOCIATION_HEADERS
+                and below is not get_association_header(outer)
+            ):
                 selectors = {
                     str(associate_name).lower(): selector
                     for associate_name, selector in _list_associations(outer)
@@ -1339,8 +1316,8 @@ def list_given_names(statement: Base) -> list[GivenName]:
     type (p => a(j))``.
     """
     given = [GivenName(name, None, False) for name in _list_indices(statement)]
-    if kind_of(statement) in _OPENINGS.values():
-        for name, selector in _pair_associations(statement):
+    if kind_of(statement) in ASSOCIATION_HEADERS.values():
+        for name, selector in list_associations(statement):
             base = (
                 read_base_name(selector)
                 if kind_of(selector) in {"Name", "Part_Ref", "Data_Ref"}
@@ -1511,7 +1488,7 @@ def _read_body_span(construct: Base) -> tuple[int, int]:
     ASSOCIATE and its END ASSOCIATE statement.
     """
     return (
-        read_line_span(_read_opening(construct))[1] + 1,
+        read_line_span(get_association_header(construct))[1] + 1,
         read_line_span(construct.content[-1])[0] - 1,
     )
 
@@ -1522,7 +1499,8 @@ def _list_body(construct: Base) -> list[Base]:
     between its ASSOCIATE or SELECT TYPE statement and its END statement.
     """
     return construct.content[
-        find_index_of(construct.content, _read_opening(construct)) + 1 : -1
+        find_index_of(construct.content, get_association_header(construct))
+        + 1 : -1
     ]
 
 

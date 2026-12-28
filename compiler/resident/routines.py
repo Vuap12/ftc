@@ -41,6 +41,7 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_written_in,
     parse_fortran,
+    read_assumed_rank_specs,
     require_part,
     walk_ancestors,
     walk_nodes,
@@ -1060,7 +1061,9 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
     They are the type declarations of a routine or a module, or the component
     definitions of a derived type.
     """
-    contiguous = collect_contiguous_names(find_part(node, "Specification_Part"))
+    spec = find_part(node, "Specification_Part")
+    contiguous = collect_contiguous_names(spec)
+    assumed_rank = read_assumed_rank_specs(spec)
     found: dict[str, Declaration] = {}
     for declaration in (
         *list_type_declarations(node),
@@ -1072,8 +1075,10 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
             stripped = stripped.replace(str(dimension).lower(), "", 1)
 
         for entity in declaration.entities:
-            bounds = find_entity_shape(entity, dimension)
             name = read_entity_name(entity)
+            bounds = assumed_rank.get(name) or find_entity_shape(
+                entity, dimension
+            )
             attributes = stripped
             if name in contiguous:
                 attributes = (

@@ -126,7 +126,7 @@ _ATTRIBUTING = frozenset(
         "Data_Stmt",
         "Equivalence_Stmt",
         "Parameter_Stmt",
-        *_LISTING,
+        *(_LISTING - {"Contiguous_Stmt"}),
         *(SHAPING - {"Dimension_Stmt"}),
     }
 )
@@ -486,8 +486,8 @@ class ScopeNames(NamedTuple):
     types: frozenset[str]
 
     # Those of ``named`` that a statement other than a type declaration or a
-    # DIMENSION statement gives an attribute, a value or storage, such as
-    # ``k`` after ``save :: k`` or ``data k /1/``.
+    # DIMENSION or CONTIGUOUS statement gives an attribute, a value or
+    # storage, such as ``k`` after ``save :: k`` or ``data k /1/``.
     attributed: frozenset[str]
 
     # The names that only VOLATILE and ASYNCHRONOUS statements mention: they

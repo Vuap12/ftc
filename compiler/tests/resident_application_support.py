@@ -61,6 +61,23 @@ BOX_SELECTION = Selection(
 )
 
 
+RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
+
+
+def list_prepared_fortran(prepared: PreparedProject) -> list[Path]:
+    """List runtime modules, Entry interfaces and host sources."""
+    return [
+        RUNTIME / "scoped_memory.f90",
+        RUNTIME / "resident_domain.f90",
+        RUNTIME / "resident_application.f90",
+        *(
+            Path(entry) / "shared_interface.f90"
+            for entry in prepared["entries"]
+        ),
+        *(Path(row["resident"]) for row in prepared["sources"]),
+    ]
+
+
 def find_fortran_compiler():
     return shutil.which("gfortran-15") or shutil.which("gfortran")
 

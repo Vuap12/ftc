@@ -32,15 +32,15 @@ from compiler.frontend.syntax import (
     KEYWORD_ARGUMENTS,
     NodeOrSequence,
     find_part,
+    get_association_header,
     get_extended_type,
     get_intrinsic_type_spec,
-    get_select_association,
     kind_of,
+    list_associations,
     list_children,
     list_declared_names,
     list_type_parameters,
     parse_alone,
-    require_part,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.integers import fits_integer
@@ -1144,12 +1144,7 @@ class _ConstructScopes:
             "Associate_Construct",
             "Select_Rank_Construct",
         }:
-            header = require_part(
-                node,
-                "Select_Rank_Stmt"
-                if kind_of(node) == "Select_Rank_Construct"
-                else "Associate_Stmt",
-            )
+            header = get_association_header(node)
             child = self.build_association_scope(node, header, scope, path)
             for index, item in enumerate(list_children(node)):
                 # Selector expressions execute in the enclosing scope.
@@ -1202,16 +1197,16 @@ class _ConstructScopes:
         child.qualified = (
             self.routine.qualified + "$associate:" + ".".join(map(str, path))
         )
+        associations = list_associations(header)
         if kind_of(header) == "Select_Rank_Stmt":
-            child.assumed_rank.add(
-                str(get_select_association(header).name).lower()
+            child.assumed_rank.update(
+                str(item.name).lower() for item in associations
             )
             return child
 
         try:
-            for association in list_children(header.items[1]):
-                alias, _, selector = association.items
-                alias = str(alias).lower()
+            for name, selector in associations:
+                alias = str(name).lower()
                 binding = self.resolve_selector(scope, selector)
                 if alias in child.bindings:
                     raise CompilationError(
@@ -1223,10 +1218,7 @@ class _ConstructScopes:
                 child.bindings[alias] = projected
         except CompilationError:
             child.bindings = {}
-            child.hidden = {
-                str(association.items[0]).lower()
-                for association in list_children(header.items[1])
-            }
+            child.hidden = {str(item.name).lower() for item in associations}
         return child
 
     def resolve_selector(self, scope: Scope, selector: Base) -> Binding:

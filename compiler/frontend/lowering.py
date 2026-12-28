@@ -50,7 +50,6 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_written_in,
     open_file_reader,
-    read_entity_name,
     read_implicit_types,
     require_header,
     run_parser,
@@ -1190,11 +1189,10 @@ class _Lowerer:
             self.build_declared_name(
                 node,
                 entity,
-                replace(attributes, contiguous=True)
-                if contiguous and read_entity_name(entity) in contiguous
-                else attributes,
+                attributes,
                 arguments,
                 kinds,
+                contiguous,
             )
             for entity in entities.items
         ]
@@ -1282,6 +1280,7 @@ class _Lowerer:
         attributes: _DeclarationAttributes,
         arguments: set[str],
         kinds: KindScope,
+        contiguous: set[str],
     ) -> _Declaration:
         """
         Check one name of a declaration statement and build its record.
@@ -1316,7 +1315,7 @@ class _Lowerer:
                 raise self.make_error("LOGICAL arrays are unsupported", node)
 
             bounds = self.read_array_bounds(node, shape, name, arguments, kinds)
-        elif attributes.contiguous:
+        elif attributes.contiguous or name in contiguous:
             raise self.make_error("CONTIGUOUS requires an array", node)
 
         intent = attributes.intent

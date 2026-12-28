@@ -31,6 +31,7 @@ from compiler.frontend.syntax import (
     get_assignment_target,
     get_construct_name,
     get_left_construct_name,
+    get_select_alias,
     kind_of,
     list_children,
     require_part,
@@ -275,7 +276,10 @@ def collect_other_names(node: Base) -> set[int]:
             )
         elif kind == "Procedure_Designator":
             found.add(id(item.items[2]))
-        elif kind in {"Actual_Arg_Spec", "Component_Spec", "Select_Rank_Stmt"}:
+        elif kind == "Select_Rank_Stmt":
+            if (alias := get_select_alias(item)) is not None:
+                found.add(id(alias))
+        elif kind in {"Actual_Arg_Spec", "Component_Spec"}:
             found.add(id(item.items[0]))
     return found
 

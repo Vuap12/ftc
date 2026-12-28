@@ -172,17 +172,45 @@ def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
         return ([*content, *leading],)
 
 
-class SelectAssociation(NamedTuple):
-    """The name and selector introduced by SELECT RANK or SELECT TYPE."""
+# The statement introducing the associate names of each construct.
+ASSOCIATION_HEADERS = {
+    "Associate_Construct": "Associate_Stmt",
+    "Select_Type_Construct": "Select_Type_Stmt",
+    "Select_Rank_Construct": "Select_Rank_Stmt",
+}
+
+
+def get_association_header(construct: Base) -> Base:
+    """Read the opening statement, past any leading comments."""
+    return require_part(construct, ASSOCIATION_HEADERS[kind_of(construct)])
+
+
+class Association(NamedTuple):
+    """An associate name and the expression it stands for."""
 
     name: Base
     selector: Base
 
 
-def get_select_association(statement: Base) -> SelectAssociation:
-    """Read the association, using the selector itself for SELECT RANK (x)."""
-    name, selector = statement.items
-    return SelectAssociation(selector if name is None else name, selector)
+def get_select_alias(statement: Base) -> Base | None:
+    """Read the explicit alias in SELECT RANK or SELECT TYPE, if given."""
+    alias, _ = statement.items
+    return alias
+
+
+def list_associations(header: Base) -> list[Association]:
+    """Read associations, using the selector itself for SELECT RANK (x)."""
+    if kind_of(header) == "Associate_Stmt":
+        _, associations = header.items
+        return [
+            Association(name, selector)
+            for name, _, selector in (
+                item.items for item in list_children(associations)
+            )
+        ]
+
+    name, selector = header.items
+    return [Association(selector if name is None else name, selector)]
 
 
 class Select_Rank_Stmt(StmtBase):
@@ -292,7 +320,8 @@ class Implicit_Stmt(StmtBase):
 
         text = match[1].strip().upper()
         specs = [item.strip() for item in text.split(",")] if text else []
-        if set(specs) - {"TYPE", "EXTERNAL"} or len(specs) != len(set(specs)):
+        unique = set(specs)
+        if unique - {"TYPE", "EXTERNAL"} or len(specs) != len(unique):
             return None
         return (tuple(specs),)
 
@@ -1744,6 +1773,17 @@ def get_array_specs(statement: Base) -> dict[str, Base | None]:
         )
         specs[str(name).lower()] = spec
     return specs
+
+
+def read_assumed_rank_specs(spec: Base | None) -> dict[str, Base]:
+    """Read assumed-rank specs from DIMENSION or TARGET statements."""
+    return {
+        name: shape
+        for statement in list_children(spec)
+        if kind_of(statement) in {"Dimension_Stmt", "Target_Stmt"}
+        for name, shape in get_array_specs(statement).items()
+        if isinstance(shape, Assumed_Rank_Spec)
+    }
 
 
 def _inherit_declarations(header: Base) -> Iterator[Base]:

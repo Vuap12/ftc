@@ -84,6 +84,7 @@ def test_assumed_rank_gives_no_axes():
         declared = narrow(names.find(name), Declaration)
         assert declared.rank is None
         assert declared.axes is None
+        assert names.own[name].rank is None
 
 
 # A module of a function and of an array that another name may reach.

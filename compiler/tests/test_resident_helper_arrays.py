@@ -82,3 +82,29 @@ def test_two_callers_share_interpolation_helper_with_different_bounds(tmp_path):
     )
     assert prepared["selection"]["rejected"] == []
     assert prepared["selection"]["entries"] == 1
+
+
+def test_embedded_helper_keeps_contiguous_statement(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        pure real function get_value(x, i)
+          real, intent(in) :: x(:)
+          contiguous :: x
+          integer, intent(in) :: i
+          get_value = x(i)
+        end function
+        subroutine fill(a, b)
+          real, contiguous, intent(in) :: a(:)
+          real, intent(out) :: b(:)
+          integer :: i
+          do i = 1, 10
+            b(i) = get_value(a, i)
+          end do
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    (entry,) = prepared["entries"]
+    assert "CONTIGUOUS :: x" in read_entry_source(entry)

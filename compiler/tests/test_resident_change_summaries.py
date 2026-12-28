@@ -4720,3 +4720,22 @@ def test_host_implicit_typing_controls_possible_host_writes(
         end module
         """)
     assert summarize_changes([source])["m::host::inner"].is_known() is known
+
+
+def test_contiguous_statement_preserves_intent_in_across_calls():
+    source = dedent("""\
+        module m
+        real :: values(10)
+        contains
+          subroutine read_values(x)
+            real, intent(in) :: x(:)
+            contiguous :: x
+          end subroutine
+          subroutine step()
+            call read_values(values)
+          end subroutine
+        end module
+        """)
+    summary = summarize_changes([source])["m::step"]
+    assert summary.is_known()
+    assert not summary.variables

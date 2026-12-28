@@ -65,6 +65,7 @@ from compiler.frontend.syntax import (
     list_children,
     list_dummy_argument_names,
     list_written_in,
+    read_assumed_rank_specs,
     read_entity_name,
     require_header,
     require_part,
@@ -764,6 +765,8 @@ class SourceEffects:
         scope.kinds = KindScope(
             spec, scope.parent.kinds if scope.parent else None
         )
+        separate = read_assumed_rank_specs(spec)
+        scope.assumed_rank = set(separate)
         issues: list[str] = []
         for node in list_children(spec):
             name = kind_of(node)
@@ -781,15 +784,9 @@ class SourceEffects:
                 scope.externals.update(
                     str(item).lower() for item in list_children(node.items[-1])
                 )
-            elif name == "Dimension_Stmt":
-                shapes = get_array_specs(node)
-                for variable, shape in shapes.items():
-                    if kind_of(shape) == "Assumed_Rank_Spec":
-                        scope.assumed_rank.add(variable)
-                    else:
-                        issues.append(
-                            f"specification effect unavailable: {name}"
-                        )
+            elif name in {"Dimension_Stmt", "Target_Stmt"}:
+                if get_array_specs(node).keys() - separate.keys():
+                    issues.append(f"specification effect unavailable: {name}")
             elif name == "Type_Declaration_Stmt":
                 self._declare(scope, node, arguments, qualified)
             elif name not in {
@@ -801,9 +798,6 @@ class SourceEffects:
             }:
                 issues.append(f"specification effect unavailable: {name}")
 
-        # DIMENSION can follow or precede the type declaration.
-        for name in scope.assumed_rank:
-            scope.bindings.pop(name, None)
         for name in collect_contiguous_names(spec):
             if name in scope.bindings:
                 scope.bindings[name].attributes |= {"contiguous"}
@@ -884,6 +878,7 @@ class SourceEffects:
             shape = find_entity_shape(entity, dimension)
             if kind_of(shape) == "Assumed_Rank_Spec":
                 scope.assumed_rank.add(variable)
+            if variable in scope.assumed_rank:
                 continue
 
             dimensions = (

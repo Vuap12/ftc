@@ -1,7 +1,6 @@
 """Fortran declarations shared by lowering and resident preparation."""
 
 import subprocess
-from pathlib import Path
 from textwrap import dedent
 
 import pytest
@@ -18,6 +17,7 @@ from compiler.resident.routines import (
 )
 from compiler.tests.frontend_support import write_module
 from compiler.tests.resident_application_support import (
+    list_prepared_fortran,
     prepare_sources,
     require_fortran,
 )
@@ -125,17 +125,12 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
     assert f"select rank ({selector})" in texts["m.f90"].lower()
     assert "implicit none (type, external)" in texts["m.f90"].lower()
 
-    runtime = Path(__file__).resolve().parents[1] / "runtime"
     subprocess.run(
         [
             require_fortran(),
             "-fsyntax-only",
             "-ffree-line-length-none",
-            runtime / "scoped_memory.f90",
-            runtime / "resident_domain.f90",
-            runtime / "resident_application.f90",
-            Path(prepared["entries"][0]) / "shared_interface.f90",
-            prepared["sources"][0]["resident"],
+            *list_prepared_fortran(prepared),
         ],
         cwd=tmp_path,
         check=True,
@@ -150,6 +145,9 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
         dedent("""\
             real :: x
             dimension x(..)"""),
+        dedent("""\
+            real :: x
+            target x(..)"""),
     ],
 )
 def test_assumed_rank_inquiry_keeps_only_dependent_nest_on_host(
@@ -302,3 +300,28 @@ def test_lowering_rejects_contiguous_scalar(tmp_path, attribute, statement):
         """)
     with pytest.raises(CompilationError, match="CONTIGUOUS requires an array"):
         lower_file(write_module(tmp_path, routine), "fill")
+
+
+def test_contiguous_statement_allows_inlining(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(a)
+          real, intent(inout) :: a(:)
+          contiguous :: a
+          integer :: i
+          do i = 1, 10
+            a(i) = a(i) + 1
+          end do
+        end subroutine
+        subroutine step(values)
+          real, contiguous, intent(inout) :: values(:)
+          call fill(values)
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(
+        tmp_path, {"m.f90": source}, ("m::step",), inline=("m::fill",)
+    )
+    assert prepared["selection"]["entries"] == 1

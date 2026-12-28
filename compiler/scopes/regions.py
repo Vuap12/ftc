@@ -834,9 +834,9 @@ def _check_assumed_rank(
         if not scope.has_assumed_rank():
             continue
 
-        others = collect_other_names(node)
+        non_variable_ids = collect_other_names(node)
         for name in _walk_variable_names(node):
-            if id(name) in others:
+            if id(name) in non_variable_ids:
                 continue
 
             local = find_source_scope(analysis, name, scope)
