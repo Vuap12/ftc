@@ -5,6 +5,7 @@ from textwrap import dedent, indent
 import pytest
 from fparser.two.Fortran2003 import Call_Stmt
 
+from compiler.frontend.call_bindings import OriginalActualType
 from compiler.frontend.syntax import (
     list_actual_arguments,
     parse_fortran,
@@ -14,8 +15,10 @@ from compiler.resident.callees import OperandRank, OperandRanks
 from compiler.resident.change_summaries import read_call_model
 
 
-def infer_rank(expression, *, imports="", declarations="") -> OperandRank:
-    """Ask the call model what it can prove without a resolved result type."""
+def infer_rank(
+    expression, *, imports="", declarations="", result_type=None
+) -> OperandRank:
+    """Infer rank with an optional resolved type for the whole expression."""
     source = dedent(f"""\
         subroutine step()
           {imports}
@@ -29,9 +32,11 @@ def infer_rank(expression, *, imports="", declarations="") -> OperandRank:
     model = read_call_model([source], [tree], ())
     (call,) = walk_nodes(tree, Call_Stmt)
     (value,) = list_actual_arguments(call)
-    ranks = OperandRanks(
-        model.scopes["$external::step"], find_source_type=lambda _: None
-    )
+
+    def find_source_type(operand):
+        return result_type if operand is value else None
+
+    ranks = OperandRanks(model.scopes["$external::step"], find_source_type)
     return ranks.infer_rank(value)
 
 
@@ -72,7 +77,9 @@ def test_sum_distinguishes_dimension_from_mask(argument, keyword, expected):
         ("matmul(a, a)", "matmul(matrix_b=a, matrix_a=a)", 2),
     ],
 )
-def test_keyword_order_preserves_rank(positional, keyword, expected):
+def test_positional_and_keyword_calls_have_same_rank(
+    positional, keyword, expected
+):
     assert infer_rank(positional) == OperandRank(expected)
     assert infer_rank(keyword) == OperandRank(expected)
 
@@ -134,8 +141,13 @@ def test_defined_addition_can_return_scalar_for_vector_operand():
             type(box) :: total
           end function
         end interface""")
+
     # Without a resolved result type the vector alone cannot prove rank one.
     assert infer_rank("b + v", declarations=declarations) == OperandRank(
         0, exact=False
     )
+    scalar = OriginalActualType("type(box)", kind=None, rank=0)
+    assert infer_rank(
+        "b + v", declarations=declarations, result_type=scalar
+    ) == OperandRank(0)
     assert infer_rank("i + v", declarations=declarations) == OperandRank(1)
