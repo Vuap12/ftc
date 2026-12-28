@@ -469,6 +469,46 @@ def test_outer_associate_keeps_type_guard_inside_rank_branch(tmp_path, alias):
     check_rank_source(tmp_path, source)
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "values(i)",
+        dedent("""\
+            val&
+            &ues(i)"""),
+        "values(i) + obj%w",
+        dedent("""\
+            values(i) + &
+            obj%w"""),
+    ],
+)
+def test_unrelated_continuation_keeps_fixed_rank_entry(tmp_path, expression):
+    expression = indent(expression, " " * 14).lstrip()
+    source = dedent(f"""\
+        module m
+        implicit none
+        type p
+          real :: w
+        end type
+        contains
+        subroutine fill(a, values, obj)
+          real, intent(inout) :: a(:)
+          real, intent(in) :: values(:)
+          type(p), intent(in) :: obj
+          integer :: i
+          do i = 1, 10
+            associate (w => a)
+              w(i) = {expression}
+            end associate
+          end do
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_fill(tmp_path, source)
+    assert prepared["selection"]["entries"] == 1
+    check_prepared_fortran(tmp_path, prepared)
+
+
 @pytest.mark.parametrize("outer", [True, False])
 @pytest.mark.parametrize("alias", ["w", "resident"])
 def test_fixed_rank_association_keeps_entry_around_rank_guard(

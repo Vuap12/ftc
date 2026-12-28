@@ -499,19 +499,54 @@ def _find_reason_to_keep(
     return None
 
 
+def _compile_alias_pattern(aliases: Collection[str]) -> re.Pattern[str]:
+    """Match possible uses of associate names on one source line."""
+    # Capture a percent sign separated from the name by blanks
+    # and skip the names introduced by an inner ASSOCIATE (``p =>``).
+    return re.compile(
+        r"(%\s*)?(?<![%\w])("
+        + "|".join(map(re.escape, aliases))
+        + r")(?!\w)(?!\s*=>)",
+        re.IGNORECASE,
+    )
+
+
+def _is_alias_reference(match: re.Match[str]) -> bool:
+    """Tell whether the matched name can refer to an associate."""
+    # The keyword of an argument (``f(x, p = 1)``) is no use of the name.
+    before, after = (
+        match.string[: match.start()].rstrip(),
+        match.string[match.end() :].lstrip(),
+    )
+    keyword = (
+        before.endswith(("(", ","))
+        and after.startswith("=")
+        and not after.startswith("==")
+    )
+    return not match.group(1) and not keyword
+
+
 def _can_replace_aliases(construct: Base, aliases: set[str], code: str) -> bool:
     """
-    Compare the words to replace with the variable names in the body.
+    Compare substitution candidates with the variable names in the body.
 
     A keyword can look like an alias on the page, as in DO when the
     association is do => v. With a name split across lines, replacing
     only a fragment can silently bind a different array.
     """
-    if re.search(r"\w&\s*\n\s*&\w", code):
-        return False
+    # The parser omits directives and comments from variable references.
+    code = re.sub(r"![^\n]*", "", code)
+    for word in re.findall(r"\w+(?:&\s*&\w+)+", code):
+        parts = re.split(r"&\s*&", word)
+        if not aliases.isdisjoint(parts) or "".join(parts) in aliases:
+            return False
 
+    pattern = _compile_alias_pattern(aliases)
     words = Counter(
-        word for word in re.findall(r"\w+", code) if word in aliases
+        match.group(2)
+        for line in code.splitlines()
+        for match in pattern.finditer(line)
+        if _is_alias_reference(match)
     )
 
     # A continuation can separate a component from its percent sign
@@ -1532,31 +1567,14 @@ def _write_out(construct: Base, lines: Sequence[str]) -> dict[int, str]:
 
     inner_names = _map_inner_names(construct)
 
-    # A name of its own: not a component (after ``%``, with blanks or without),
-    # nor the associate name in an inner ASSOCIATE statement (``p =>``).
-    pattern = re.compile(
-        r"(%\s*)?(?<![%\w])("
-        + "|".join(map(re.escape, replacements))
-        + r")(?!\w)(?!\s*=>)",
-        re.IGNORECASE,
-    )
+    pattern = _compile_alias_pattern(replacements)
 
     def replace_name(match: re.Match[str], hiding: Collection[str]) -> str:
         name = match.group(2).lower()
 
-        # The keyword of an argument (``f(x, p = 1)``) is no use of the name.
-        before, after = (
-            match.string[: match.start()].rstrip(),
-            match.string[match.end() :].lstrip(),
-        )
-        keyword = (
-            before.endswith(("(", ","))
-            and after.startswith("=")
-            and not after.startswith("==")
-        )
         return (
             match.group(0)
-            if match.group(1) or keyword or name in hiding
+            if name in hiding or not _is_alias_reference(match)
             else replacements[name]
         )
 
