@@ -311,6 +311,38 @@ def test_rank_guard_needs_no_runtime_access(tmp_path, guard_name):
     check_rank_source(tmp_path, source)
 
 
+@pytest.mark.parametrize(
+    ("control", "entries"),
+    [("concurrent (j=1:2)", 0), ("concurrent (j=1:2, j>1)", 0), ("j=1,2", 1)],
+)
+def test_rank_access_stays_outside_concurrent_loop(tmp_path, control, entries):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, z)
+          real :: x(..), z(:,:)
+          integer :: i, j
+          select rank (v => x)
+          rank (1)
+            do {control}
+              do i = 1, 10
+                z(i,j) = v(j)
+              end do
+              do i = 1, 10
+                z(i,j) = 2
+              end do
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_fill(tmp_path, source)
+    check_prepared_fortran(tmp_path, prepared)
+    check_rank_rejection(prepared)
+    assert prepared["selection"]["entries"] == entries
+
+
 @pytest.mark.parametrize("bound", ["size(v)", "int(v(1))"])
 def test_rank_access_precedes_block_declarations(tmp_path, bound):
     source = dedent(f"""\

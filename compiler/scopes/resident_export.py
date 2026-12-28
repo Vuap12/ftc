@@ -441,10 +441,18 @@ class _RoutineScan:
         """
         Scan what stands in a loop that the host runs.
 
-        Its DO statement is recorded as host code, and its body is scanned in
-        its own right.
+        Usually the DO statement is host code and the body is scanned in
+        its own right. DO CONCURRENT forbids the impure calls for Host
+        access and launching Entries, so keep the whole loop together.
         """
-        self.record_host_statements((read_do_statement(loop),), False, outer)
+        statement = read_do_statement(loop)
+        if any(
+            kind_of(item) == "Forall_Header" for item in walk_nodes(statement)
+        ):
+            self.record_host_statements((loop,), False, outer)
+            return
+
+        self.record_host_statements((statement,), False, outer)
         self.scan(tuple(list_loop_body(loop, comments=True)), outer)
 
     def _collect_reached_arrays(
