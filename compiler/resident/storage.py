@@ -604,9 +604,17 @@ _OWNERS = {
     Separate_Module_Subprogram.__name__,
 }
 
+
+class ImplicitType(NamedTuple):
+    """The type of undeclared names and where its kind names are resolved."""
+
+    dtype: str
+    scope: Base | None = None
+
+
 # The types that names have by their first letter without IMPLICIT statements.
 _DEFAULT_IMPLICIT_TYPES = {
-    letter: "INTEGER" if letter in "ijklmn" else "REAL"
+    letter: ImplicitType("INTEGER" if letter in "ijklmn" else "REAL")
     for letter in ascii_lowercase
 }
 
@@ -684,7 +692,7 @@ def _list_typing_scopes(scope: Base) -> list[Base]:
     return found
 
 
-def find_implicit_types(scope: Base) -> dict[str, str]:
+def find_implicit_types(scope: Base) -> dict[str, ImplicitType]:
     """
     Find the type that a scope gives names without a type declaration, by
     their first letter.
@@ -699,7 +707,8 @@ def find_implicit_types(scope: Base) -> dict[str, str]:
             if given is None:
                 types.clear()
             else:
-                types.update(given)
+                for letter, dtype in given.items():
+                    types[letter] = ImplicitType(dtype, host)
     return types
 
 
@@ -761,7 +770,9 @@ def _read_variables(
     if untyped:
         implicit = find_implicit_types(scope)
         types = {
-            name: implicit[name[0]] for name in untyped if name[0] in implicit
+            name: implicit[name[0]].dtype
+            for name in untyped
+            if name[0] in implicit
         }
         types.update(_read_result_type(scope))
 

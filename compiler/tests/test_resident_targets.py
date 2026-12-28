@@ -706,6 +706,15 @@ def test_generic_call_excludes_incompatible_overload(tmp_path, binding):
     check_syntax(tmp_path, texts)
 
 
+def test_implied_do_kind_uses_implicit_statement_scope(tmp_path):
+    source = RESIDENT / "target_implicit_kind.f90"
+    _, texts = prepare_sources(tmp_path, [source], ("m::work",))
+    text = texts[source.name]
+    assert "TARGET :: y(3)" in text
+    assert "INTENT(IN) :: z(3)" in text
+    check_syntax(tmp_path, texts)
+
+
 def test_component_kind_uses_declaring_scope(tmp_path):
     source = RESIDENT / "target_component_kind.f90"
     _, texts = prepare_sources(tmp_path, [source], ("m::work",))
@@ -1463,10 +1472,27 @@ OVERLOADS = (
         )
         for expression in (
             "reshape(mask,[1,1])",
+            "reshape(mask,[(1,i=1,2)])",
+            ".not.reshape(mask,[(1,i=1,2)])",
+            "all(reshape(mask,[(1,i=1,2)]),dim=1)",
+            "reshape(mask,[(1,i=1,2)]).and.mask(1)",
+            "reshape(mask,matrix(:,1))",
             "pack(mask,.true.)",
             "spread(source=mask,dim=1,ncopies=1)",
             "merge(mask,mask,.true.)",
         )
+    ),
+    OverloadCase(
+        "parity(matmul(reshape(mask,[1,1]),mask))",
+        "flag",
+        "logical(8) :: flag",
+        "logical(4)",
+    ),
+    OverloadCase(
+        "dot_product(mask,mask)", "flag", "logical(4) :: flag", "logical(8)"
+    ),
+    OverloadCase(
+        "parity(btest(v,0))", "flag", "logical(8) :: flag", "logical(4)"
     ),
     OverloadCase("[1,2]", "flag", "integer :: flag", "integer,dimension(:)"),
     OverloadCase(

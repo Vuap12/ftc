@@ -2190,6 +2190,10 @@ class OperandRank(NamedTuple):
     def is_scalar(self) -> bool:
         return self.exact and self.minimum == 0
 
+    def read_exact(self) -> int | None:
+        """Return the rank only if every dimension is known."""
+        return self.minimum if self.exact else None
+
 
 _UNKNOWN_RANK = OperandRank(0, exact=False)
 
@@ -2426,7 +2430,7 @@ class OperandRanks(NamedTuple):
             return self._infer_selection_rank(argument)
 
         name = get_reference_name(argument)
-        if name in _SCALAR_RESULTS:
+        if name in _SCALAR_RESULTS or name == "dot_product":
             return OperandRank(0)
         actuals = list_actual_arguments(argument)
         if name in BOUND_INTRINSICS:
@@ -2542,7 +2546,11 @@ def _read_operand_type(
     if kind in _INTRINSIC_OPERATIONS:
         return _read_operation_type(operand, at, scopes)
     if kind == "Intrinsic_Function_Reference":
-        return _read_intrinsic_result(operand, at, scopes)
+        result = _read_intrinsic_result(operand, at, scopes)
+        if result is None:
+            return None
+        category, rank = result
+        return _OperandType(category, rank.minimum) if rank.exact else None
     if base := _LITERAL_TYPES.get(kind):
         if kind == "Char_Literal_Constant" and get_literal_kind(operand):
             return None
@@ -2597,7 +2605,7 @@ def _read_reference_type(
 
 def _read_intrinsic_result(
     reference: Base, at: Base, scopes: Scopes
-) -> _OperandType | None:
+) -> tuple[_Category, OperandRank] | None:
     """
     Read the type and rank of the result of a reference at ``at`` to an
     intrinsic function whose result has a fixed type: LOGICAL for
@@ -2611,9 +2619,8 @@ def _read_intrinsic_result(
     if category is None or not means_intrinsic(name, at, scopes):
         return None
     if name in _SCALAR_RESULTS:
-        return _OperandType(category, 0)
-    rank = OperandRanks(scopes).infer_rank(reference)
-    return _OperandType(category, rank.minimum) if rank.exact else None
+        return category, OperandRank(0)
+    return category, OperandRanks(scopes).infer_rank(reference)
 
 
 def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
@@ -2660,7 +2667,7 @@ def _read_selected_rank(
 
     ranks = OperandRanks(scopes)
     selected = _infer_subscript_rank(parts, ranks.infer_rank)
-    return selected.minimum if selected.exact else None
+    return selected.read_exact()
 
 
 def _categorize(type_spec: str) -> _Category | None:
@@ -2733,7 +2740,9 @@ def _read_intrinsic_type(
 
 
 class _ActualType(NamedTuple):
-    rank: int
+    """An actual argument can have a known element type but unknown rank."""
+
+    rank: int | None
     intrinsic: _IntrinsicType | None
     derived: str | None = None
     owner: VisibleNames | None = None
@@ -2741,9 +2750,9 @@ class _ActualType(NamedTuple):
 
 def _read_arithmetic_type(operands: Sequence[_IntrinsicType]) -> _IntrinsicType:
     """Promote real and complex operands independently of integer kinds."""
-    floating = [item for item in operands if item.base != "integer"]
+    floating = [item for item in operands if item.base in {"real", "complex"}]
     kinds = [item.kind for item in floating or operands]
-    base = "integer"
+    base = operands[0].base
     if floating:
         base = (
             "complex"
@@ -2771,7 +2780,8 @@ def _read_intrinsic_actual(
     name = get_reference_name(value)
     result = _read_intrinsic_result(value, at, scopes)
     if result is not None:
-        base = "logical" if result.category == _Category.LOGICAL else "integer"
+        category, rank = result
+        base = "logical" if category == _Category.LOGICAL else "integer"
         kind = DEFAULT_KIND
         if _REDUCED_RESULTS.get(name) == _Category.LOGICAL:
             mask = _find_rank_argument(
@@ -2796,17 +2806,40 @@ def _read_intrinsic_actual(
                 if arguments
                 else None
             )
-        return _ActualType(result.rank, _IntrinsicType(base, kind))
+        return _ActualType(rank.read_exact(), _IntrinsicType(base, kind))
 
     if name in _TRANSFORM_SOURCES or name in {"merge", "transfer"}:
         rank = OperandRanks(scopes).infer_rank(value)
-        if not rank.exact:
-            return None
         for item in _list_type_sources(name, list_actual_arguments(value)):
             actual = _read_actual_type(item, at, scopes)
             if actual is not None and actual.intrinsic is not None:
-                return actual._replace(rank=rank.minimum)
+                return actual._replace(rank=rank.read_exact())
         return None
+
+    if name in _LOGICAL_ELEMENTALS and name != "logical":
+        rank = OperandRanks(scopes).infer_rank(value)
+        return _ActualType(
+            rank.read_exact(),
+            _IntrinsicType("logical", DEFAULT_KIND),
+        )
+
+    if name in {"matmul", "dot_product"}:
+        # Products combine two numeric or two logical operands.
+        factors = []
+        for item in list_actual_arguments(value):
+            factor = _read_actual_type(get_actual_value(item), at, scopes)
+            if factor is None or factor.intrinsic is None:
+                return None
+            factors.append(factor.intrinsic)
+        if len(factors) != 2:
+            return None
+        rank = OperandRanks(scopes).infer_rank(value)
+        product = _read_arithmetic_type(factors)
+        # GNU Fortran returns default LOGICAL for a logical MATMUL.
+        # DOT_PRODUCT takes the kind of the logical operation instead.
+        if name == "matmul" and product.base == "logical":
+            product = _IntrinsicType("logical", DEFAULT_KIND)
+        return _ActualType(rank.read_exact(), product)
 
     if name not in {"int", "real", "logical"}:
         return None
@@ -2843,6 +2876,23 @@ def _read_actual_type(
     return _ActualType(rank.minimum, None) if rank.exact else None
 
 
+def _find_index_kind(value: Base, scopes: Scopes) -> int | None:
+    """Resolve an implicitly typed index where its IMPLICIT statement stands."""
+    lookup = scopes.names.look_at(value)
+    name = str(value).lower()
+    if lookup.find_meaning(name) is not None:
+        return None
+
+    implicit = find_implicit_types(lookup.innermost).get(name[0])
+    if implicit is None:
+        return None
+    owner = lookup.enter(implicit.scope) if implicit.scope is not None else None
+    declared = _read_intrinsic_type(implicit.dtype, owner)
+    if declared is None or declared.base != "integer":
+        return None
+    return declared.kind
+
+
 def _read_known_type(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
@@ -2871,6 +2921,7 @@ def _read_known_type(
     if kind_of(value) in _INTRINSIC_OPERATIONS:
         operands = []
         known = []
+        unknown_rank = False
         for part in list_operands(value):
             arg = _read_actual_type(part, at, scopes)
             if arg is None or arg.intrinsic is None:
@@ -2881,22 +2932,29 @@ def _read_known_type(
                 and arg.intrinsic.kind != CHARACTER_KIND
             ):
                 return None
-            operands.append(_OperandType(category, arg.rank))
+            # A unary operator or a scalar partner preserves an unknown rank.
+            # Two arrays might need a defined operator when ranks differ.
+            if arg.rank is None:
+                if unknown_rank:
+                    return None
+                unknown_rank = True
+            operands.append(_OperandType(category, arg.rank or 0))
             known.append(arg.intrinsic)
 
         result = _combine_operand_types(value, operands)
-        if result is None:
+        if result is None or (unknown_rank and result.rank):
             return None
+        rank = None if unknown_rank else result.rank
         operator = get_operator(value)
         if operator in _ARITHMETIC:
-            return _ActualType(result.rank, _read_arithmetic_type(known))
+            return _ActualType(rank, _read_arithmetic_type(known))
         if operator == "//":
-            return _ActualType(result.rank, known[0])
+            return _ActualType(rank, known[0])
         if result.category == _Category.LOGICAL:
             kind = DEFAULT_KIND
             if operator.lower() in _LOGICAL_OPERATORS:
                 kind = _read_arithmetic_type(known).kind
-            return _ActualType(result.rank, _IntrinsicType("logical", kind))
+            return _ActualType(rank, _IntrinsicType("logical", kind))
         return None
     if kind_of(value) in {"Intrinsic_Function_Reference", "Part_Ref"}:
         name = get_reference_name(value)
@@ -2914,16 +2972,7 @@ def _read_known_type(
             and kind_of(value) == "Name"
             and is_implied_do_index(value)
         ):
-            lookup = scopes.names.look_at(value)
-            name = str(value).lower()
-            kind = None
-            if lookup.find_meaning(name) is None:
-                dtype = find_implicit_types(lookup.innermost).get(name[0])
-                implicit = (
-                    _read_intrinsic_type(dtype, lookup) if dtype else None
-                )
-                if implicit is not None and implicit.base == "integer":
-                    kind = implicit.kind
+            kind = _find_index_kind(value, scopes)
             return _ActualType(0, _IntrinsicType("integer", kind))
         if reference is None:
             return None
@@ -3062,7 +3111,11 @@ def has_type_mismatch(
         given = _read_actual_type(value, at, scopes)
         if given is None:
             continue
-        if not elemental and _read_rank(dummy) not in {None, given.rank}:
+        if (
+            not elemental
+            and given.rank is not None
+            and _read_rank(dummy) not in {None, given.rank}
+        ):
             return True
 
         wanted = _read_intrinsic_type(dummy.dtype, callee)
