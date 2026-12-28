@@ -169,6 +169,7 @@ from compiler.resident.versions import (
     find_reason_against_version,
     write_version,
 )
+from compiler.scopes.resident_syntax import MANY_ASSIGNING
 
 # The attributes that keep a dummy argument from standing for an element: the
 # version could not read the element where the routine reads the dummy.
@@ -225,12 +226,6 @@ _PLAIN_CONSTRUCTS = frozenset(
         "Forall_Construct",
         "Critical_Construct",
     }
-)
-
-# The statements and constructs that assign many values wherever they stand
-# (see ``_find_reason_in_assignments``).
-_MANY_ASSIGNING = frozenset(
-    {"Forall_Stmt", "Forall_Construct", "Where_Stmt", "Where_Construct"}
 )
 
 
@@ -737,7 +732,7 @@ def _find_reason_in_assignments(
         kind = kind_of(node)
         if kind == "Execution_Part":
             break
-        if kind in _MANY_ASSIGNING:
+        if kind in MANY_ASSIGNING:
             holder = node
         elif kind == "Assignment_Stmt" and assignment is None:
             assignment = node

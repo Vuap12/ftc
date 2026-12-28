@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -164,19 +165,28 @@ def make_compiling_pool(jobs: int) -> ProcessPoolExecutor | None:
     return ProcessPoolExecutor(jobs, mp_context=context)
 
 
+class _Started(NamedTuple):
+    """A job that the pool was given, and its outcome to come."""
+
+    job: _Job
+    future: Future[_Outcome]
+
+
 class _Attempts:
     """
     Entries compiled ahead of the loop that decides which of them are used, by
     the processes of ``pool``.
 
     Without a pool an entry is compiled when its result is asked for. With one,
-    each entry that may be asked for is compiled as soon as it is known; the
-    directories of those that are not asked for in the end are removed, so the
-    output is the same either way.
+    each entry that may be asked for is compiled as soon as it is known.
+
+    The output is the same either way. An attempt whose result is not needed in
+    the end loses its files. So does one whose directory another job has to
+    write first: it is compiled again when its own turn comes.
     """
 
-    # The attempts that the pool was given, by job.
-    started: dict[_Job, Future[_Outcome]]
+    # The attempts that the pool was given, by the directory that each writes.
+    started: dict[Path, _Started]
 
     # The directories of the entries whose results were asked for.
     used: set[Path]
@@ -186,39 +196,61 @@ class _Attempts:
         self.started, self.used = {}, set()
 
     def start(self, job: _Job) -> None:
-        # Two attempts that would write one directory are not made at once.
-        if self.pool is not None and not any(
-            job.directory == other.directory for other in self.started
+        # Two attempts that would write one directory are not made at once, and
+        # none is made ahead over files that are asked for already.
+        if (
+            self.pool is not None
+            and job.directory not in self.started
+            and job.directory not in self.used
         ):
-            self.started[job] = self.pool.submit(_attempt, job)
+            self.started[job.directory] = _Started(
+                job, self.pool.submit(_attempt, job)
+            )
 
     def wait_for_result(self, job: _Job) -> _Outcome:
         """
         Wait for the outcome of a job, compiling it here unless the pool does.
 
-        An attempt of the pool that writes the same directory ends first.
+        An attempt of the pool at another job that writes the same directory
+        ends first, and its result is not used from then on.
         """
-        self.used.add(job.directory)
-        future = self.started.get(job)
-        if future is not None:
-            return future.result()
+        started = self.started.get(job.directory)
+        if started is not None and started.job != job:
+            self._drop(job.directory)
+            started = None
 
-        for other, running in self.started.items():
-            if other.directory == job.directory:
-                running.result()
-        return _attempt(job)
+        self.used.add(job.directory)
+        return _attempt(job) if started is None else started.future.result()
 
     def close(self) -> None:
         """
         End the attempts whose results were not asked for, and remove their
         directories.
         """
-        for job, future in self.started.items():
-            if job.directory not in self.used:
-                if not future.cancel():
-                    future.exception()
+        for directory in list(self.started):
+            self._drop(directory)
 
-                shutil.rmtree(job.directory, ignore_errors=True)
+    def _drop(self, directory: Path) -> None:
+        """
+        Forget the attempt that writes a directory. Where its result was not
+        asked for, end it and remove the directory.
+        """
+        future = self.started.pop(directory).future
+
+        # Whoever asked for the result has waited for the attempt to end.
+        if directory in self.used:
+            return
+
+        if not future.cancel():
+            future.exception()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+class _Pending(NamedTuple):
+    """An exported entry that waits for its turn, and its job."""
+
+    entry_nests: EntryNests
+    job: _Job
 
 
 class _Span(NamedTuple):
@@ -428,17 +460,27 @@ def _compile_pending(
     exported in its place, which is exported at that point (``expand``) for
     nests that share an entry; any other entry that fails is rejected.
     """
-    compiled = _Compiled()
-    pending: list[EntryNests] = list(extracted["entries"])
-    for entry_nests in pending:
-        attempts.start(_make_job(entry_nests, directory, host_threads))
 
+    def prepare(entries: Iterable[EntryNests]) -> list[_Pending]:
+        """Make the jobs of entries, and start those that the pool can take."""
+        prepared = [
+            _Pending(
+                entry_nests, _make_job(entry_nests, directory, host_threads)
+            )
+            for entry_nests in entries
+        ]
+
+        for item in prepared:
+            attempts.start(item.job)
+        return prepared
+
+    compiled = _Compiled()
+    pending = deque(prepare(extracted["entries"]))
     while pending:
-        entry_nests = pending.pop(0)
+        entry_nests, job = pending.popleft()
         if not _counts(entry_nests, compiled.tried):
             continue
 
-        job = _make_job(entry_nests, directory, host_threads)
         span: Rejection = {
             "routine": entry_nests["routine"],
             "source": entry_nests["source"],
@@ -459,7 +501,7 @@ def _compile_pending(
             assert report is not None
             compiled.entries.append(
                 {
-                    "entry_nests": cast(EntryNests, entry_nests),
+                    "entry_nests": entry_nests,
                     "directory": str(job.directory),
                     "entry": report["scoped"],
                 }
@@ -477,9 +519,9 @@ def _compile_pending(
             compiled.tried[key] = _Tried(
                 {**span, **failure}, entry_nests.get("host_code", {})
             )
-            pending[:0] = more["entries"]
-            for item in more["entries"]:
-                attempts.start(_make_job(item, directory, host_threads))
+
+            # The nests come next, in their order.
+            pending.extendleft(reversed(prepare(more["entries"])))
 
             compiled.expanded_rejected += [
                 locator.locate_failure(item) for item in more["rejected"]

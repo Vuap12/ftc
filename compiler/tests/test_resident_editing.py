@@ -45,11 +45,13 @@ from compiler.resident.editing import (
 from compiler.resident.routines import (
     LOOP,
     Loop,
+    collapse_blanks,
     declare,
     find_local_candidate,
     list_routines,
     read_declarations,
 )
+from compiler.scopes.resident_syntax import write_text_of
 
 SOURCE = dedent("""\
     module m
@@ -389,6 +391,24 @@ def test_node_knows_parent_and_one_line_if():
 
     assert kind_of(widen_to_one_line_if(guarded)) == "If_Stmt"
     assert widen_to_one_line_if(counting) is counting
+
+
+@pytest.mark.parametrize("write", [collapse_blanks, write_text_of])
+@pytest.mark.parametrize(
+    ("text", "written"),
+    [
+        ("  a  +\n\tb ", "a + b"),
+        ("f( 'a  b' ,  \"c  d\" )", "f( 'a  b' , \"c  d\" )"),
+        # The doubled quote stands for one inside the constant.
+        ("f('it''s  on',  x)", "f('it''s  on', x)"),
+        ('f("it\'s  on",  x)', 'f("it\'s  on", x)'),
+        # The quotes of a comment hold no constant.
+        ("! don't  use  it's\nx  = 'a  b'", "! don't use it's x = 'a  b'"),
+        ("!$omp  critical ! don't  wait", "!$omp critical ! don't wait"),
+    ],
+)
+def test_blanks_collapse_outside_character_constants(write, text, written):
+    assert write(text) == written
 
 
 def test_tree_is_shared_until_one_takes_it_for_itself():

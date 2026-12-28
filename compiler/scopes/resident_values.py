@@ -39,7 +39,7 @@ from compiler.scopes.resident_syntax import (
     GENERATED,
     PLAIN,
     collect_assigned_scalars,
-    collect_other_names,
+    list_named_arrays,
     list_subscripts_of,
     normalize_text_of,
     write_text_of,
@@ -500,16 +500,7 @@ def find_arrays_under_conditions(
     """
     guarded: dict[str, bool] = {}
     for node in nodes:
-        others = collect_other_names(node)
-        for name in walk(node, Name):
-            binding = (
-                analysis._find_binding(routine.scope, name)
-                if id(name) not in others
-                else None
-            )
-            if binding is None or not binding.rank:
-                continue
-
+        for name, binding in list_named_arrays(analysis, routine, node):
             under = False
             for below, above in walk_parent_pairs(name, node):
                 kind = kind_of(above)
