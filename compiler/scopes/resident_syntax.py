@@ -31,6 +31,7 @@ from compiler.frontend.syntax import (
     list_children,
     require_part,
 )
+from compiler.resident.editing import LITERAL_OR_COMMENT
 
 DO_CONSTRUCT = "Block_Nonlabel_Do_Construct"
 DO_STATEMENT = "Nonlabel_Do_Stmt"
@@ -135,13 +136,34 @@ GENERATED = "fort_"
 # The most characters a Fortran name may have.
 NAME_LENGTH = 63
 
+# Blanks and line ends, which one space can stand for.
+_BLANKS = re.compile(r"\s+")
+
 # The characters of a hash that stands for a longer name or names a record.
 ID_LENGTH = 16
 
 
-def write_text_of(node: Base) -> str:
-    """Write a node as Fortran text on one line, with single spaces."""
-    return " ".join(str(node).split())
+def write_text_of(node: Base | str) -> str:
+    """
+    Write a node as Fortran text on one line, with single spaces outside
+    character constants.
+
+    ``f( x,  'a  b')`` becomes ``f( x, 'a  b')``.
+    """
+    text = str(node)
+    pieces: list[str] = []
+    cursor = 0
+    for found in LITERAL_OR_COMMENT.finditer(text):
+        # A comment or a directive is no constant: its blanks collapse too.
+        if found.lastgroup is not None:
+            continue
+
+        pieces += [
+            _BLANKS.sub(" ", text[cursor : found.start()]),
+            found.group(),
+        ]
+        cursor = found.end()
+    return "".join([*pieces, _BLANKS.sub(" ", text[cursor:])]).strip()
 
 
 def normalize_text_of(node: Base) -> str:

@@ -11,6 +11,7 @@ from compiler.resident.array_statements import lower_array_statements
 from compiler.tests.resident_application_support import (
     find_fortran_compiler,
     prepare_sources,
+    run_before_and_after,
 )
 
 HEAD = """module work
@@ -145,6 +146,40 @@ def test_one_line_if_keeps_its_condition_around_nest():
       end do
     end if
 """
+    )
+
+
+NAMED = dedent("""\
+    module work
+      implicit none
+    contains
+      subroutine step(a, name)
+        real(8), intent(inout) :: a(:,:)
+        character(*), intent(in) :: name
+        a(:,1) = merge(1d0,   2d0, name == 'a  b')
+      end subroutine
+    end module
+    """)
+
+NAMED_MAIN = dedent("""\
+    program main
+      use work
+      implicit none
+      real(8) :: a(2,1)
+      call step(a, 'a  b')
+      print '(2f4.1)', a
+      call step(a, 'a b')
+      print '(2f4.1)', a
+    end program
+    """)
+
+
+def test_nest_keeps_blanks_of_character_constant(tmp_path):
+    text, _records = lower_array_statements(NAMED, ["work::step"])
+    assert "a(fort_arr1_1, 1) = MERGE(1D0, 2D0, name == 'a  b')\n" in text
+    assert (
+        run_before_and_after(tmp_path, NAMED, NAMED_MAIN, text)
+        == [["1.0", "1.0", "2.0", "2.0"]] * 2
     )
 
 
