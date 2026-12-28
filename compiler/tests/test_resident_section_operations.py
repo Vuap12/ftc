@@ -430,7 +430,7 @@ def test_maximum_of_dummy_called_with_section_is_reduction_on_device(
 MASKED_SOURCE = RESIDENT / "section_operations/masked.f90"
 MASKED = MASKED_SOURCE.read_text()
 
-# The assignments that WHERE and FORALL constructs keep, by routine and line.
+# The assignments that WHERE and FORALL constructs keep with a reason.
 MASKED_ASSIGNMENTS = [
     {
         "routine": f"masked::{routine}",
@@ -460,7 +460,8 @@ def test_where_and_forall_constructs_keep_their_assignments(tmp_path):
     assert records == MASKED_ASSIGNMENTS + CONDITIONAL_ASSIGNMENTS
 
     # Neither a loop nor a declaration is added.
-    # One-line forms and whole sections stay too, without a record.
+    # One-line forms and whole sections without a reduction stay too, without a
+    # record.
     for routine in (
         "where_section",
         "elsewhere_section",
