@@ -12,7 +12,7 @@ import re
 from collections.abc import Iterable, Iterator, Sequence
 from typing import NamedTuple
 
-from fparser.two.utils import Base, walk
+from fparser.two.utils import Base
 
 from compiler.frontend.arguments import (
     MisplacedArgument,
@@ -48,6 +48,7 @@ from compiler.frontend.syntax import (
     list_prefix_specs,
     list_reference_parts,
     require_header,
+    walk_nodes,
 )
 from compiler.resident.associations import calls_function
 from compiler.resident.callees import (
@@ -511,7 +512,7 @@ def _list_direct_sites(facts: ExportFacts, name: str) -> list[CallSite]:
         facts.direct_sites[name] = (
             [
                 site
-                for node in walk(execution)
+                for node in walk_nodes(execution)
                 for site in _list_calls(facts, name, node)
             ]
             if execution is not None
@@ -526,7 +527,7 @@ def _has_only_direct_calls(
     """Check every reference in the internal routine's lexical host."""
     routine = facts.get_call_model().scopes[name].routine
     short = name.rsplit("::", 1)[-1]
-    for node in walk(routine.hosts[0]):
+    for node in walk_nodes(routine.hosts[0]):
         kind = kind_of(node)
         if kind in {"Entry_Stmt", "Include_Stmt"}:
             return False
@@ -732,7 +733,7 @@ def list_call_sites(
     if part is None:
         yield from sites
     elif sites:
-        nodes = {id(node) for node in walk(part)}
+        nodes = {id(node) for node in walk_nodes(part)}
         yield from (site for site in sites if id(site.node) in nodes)
 
 

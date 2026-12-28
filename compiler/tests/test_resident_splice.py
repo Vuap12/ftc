@@ -92,6 +92,44 @@ def make_package(tmp_path, *, rejected=()):
     }
 
 
+@pytest.mark.parametrize("prefix", ["", "k=47; ", "print *, 'a;b'; "])
+def test_branch_to_rank_access_on_shared_line(tmp_path, prefix):
+    source = tmp_path / "example.f90"
+    text = dedent(f"""\
+        subroutine fill(x, k)
+          real :: x(..)
+          integer :: k
+          select rank (v => x)
+          rank (1)
+            go to 20
+            {prefix}20 v(1)=v(1)+1
+          end select
+        end subroutine
+        """)
+    source.write_text(text)
+    package = {
+        "source_inputs": {str(source): sha256(source.read_bytes()).hexdigest()},
+        "entries": [],
+        "rejected": [],
+    }
+    host = {
+        "source": str(source),
+        "first_line": 7,
+        "last_line": 7,
+        "access_label": 20,
+        "arrays": [],
+        "publish": True,
+    }
+    directory = tmp_path / "generated"
+    splice_resident_entries([package], directory, host=[host])
+    output = (directory / source.name).read_text()
+    before, after = output.split("20 continue")
+    if prefix:
+        assert prefix.removesuffix("; ") in before
+    assert after.index("call resident%publish()") < after.index("v(1)=v(1)+1")
+    assert "20 v(" not in after
+
+
 def test_compiled_span_becomes_guarded_entry_call_with_original_as_fallback(
     tmp_path,
 ):

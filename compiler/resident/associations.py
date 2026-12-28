@@ -91,7 +91,6 @@ from compiler.frontend.syntax import (
     get_actual_value,
     get_assignment_target,
     get_association_header,
-    get_construct_name,
     get_counted_variable,
     get_keyword_argument,
     get_label,
@@ -505,26 +504,26 @@ def _shadows_select_syntax(
     }:
         return False
 
+    # Match the physical lines that substitution sees, including
+    # joined keywords such as ENDSELECT and fragments such as ra& / &nk.
     header = get_association_header(construct)
-    name = get_construct_name(header)
-    if name and name.lower() in aliases:
-        return True
-
-    opening = str(header).partition("(")[0].lower().split()
-    if not aliases.isdisjoint(opening):
-        return True
-
-    # Read the original lines to catch joined keywords such as ENDSELECT.
     for statement in construct.content:
-        if kind_of(statement) in {
+        if statement is not header and kind_of(statement) not in {
             "Select_Rank_Case_Stmt",
             "Type_Guard_Stmt",
             "End_Select_Stmt",
         }:
-            first, last = read_line_span(statement)
-            code = mask_source("".join(lines[first - 1 : last]))
-            if not aliases.isdisjoint(re.findall(r"\w+", code.lower())):
-                return True
+            continue
+
+        first, last = read_line_span(statement)
+        code = mask_source("".join(lines[first - 1 : last]))
+
+        # A selector on one line has no split identifier to protect.
+        if statement is header and first == last:
+            code = code.partition("(")[0]
+
+        if not aliases.isdisjoint(re.findall(r"\w+", code.lower())):
+            return True
 
     return False
 

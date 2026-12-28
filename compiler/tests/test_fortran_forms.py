@@ -362,6 +362,31 @@ def test_outer_associate_keeps_rank_keywords(tmp_path, alias):
     check_rank_source(tmp_path, source)
 
 
+@pytest.mark.parametrize("alias", ["ra", "nk", "tmp", "name"])
+def test_outer_associate_keeps_continued_rank_header(tmp_path, alias):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..), a(:)
+          integer :: i
+          associate ({alias} => a)
+            select ra&
+            &nk (tmp&
+            &name => x)
+            rank (1)
+              do i = 1, 10
+                {alias}(i) = tmpname(i)
+              end do
+            end select
+          end associate
+        end subroutine
+        end module
+        """)
+    check_rank_source(tmp_path, source)
+
+
 @pytest.mark.parametrize("alias", ["type", "is", "real", "result"])
 def test_outer_associate_keeps_type_guard_inside_rank_branch(tmp_path, alias):
     source = dedent(f"""\
@@ -1071,6 +1096,31 @@ def test_inner_alias_hides_assumed_rank_dummy(tmp_path, case):
     routine = analysis.routines["example::fill"]
     assert routine.execution is not None
     check_assumed_rank(analysis, routine, (routine.execution,))
+
+
+@pytest.mark.parametrize(
+    "values", ["length_of(resident), j=1, 2", "1, j=1, length_of(resident)"]
+)
+def test_assumed_rank_call_in_implied_do_keeps_actual_visible(tmp_path, values):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(resident, n)
+          real :: resident(:)
+          integer :: j, n
+          n = sum([({values})])
+        end subroutine
+        pure integer function length_of(x)
+          real, intent(in) :: x(..)
+          length_of = size(x)
+        end function
+        end module
+        """)
+    prepared, texts = prepare_fill(tmp_path, source)
+    before, _ = texts["m.f90"].lower().split("n = sum(")
+    assert "call resident%publish()" in before
+    check_prepared_fortran(tmp_path, prepared)
 
 
 def test_rank_associate_in_implied_do_bound_needs_publication(tmp_path):

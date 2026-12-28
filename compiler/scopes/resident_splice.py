@@ -24,6 +24,7 @@ from pathlib import Path
 from textwrap import dedent, indent
 from typing import Any, NamedTuple
 
+from compiler.resident.editing import separate_statements
 from compiler.scopes.resident_syntax import (
     CONSTRUCT_HEADERS,
     GENERATED,
@@ -2310,6 +2311,25 @@ def _is_alone(lines: Sequence[str]) -> bool:
     return ";" not in code and not _LABEL.match(code)
 
 
+def _move_access_label(lines: list[str], first: int, label: int) -> str:
+    """
+    Remove the target label and return what precedes Host access.
+
+    Preparation already separates statements, but a manual splice can
+    encounter a line like k=47; 20 v(1)=v(1)+1. Keep k=47 before the
+    target so a jump skips it and still reaches the publication.
+    """
+    parts = separate_statements(lines[first - 1]).splitlines(keepends=True)
+    for index, part in enumerate(parts):
+        match = _LABEL.match(part)
+        if match and int(match.group()) == label:
+            parts[index] = part[match.end() :]
+            lines[first - 1] = "".join(parts[index:])
+            return "".join(parts[:index]) + f"{label} continue\n"
+
+    raise ValueError(f"No statement with label {label} on line {first}")
+
+
 def splice_resident_entries(
     packages: Sequence[Mapping[str, Any]],
     directory: Path,
@@ -2370,15 +2390,11 @@ def splice_resident_entries(
                 else None
             )
 
-            # Move only the first label, leaving DO termination labels
-            # and any other targets inside the statements in place.
             if custom is None and edit.access_label is not None:
-                code = f"{edit.access_label} continue\n" + code
-                if first <= last:
-                    original = _LABEL.sub("", original, count=1)
-                else:
-                    # An opening statement follows the insertion.
-                    lines[first - 1] = _LABEL.sub("", lines[first - 1], count=1)
+                code = (
+                    _move_access_label(lines, first, edit.access_label) + code
+                )
+                original = "".join(lines[first - 1 : last])
 
             if action is not None:
                 code = code.replace(ACTION, "      " + action)
