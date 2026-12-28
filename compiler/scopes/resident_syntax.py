@@ -22,6 +22,7 @@ from fparser.two.Fortran2003 import (
 )
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.arguments import find_sole_actual, pair_actuals
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
     find_do_counter,
@@ -31,33 +32,49 @@ from compiler.frontend.syntax import (
     get_assignment_target,
     get_construct_name,
     get_left_construct_name,
+    get_reference_name,
     kind_of,
+    list_actual_arguments,
     list_children,
     require_part,
+    unwrap_parentheses,
     walk_ancestors,
+    walk_nodes,
 )
+from compiler.ir.intrinsics import ARRAY_INQUIRIES, INTRINSICS
 from compiler.resident.editing import LITERAL_OR_COMMENT
 
 DO_CONSTRUCT = "Block_Nonlabel_Do_Construct"
 DO_STATEMENT = "Nonlabel_Do_Stmt"
 SUBSCRIPTS = "Section_Subscript_List"
 
-# The intrinsic functions that ask about an array without reading a value of it.
-INQUIRIES = frozenset(
+# Bounds and character lengths that can read module data on routine entry.
+SPECIFICATION_EXPRESSIONS = frozenset(
     {
-        "lbound",
-        "ubound",
-        "size",
-        "shape",
-        "allocated",
-        "associated",
-        "present",
-        "kind",
-        "rank",
-        "storage_size",
-        "is_contiguous",
+        "Explicit_Shape_Spec",
+        "Assumed_Shape_Spec",
+        "Assumed_Size_Spec",
+        "Length_Selector",
+        "Char_Length",
+        "Char_Selector",
     }
 )
+
+# The intrinsic functions that ask about an array without reading a value of it.
+_INQUIRY_ARGUMENT = {
+    **{
+        name: INTRINSICS[name].keywords[0]
+        for name in ARRAY_INQUIRIES | {"kind"}
+    },
+    "shape": "source",
+    "allocated": "array",
+    "associated": "pointer",
+    "present": "a",
+    "rank": "a",
+    "storage_size": "a",
+    "is_contiguous": "array",
+}
+INQUIRIES = frozenset(_INQUIRY_ARGUMENT)
 
 # The statements that open the parts of a construct whose own statements are
 # host code.
@@ -217,6 +234,16 @@ def make_short_id(text: str) -> str:
     return sha256(text.encode()).hexdigest()[:ID_LENGTH]
 
 
+def read_resource_owner(root: str) -> str:
+    """Read the declaring variable name from a resource such as m::obj%c."""
+    return root.rsplit("::", 1)[-1].split("%", 1)[0]
+
+
+def is_dummy_resource(root: str) -> bool:
+    """Tell whether a dummy argument supplies the resource."""
+    return root.startswith("argument::")
+
+
 def make_module_alias(module: str, entity: str, resource: str) -> str:
     """
     Make a name under which a block can use a variable of a module that has no
@@ -265,7 +292,7 @@ def collect_other_names(node: Base) -> set[int]:
     routines and the keywords of arguments.
     """
     found: set[int] = set()
-    for item in walk(node):
+    for item in walk_nodes(node):
         kind = kind_of(item)
         if kind == "Data_Ref":
             found.update(
@@ -296,7 +323,7 @@ def list_named_arrays(
     ``b%t`` and in ``twice(t=1)``.
     """
     others = collect_other_names(node)
-    for name in walk(node, Name):
+    for name in walk_nodes(node, Name):
         if id(name) in others:
             continue
 
@@ -336,7 +363,7 @@ def list_assigned_names(
     control, yielding None where the loop does not count.
     """
     for node in nodes:
-        for item in walk(node):
+        for item in walk_nodes(node):
             kind = kind_of(item)
             if kind == "Assignment_Stmt" and target is not None:
                 if (name := target(get_assignment_target(item))) is not None:
@@ -452,6 +479,19 @@ def collect_pointer_objects(node: Base) -> set[int]:
     }
 
 
+def find_allocation_test(condition: Base) -> Base | None:
+    """Find the array tested by ALLOCATED alone, including a keyword."""
+    test = unwrap_parentheses(condition)
+    if (
+        kind_of(test) != "Intrinsic_Function_Reference"
+        or get_reference_name(test) != "allocated"
+    ):
+        return None
+    return find_sole_actual(
+        get_argument_list(test), _INQUIRY_ARGUMENT["allocated"]
+    )
+
+
 def collect_inquired_arguments(
     node: Base, inquiries: Collection[str] = INQUIRIES
 ) -> set[int]:
@@ -462,9 +502,11 @@ def collect_inquired_arguments(
     They are asked about, not read: ``a`` in ``size(a, 1)``.
     """
     return {
-        id(reference.items[1].items[0])
-        for reference in walk(node, Intrinsic_Function_Reference)
-        if str(reference.items[0]).lower() in inquiries
-        and reference.items[1] is not None
-        and reference.items[1].items
+        id(value)
+        for reference in walk_nodes(node, Intrinsic_Function_Reference)
+        if (name := get_reference_name(reference)) in inquiries
+        for value, dummy in pair_actuals(
+            (_INQUIRY_ARGUMENT[name],), list_actual_arguments(reference)
+        )
+        if dummy is not None
     }

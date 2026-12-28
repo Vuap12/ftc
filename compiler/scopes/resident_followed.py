@@ -40,7 +40,13 @@ from compiler.scopes.resident_finalization import (
     list_host_nodes,
 )
 from compiler.scopes.resident_loops import holds_entries
-from compiler.scopes.resident_syntax import DO_CONSTRUCT, OPAQUE, REENTRANT
+from compiler.scopes.resident_syntax import (
+    DO_CONSTRUCT,
+    OPAQUE,
+    REENTRANT,
+    is_dummy_resource,
+    read_resource_owner,
+)
 from compiler.scopes.resident_uses import (
     ArrayUses,
     collect_array_uses,
@@ -861,9 +867,9 @@ def build_host_routine_records(
 
             # An array of an object the routine is handed is the object's:
             # whoever hands it on names it.
-            entity = root.rsplit("::", 1)[-1].split("%", 1)[0]
+            entity = read_resource_owner(root)
             own = root.startswith(name + "::") or (
-                root.startswith("argument::") and entity in routine.arguments
+                is_dummy_resource(root) and entity in routine.arguments
             )
             if own:
                 continue

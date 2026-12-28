@@ -98,6 +98,7 @@ from compiler.scopes.resident_uses import (
     check_lists_as_bound,
     collect_array_uses,
     collect_structure_fields,
+    find_arrays_to_preserve,
     find_table_uses,
     is_askable_pointer,
     list_fields_inside,
@@ -564,7 +565,9 @@ class _RoutineScan:
             self.analysis, self.routine, nodes, through.references
         )
         found: HostUses = {
-            "arrays": list_touched_arrays(uses),
+            "arrays": list_touched_arrays(
+                uses, find_arrays_to_preserve(self.facts, self.routine, uses)
+            ),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
         }
         if reached:
@@ -597,7 +600,7 @@ class _RoutineScan:
         try:
             return {
                 **self.collect_uses(nodes),
-                **build_statement_form(nodes),
+                **build_statement_form(self.facts, self.routine, nodes),
                 **(
                     {"runs": runs}
                     if (runs := self._write_runs_condition(nodes))
@@ -646,7 +649,7 @@ class _RoutineScan:
                 else text[: _QUOTED_LENGTH - len(_CUT)] + _CUT,
                 "id": make_host_statement_id(self.routine.qualified, text),
                 **used,
-                **build_statement_form(nodes),
+                **build_statement_form(self.facts, self.routine, nodes),
                 "acknowledged": acknowledged,
             }
 

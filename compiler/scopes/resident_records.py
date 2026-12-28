@@ -129,6 +129,9 @@ class StatementForm(TypedDict):
     action: NotRequired[str]
     condition_names: NotRequired[list[str]]
 
+    # The resource in a condition that only tests ALLOCATED.
+    allocation_test: NotRequired[str]
+
 
 class ArrayItem(TypedDict):
     """
@@ -289,6 +292,7 @@ class Rejection(TypedDict, total=False):
     condition: str
     action: str
     condition_names: list[str]
+    allocation_test: str
     runs: str
 
 

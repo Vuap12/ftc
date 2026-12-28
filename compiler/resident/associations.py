@@ -143,7 +143,7 @@ _CALLING_STATEMENTS = frozenset(
 
 # The elemental intrinsic functions, which give a scalar where each argument
 # is one: ``max(i, 1)``.
-_ELEMENTAL_INTRINSICS = ELEMENTAL | {
+ELEMENTAL_INTRINSICS = ELEMENTAL | {
     "len_trim",
     "ichar",
     "iachar",
@@ -158,16 +158,16 @@ _INQUIRIES = frozenset(
     {"size", "len", "kind", "huge", "digits", "bit_size", "dot_product"}
 )
 
-# The intrinsic functions that reduce a whole array to a scalar where it is
-# their only argument: ``sum(idx)``, but not ``sum(b, 1)``.
-_REDUCTIONS = frozenset(
+# Reductions eligible for writing out an ASSOCIATE selector when their
+# only argument is the array.
+SELECTOR_REDUCTIONS = frozenset(
     {"sum", "product", "minval", "maxval", "count", "any", "all"}
 )
 
 # The intrinsic functions that give the scalar bound of one dimension where
 # they are given it: ``lbound(a, 1)`` and ``lbound(a, dim=1)``, but not
 # ``lbound(a)``.
-_BOUNDS = frozenset({"lbound", "ubound"})
+BOUND_INTRINSICS = frozenset({"lbound", "ubound"})
 
 # The constructs that give associate names, each with the statement that gives
 # them.
@@ -710,6 +710,20 @@ def calls_function(node: Base, at: Base, scopes: Scopes) -> bool:
     return False
 
 
+def find_dim_argument(
+    arguments: Sequence[Base], position: int = 1
+) -> Base | None:
+    """Find DIM by keyword or position, where a MASK may also fit."""
+    for place, argument in enumerate(arguments):
+        keyword = get_keyword_argument(argument)
+        if keyword is not None:
+            if keyword.name == "dim":
+                return argument
+        elif place == position:
+            return argument
+    return None
+
+
 @dataclass(frozen=True)
 class Scopes:
     """
@@ -815,9 +829,8 @@ class Scopes:
         A scope that names the function makes it an array, whose element at
         scalar subscripts is a scalar, or a routine, which
         ``calls_function`` tells.
-        Of the intrinsic functions, those of ``_INQUIRIES``, ``_REDUCTIONS``,
-        ``_BOUNDS`` and ``_ELEMENTAL_INTRINSICS`` give a scalar as their
-        comments say.
+        Inquiries, single-argument reductions, bounds with DIM and
+        elemental functions of scalars can give scalar subscripts.
         """
         name = get_reference_name(reference)
         arguments = list_actual_arguments(reference)
@@ -826,15 +839,14 @@ class Scopes:
 
         if name in _INQUIRIES:
             return True
-        if name in _REDUCTIONS:
+        if name in SELECTOR_REDUCTIONS:
+            # Writing out a selector repeats its evaluation.
+            # Keep reductions with additional arguments in the construct,
+            # even if assignment analysis can determine their rank.
             return len(arguments) == 1
-        if name in _BOUNDS:
-            keywords = map(get_keyword_argument, arguments)
-            return any(
-                keyword.name == "dim" if keyword else place == 1
-                for place, keyword in enumerate(keywords)
-            )
-        return name in _ELEMENTAL_INTRINSICS and all(
+        if name in BOUND_INTRINSICS:
+            return find_dim_argument(arguments) is not None
+        return name in ELEMENTAL_INTRINSICS and all(
             self.is_scalar(get_actual_value(argument), at)
             for argument in arguments
         )

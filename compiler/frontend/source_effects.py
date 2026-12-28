@@ -53,6 +53,7 @@ from compiler.frontend.syntax import (
     find_entity_shape,
     find_header,
     find_kind_selector,
+    find_parent_past,
     find_part,
     find_result_type_spec,
     get_intrinsic_type_spec,
@@ -62,6 +63,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_children,
     list_dummy_argument_names,
+    list_shape_axes,
     list_written_in,
     read_entity_name,
     require_header,
@@ -411,6 +413,9 @@ class SourceEffects:
         # Generic specs of defined assignment, including imports and bindings.
         self.assignment_specs: list[Base] = []
 
+        # Identities of derived type definitions with an assignment binding.
+        self.assignment_owners: set[int] = set()
+
         # Which scope gives a name its meaning, in the modules of the sources.
         self.resolver = Resolver(
             lambda module: (
@@ -540,6 +545,14 @@ class SourceEffects:
                     and str(node).lower() == "assignment(=)"
                 ):
                     self.assignment_specs.append(node)
+                    owner = find_parent_past(
+                        node, {"Generic_Binding", "Type_Bound_Procedure_Part"}
+                    )
+                    if (
+                        owner is not None
+                        and kind_of(owner) == "Derived_Type_Def"
+                    ):
+                        self.assignment_owners.add(id(owner))
 
                 if kind_of(node) != "Module":
                     continue
@@ -855,11 +868,7 @@ class SourceEffects:
             variable = read_entity_name(entity)
             initializer = find_entity_initializer(entity)
             shape = find_entity_shape(entity, dimension)
-            dimensions = (
-                tuple(list_children(shape.items[0])) + (shape,)
-                if shape is not None and kind_of(shape) == "Assumed_Size_Spec"
-                else tuple(list_children(shape))
-            )
+            dimensions = list_shape_axes(shape)
             lower_nodes = tuple(
                 d.items[1] if kind_of(d) == "Assumed_Size_Spec" else d.items[0]
                 for d in dimensions

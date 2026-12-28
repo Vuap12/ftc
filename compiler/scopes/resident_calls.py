@@ -45,6 +45,7 @@ from compiler.frontend.syntax import (
     list_prefix_specs,
     list_reference_parts,
     require_header,
+    walk_nodes,
 )
 from compiler.resident.associations import calls_function
 from compiler.resident.callees import (
@@ -66,7 +67,10 @@ from compiler.resident.routines import list_dummy_names, normalize
 from compiler.scopes.reach import compute_closure
 from compiler.scopes.resident_facts import CallSite, ExportFacts
 from compiler.scopes.resident_records import CallbackTest
-from compiler.scopes.resident_syntax import DERIVED_TYPE
+from compiler.scopes.resident_syntax import (
+    DERIVED_TYPE,
+    SPECIFICATION_EXPRESSIONS,
+)
 
 
 def list_scope_nodes(scope: Scope) -> Iterator[Base]:
@@ -476,7 +480,7 @@ def _list_calls(facts: ExportFacts, name: str, node: Base) -> list[CallSite]:
     calls: list[Call] = []
     if kind == "Call_Stmt" or calls_function(node, node, scopes):
         calls.extend(list_calls(node, scopes, model.routines))
-    if kind.endswith("_Stmt"):
+    if kind.endswith("_Stmt") or kind in SPECIFICATION_EXPRESSIONS:
         calls.extend(
             list_hidden_calls(
                 node, [node], scopes, model.routines, operations_only=True
@@ -498,7 +502,7 @@ def _list_direct_sites(facts: ExportFacts, name: str) -> list[CallSite]:
         facts.direct_sites[name] = (
             [
                 site
-                for node in walk(execution)
+                for node in walk_nodes(execution)
                 for site in _list_calls(facts, name, node)
             ]
             if execution is not None
@@ -710,6 +714,14 @@ def list_call_sites(
 ) -> Iterator[CallSite]:
     """Yield each call of this routine or part, in statement order."""
     name = routine.qualified
+
+    # The cached sites cover executable statements only.
+    if part is not None and kind_of(part) in SPECIFICATION_EXPRESSIONS:
+        for node in walk_nodes(part):
+            for site in _list_calls(facts, name, node):
+                yield _resolve_site_arguments(facts, routine, site)
+        return
+
     if name not in facts.resolved_sites:
         facts.resolved_sites[name] = [
             _resolve_site_arguments(facts, routine, site)
@@ -719,8 +731,25 @@ def list_call_sites(
     if part is None:
         yield from sites
     elif sites:
-        nodes = {id(node) for node in walk(part)}
+        nodes = {id(node) for node in walk_nodes(part)}
         yield from (site for site in sites if id(site.node) in nodes)
+
+
+def find_expression_call(
+    facts: ExportFacts, routine: Routine, expression: Base
+) -> CallSite | None:
+    """Find a call on this expression without searching its operands."""
+
+    def index_sites() -> dict[int, CallSite]:
+        sites: dict[int, CallSite] = {}
+        for site in list_call_sites(facts, routine):
+            sites.setdefault(id(site.node), site)
+        return sites
+
+    by_node = facts.answers(
+        "expression calls", (routine.scope.node,), index_sites
+    )
+    return by_node.get(id(expression))
 
 
 def list_callees(

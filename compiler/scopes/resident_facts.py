@@ -17,6 +17,7 @@ from compiler.frontend.source_effects import SourceEffects
 from compiler.frontend.syntax import (
     find_parent_past,
     find_part,
+    get_actual_value,
     get_array_specs,
     get_module_name,
     get_parent,
@@ -24,6 +25,7 @@ from compiler.frontend.syntax import (
     list_attributes,
     list_children,
     list_declared_names,
+    list_operands,
     parse_fortran,
 )
 from compiler.frontend.uses import read_use_statement
@@ -37,6 +39,8 @@ from compiler.resident.callees import (
 from compiler.scopes.resident_syntax import DERIVED_TYPE
 
 if TYPE_CHECKING:
+    from compiler.frontend.source_effects import Routine
+    from compiler.resident.associations import Scopes
     from compiler.resident.change_summaries import CallModel
 
 
@@ -45,6 +49,30 @@ class CallSite(NamedTuple):
 
     node: Base
     call: Call
+
+    def list_written_arguments(self) -> Sequence[Base]:
+        """Keep argument keywords for binding to the target's dummies."""
+        if self.call.implicit_binding:
+            return list_operands(self.node)
+        return self.call.actuals
+
+    def list_argument_values(
+        self, *, include_receiver: bool = False
+    ) -> list[Base]:
+        """Include the receiver when a target passes it."""
+        values = [
+            get_actual_value(item) for item in self.list_written_arguments()
+        ]
+        if (
+            include_receiver
+            and self.call.receiver is not None
+            and any(
+                target.passed is not None
+                for target in self.call.callees.routines
+            )
+        ):
+            values.append(self.call.receiver)
+        return values
 
     def list_source_targets(self) -> list[str]:
         """List source targets, even where other targets are unknown."""
@@ -148,6 +176,10 @@ class ExportFacts:
             trees = [*trees, parse_fortran(interface)]
         self._model = read_call_model(texts, trees, self.outside_code)
         return self._model
+
+    def get_routine_scopes(self, routine: Routine) -> Scopes:
+        """Look up the scopes of a source Routine in the call model."""
+        return self.get_call_model().scopes[routine.qualified]
 
     @cached_property
     def may_assign_integer(self) -> bool:
