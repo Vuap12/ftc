@@ -240,14 +240,14 @@ _SCALAR_REDUCTIONS = SELECTOR_REDUCTIONS | {
     "parity",
 }
 
-# Elemental functions beyond the selector rewrite set that can supply an
-# INTEGER dimension or LOGICAL mask to a reduction.
+# Elemental functions that can supply an INTEGER dimension or a LOGICAL mask
+# to a reduction.
 _INTEGER_ELEMENTALS = frozenset(
     {
         "dshiftl",
         "dshiftr",
+        "exponent",
         "iabs",
-        "ibits",
         "idim",
         "idint",
         "idnint",
