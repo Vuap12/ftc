@@ -13,26 +13,38 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from hashlib import sha256
 from itertools import groupby
+from string import ascii_lowercase
 from textwrap import dedent
 from typing import NamedTuple
 
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import SHAPING, list_specification_statements
+from compiler.frontend.resolver import (
+    SHAPING,
+    list_entries,
+    list_specification_statements,
+)
 from compiler.frontend.syntax import (
+    Separate_Module_Subprogram,
+    find_header,
     find_part,
+    find_result_type,
     get_array_specs,
+    get_entry_names,
     get_item_span,
     get_parent,
+    get_result_name,
     kind_of,
     list_constant_names,
+    list_cray_pointees,
     list_entity_names,
     list_equivalence_objects,
     list_prefix_specs,
     list_written_in,
     parse_fortran,
     read_base_name,
+    read_implicit_types,
     walk_ancestors,
 )
 from compiler.resident.editing import Edit, apply_edits, read_indent
@@ -562,21 +574,41 @@ _LENDERS: dict[
 
 
 # The types of the arrays that a residency domain can bind.
-_BINDABLE_TYPE = re.compile(r"(?i)(real|integer|logical|type\s*\()")
+_BINDABLE_TYPE = re.compile(
+    r"(?i)(real|double\s*precision|integer|logical|type\s*\()"
+)
 
-_ROUTINES = {"Subroutine_Subprogram", "Function_Subprogram"}
+# The scopes that own their arrays for as long as the program runs.
+_LASTING_SCOPES = {"Module", "Submodule", "Main_Program", "Main_Program0"}
 
-# The description of a routine in an interface block.
-_BODIES = {"Subroutine_Body", "Function_Body"}
+# The scopes that list dummy arguments: routines and their descriptions in
+# interface blocks.
+_WITH_DUMMIES = {
+    "Subroutine_Subprogram",
+    "Function_Subprogram",
+    "Subroutine_Body",
+    "Function_Body",
+}
 
 # What the variables of a specification part belong to.
 # Those of a BLOCK construct belong to what holds the construct.
-_OWNERS = {"Module", "Main_Program", *_ROUTINES, *_BODIES}
+_OWNERS = {
+    *_LASTING_SCOPES,
+    *_WITH_DUMMIES,
+    Separate_Module_Subprogram.__name__,
+}
+
+# The types that names have by their first letter without IMPLICIT statements.
+_DEFAULT_IMPLICIT_TYPES = {
+    letter: "INTEGER" if letter in "ijklmn" else "REAL"
+    for letter in ascii_lowercase
+}
 
 # What each kind of separate statement gives the names it lists: an attribute,
-# or a place in an EQUIVALENCE.
+# a place in an EQUIVALENCE or the storage of a Cray pointer.
 _ATTRIBUTE_STATEMENTS = {
     "Allocatable_Stmt": "allocatable",
+    "Cray_Pointer_Stmt": "cray pointee",
     "Dimension_Stmt": "dimension",
     "Equivalence_Stmt": "equivalence",
     "Intent_Stmt": "intent",
@@ -586,8 +618,45 @@ _ATTRIBUTE_STATEMENTS = {
 }
 
 # What a variable that gets TARGET must not have already.
-# GNU Fortran allows no TARGET in an EQUIVALENCE.
-_EXCLUDING_TARGET = {"equivalence", "parameter", "pointer", "target"}
+# GNU Fortran allows no TARGET in an EQUIVALENCE or on a Cray pointee.
+_EXCLUDING_TARGET = {
+    "cray pointee",
+    "equivalence",
+    "parameter",
+    "pointer",
+    "target",
+}
+
+
+class _Declared(NamedTuple):
+    """
+    The type of a variable and its lower-case attributes, from all statements
+    of its scope: ``REAL`` and ``{"dimension", "intent"}``.
+    """
+
+    dtype: str
+    attributes: set[str]
+
+
+def _read_array_specs(statement: Base) -> Mapping[str, Base | None]:
+    """
+    Read the lower-case names that a separate statement gives an attribute or
+    a shape, each with the array spec it gives, or None.
+
+    A type declaration and other statements give none.
+    """
+    kind = kind_of(statement)
+    if kind == "Parameter_Stmt":
+        return dict.fromkeys(list_constant_names(statement))
+    if kind == "Intent_Stmt":
+        return dict.fromkeys(list_entity_names(statement))
+    if kind == "Cray_Pointer_Stmt":
+        return dict.fromkeys(list_cray_pointees(statement))
+    if kind == "Equivalence_Stmt":
+        return dict.fromkeys(
+            map(read_base_name, list_equivalence_objects(statement))
+        )
+    return get_array_specs(statement) if kind in SHAPING else {}
 
 
 def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
@@ -602,27 +671,80 @@ def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
     """
     found: dict[str, set[str]] = {}
     for statement in list_specification_statements(scope):
-        kind = kind_of(statement)
-        given: Mapping[str, Base | None]
-        if kind == "Parameter_Stmt":
-            given = dict.fromkeys(list_constant_names(statement))
-        elif kind == "Intent_Stmt":
-            given = dict.fromkeys(list_entity_names(statement))
-        elif kind == "Equivalence_Stmt":
-            given = dict.fromkeys(
-                map(read_base_name, list_equivalence_objects(statement))
-            )
-        elif kind in SHAPING:
-            given = get_array_specs(statement)
-        else:
-            continue
-
-        for name, spec in given.items():
+        given = _ATTRIBUTE_STATEMENTS.get(kind_of(statement))
+        for name, spec in _read_array_specs(statement).items():
             attributes = found.setdefault(name, set())
-            if kind in _ATTRIBUTE_STATEMENTS:
-                attributes.add(_ATTRIBUTE_STATEMENTS[kind])
+            if given is not None:
+                attributes.add(given)
             if spec is not None:
                 attributes.add("dimension")
+    return found
+
+
+def _find_implicit_types(scope: Base) -> dict[str, str]:
+    """
+    Find the type that a scope gives names without a type declaration, by
+    their first letter.
+
+    A scope takes the types of its host, unless it is an interface body.
+    """
+    hosts: list[Base] = []
+    for node in (scope, *walk_ancestors(scope)):
+        hosts.append(node)
+        if kind_of(node) in {"Subroutine_Body", "Function_Body"}:
+            break
+
+    types = dict(_DEFAULT_IMPLICIT_TYPES)
+    for host in reversed(hosts):
+        for statement in list_specification_statements(host):
+            if kind_of(statement) != "Implicit_Stmt":
+                continue
+
+            given = read_implicit_types(statement)
+            if given is None:
+                types.clear()
+            else:
+                types.update(given)
+    return types
+
+
+def _read_variables(scope: Base) -> dict[str, _Declared]:
+    """
+    Read the variables that a scope declares, by lower-case name.
+
+    One without a type declaration is there if another statement gives it an
+    attribute.
+    """
+    separate = _read_separate_attributes(scope)
+    found: dict[str, _Declared] = {}
+    for declaration in list_type_declarations(scope):
+        # ``INTENT(IN)`` gives ``intent``.
+        inline = {
+            item.split("(")[0].strip().lower()
+            for item in declaration.attributes
+        }
+        for entity in declaration.entities:
+            name = read_entity_name(entity)
+            attributes = inline | separate.get(name, set())
+            if find_entity_bounds(entity) is not None:
+                attributes.add("dimension")
+            found[name] = _Declared(declaration.dtype, attributes)
+
+    if separate.keys() <= found.keys():
+        return found
+
+    types = _find_implicit_types(scope)
+    header = find_header(scope)
+    result = result_type = None
+    if header is not None and kind_of(header) == "Function_Stmt":
+        result = get_result_name(header)
+        result_type = find_result_type(header)
+    for name, attributes in separate.items():
+        dtype = types.get(name[0])
+        if name == result and result_type is not None:
+            dtype = result_type
+        if name not in found and dtype is not None:
+            found[name] = _Declared(dtype, attributes)
     return found
 
 
@@ -635,7 +757,7 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
     """
     owner = next(
         (
-            node
+            kind_of(node)
             for node in (scope, *walk_ancestors(scope))
             if kind_of(node) in _OWNERS
         ),
@@ -644,15 +766,21 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
     if owner is None:
         return set()
 
-    dummies: Collection[str] = ()
+    dummies: set[str] = set()
     is_external = False
-    if kind_of(scope) in _ROUTINES | _BODIES:
-        dummies = list_dummy_names(scope)
+    if kind_of(scope) in _WITH_DUMMIES:
+        dummies.update(list_dummy_names(scope))
+        for entry in list_entries(scope):
+            dummies.update(get_entry_names(entry).dummy_arguments)
         is_external = kind_of(get_parent(scope)) == "Program"
 
-    def needs_target(name: str, attributes: Collection[str]) -> bool:
-        """Tell whether an array needs TARGET, given its other attributes."""
-        if not _EXCLUDING_TARGET.isdisjoint(attributes):
+    def needs_target(name: str, variable: _Declared) -> bool:
+        attributes = variable.attributes
+        if (
+            "dimension" not in attributes
+            or not _BINDABLE_TYPE.match(variable.dtype)
+            or not _EXCLUDING_TARGET.isdisjoint(attributes)
+        ):
             return False
 
         allocatable = "allocatable" in attributes
@@ -661,31 +789,13 @@ def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
             # call would need an explicit interface.
             # An ALLOCATABLE one needs it anyway.
             return allocatable or ("intent" in attributes and not is_external)
-        return own and (
-            allocatable or kind_of(owner) in {"Module", "Main_Program"}
-        )
+        return own and (allocatable or owner in _LASTING_SCOPES)
 
-    found: set[str] = set()
-    separate = _read_separate_attributes(scope)
-    for declaration in list_type_declarations(scope):
-        if not _BINDABLE_TYPE.match(declaration.dtype):
-            continue
-
-        # ``INTENT(IN)`` gives ``intent``.
-        inline = {
-            item.split("(")[0].strip().lower()
-            for item in declaration.attributes
-        }
-        for entity in declaration.entities:
-            name = read_entity_name(entity)
-            attributes = inline | separate.get(name, set())
-            is_array = (
-                "dimension" in attributes
-                or find_entity_bounds(entity) is not None
-            )
-            if is_array and needs_target(name, attributes):
-                found.add(name)
-    return found
+    return {
+        name
+        for name, variable in _read_variables(scope).items()
+        if needs_target(name, variable)
+    }
 
 
 def _write_targets(
@@ -721,11 +831,12 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
 
     Covers REAL, INTEGER and LOGICAL arrays and arrays of derived type: dummy
     arrays with INTENT or ALLOCATABLE and, where the source's ``own`` arrays
-    are bound, those declared at module or main-program level and the
-    allocatable arrays of routines. Components of derived types, named
-    constants (PARAMETER), pointers and variables in an EQUIVALENCE are left
-    alone. So are the dummy arguments of an external routine that are not
-    ALLOCATABLE, since its callers may have no explicit interface.
+    are bound, those declared at module, submodule or main-program level and
+    the allocatable arrays of routines. Components of derived types, named
+    constants (PARAMETER), pointers, Cray pointees and variables in an
+    EQUIVALENCE are left alone. So are the dummy arguments of an external
+    routine that are not ALLOCATABLE, since its callers may have no explicit
+    interface.
 
     Each variable is judged alone, by its type declaration and the other
     statements of its scope: ``intent(in) :: a`` says what an inline INTENT(IN)
@@ -741,7 +852,8 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     A changed declaration is written anew, without its indentation:
     ``real, intent(inout) :: u(n)`` becomes
     ``REAL, INTENT(INOUT), TARGET :: u(n)``. One that also declares variables
-    left alone is split, in source order. Returns the new text.
+    left alone is split, in source order. An array of implicit type gets a
+    ``TARGET :: a`` statement. Returns the new text.
     """
     tree = parse_fortran(text)
     lines = text.splitlines(keepends=True)
@@ -750,12 +862,33 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
         scope = get_parent(specification)
         bindable = _collect_bindable_names(scope, own=own)
         for declaration in list_type_declarations(scope):
-            if bindable.isdisjoint(map(read_entity_name, declaration.entities)):
+            chosen = bindable & {
+                read_entity_name(entity) for entity in declaration.entities
+            }
+            if not chosen:
                 continue
 
+            bindable -= chosen
             first, last = get_item_span(declaration.statement)
             changes.append(
-                Edit(first, last, _write_targets(declaration, bindable))
+                Edit(first, last, _write_targets(declaration, chosen))
             )
+
+        # No type declaration names the others.
+        # TARGET goes before the first statement that does.
+        for statement in list_specification_statements(scope):
+            listed = [
+                name
+                for name in _read_array_specs(statement)
+                if name in bindable
+            ]
+            if listed:
+                bindable.difference_update(listed)
+                line, _ = get_item_span(statement)
+                changes.append(
+                    Edit.insert_before(
+                        line, [f"TARGET :: {', '.join(listed)}\n"]
+                    )
+                )
 
     return "".join(apply_edits(lines, changes, ties_by_text=True))

@@ -1154,6 +1154,59 @@ def list_constant_names(statement: Base) -> list[str]:
     ]
 
 
+def list_cray_pointees(statement: Base) -> list[str]:
+    """
+    List the lower-case names that a Cray POINTER statement gives storage:
+    ``["w", "v"]`` for ``pointer (ip, w), (iq, v(4))``.
+    """
+    _keyword, pairs = statement.items
+    pointees = [pair.items[1] for pair in list_children(pairs)]
+    return [
+        str(item if kind_of(item) == "Name" else item.items[0]).lower()
+        for item in pointees
+    ]
+
+
+def read_implicit_types(statement: Base) -> dict[str, str] | None:
+    """
+    Read the type that an IMPLICIT statement gives each lower-case letter.
+
+    ``{"a": "REAL", "b": "REAL", "i": "INTEGER"}`` for
+    ``implicit real (a-b), integer (i)``; None for IMPLICIT NONE.
+    """
+    specs = statement.items[0]
+    if isinstance(specs, str):
+        return None
+
+    types: dict[str, str] = {}
+    for spec in list_children(specs):
+        dtype, ranges = spec.items
+        for first, last in (item.items for item in list_children(ranges)):
+            begin, end = ord(first.lower()), ord((last or first).lower())
+            types.update(
+                (chr(code), str(dtype)) for code in range(begin, end + 1)
+            )
+    return types
+
+
+def find_result_type(header: Base) -> str | None:
+    """
+    Find the type that the prefix of a FUNCTION statement gives its result.
+
+    ``REAL(KIND = 8)`` for ``pure real(8) function f(x)``. Returns None for
+    one without a type and for a SUBROUTINE statement.
+    """
+    prefix = get_header_prefix(header)
+    return next(
+        (
+            str(spec)
+            for spec in (prefix, *list_children(prefix))
+            if kind_of(spec) in {"Intrinsic_Type_Spec", "Declaration_Type_Spec"}
+        ),
+        None,
+    )
+
+
 def find_dimension(attributes: NodeOrSequence | None) -> Base | None:
     """Find a DIMENSION attribute of a declaration or component definition."""
     return next(

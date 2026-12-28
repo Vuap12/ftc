@@ -404,7 +404,7 @@ def check_syntax(directory, texts):
     for name, text in texts.items():
         (directory / name).write_text(text)
         result = subprocess.run(
-            [fortran, "-fsyntax-only", name],
+            [fortran, "-fcray-pointer", "-fsyntax-only", name],
             cwd=directory,
             capture_output=True,
             text=True,
@@ -463,6 +463,9 @@ WITHOUT_TARGET = {
     ),
     "EQUIVALENCE": write_declaring_module(
         "integer :: w(3), v\nequivalence (v, w(1))"
+    ),
+    "Cray pointee": write_declaring_module(
+        "integer :: w(3)\npointer (address, w)"
     ),
 }
 
@@ -676,6 +679,180 @@ def test_interface_body_agrees_with_routine_it_describes(tmp_path, text):
     )
     assert make_arrays_addressable(changed) == changed
     check_syntax(tmp_path, {"m.f90": changed})
+
+
+# Pairs of declarations that give ``a`` and ``n`` the same types: those of an
+# interface and those of the routine passed.
+SAME_TYPES = {
+    "DOUBLE PRECISION": (
+        "real(8), intent(in) :: a(:)\ninteger, intent(in) :: n",
+        "double precision, intent(in) :: a(:)\ninteger, intent(in) :: n",
+    ),
+    "DOUBLE PRECISION in one word": (
+        "doubleprecision, intent(in) :: a(:)\ninteger, intent(in) :: n",
+        "real(8), intent(in) :: a(:)\ninteger, intent(in) :: n",
+    ),
+    # An interface body does not take IMPLICIT NONE from its module.
+    "default implicit types": (
+        "dimension a(:)\nintent(in) a, n",
+        "real, intent(in) :: a(:)\ninteger, intent(in) :: n",
+    ),
+    "IMPLICIT statement": (
+        "real(8), intent(in) :: a(:)\ninteger, intent(in) :: n",
+        "implicit double precision (a-c, x), integer (n)\n"
+        "intent(in) a, n\ndimension a(:)",
+    ),
+    "implicit type without TARGET": (
+        "complex, intent(in) :: a(:)\ninteger, intent(in) :: n",
+        "implicit complex (a), integer (n)\ndimension a(:)\nintent(in) a, n",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("described", "defined"), SAME_TYPES.values(), ids=SAME_TYPES
+)
+def test_callback_agrees_with_interface_that_gives_types_differently(
+    tmp_path, described, defined
+):
+    text = write_callback_module(write_interface("work_i", described), defined)
+    changed = make_arrays_addressable(text)
+    assert changed.count("TARGET") == (0 if "complex" in text else 2)
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+def test_dummy_of_entry_statement_gets_target(tmp_path):
+    text = write_callback_module(
+        write_interface("work_i", INTENT_FORMS["inline"]),
+        "real, intent(in) :: a(:)\ninteger, intent(in) :: n, b(:)\n"
+        "entry other(b, n)",
+        passed="other",
+    )
+    changed = make_arrays_addressable(text)
+    assert "INTEGER, INTENT(IN), TARGET :: b(:)" in changed
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+def test_allocatable_result_typed_by_its_header_gets_target(tmp_path):
+    text = write_declaring_module().replace(
+        "end module",
+        dedent("""\
+            integer function count_all() result(c)
+            allocatable :: c(:)
+            allocate(c(3))
+            end function
+            end module"""),
+    )
+    changed = make_arrays_addressable(text)
+    assert changed == text.replace(
+        "allocatable :: c(:)", "TARGET :: c\nallocatable :: c(:)"
+    )
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+def test_implicit_type_comes_from_nearest_scope(tmp_path):
+    text = dedent("""\
+        module m
+        implicit complex (c), logical (l)
+        dimension c(2), l(2), x(2)
+        contains
+        subroutine show(c, x)
+        implicit integer (c)
+        intent(in) c, x
+        dimension c(:), x(:)
+        contains
+        subroutine inner(c, l)
+        intent(in) c, l
+        dimension c(:), l(:)
+        end subroutine
+        end subroutine
+        end module
+        """)
+    changed = make_arrays_addressable(text)
+    assert changed == dedent("""\
+        module m
+        implicit complex (c), logical (l)
+        TARGET :: l, x
+        dimension c(2), l(2), x(2)
+        contains
+        subroutine show(c, x)
+        implicit integer (c)
+        TARGET :: c, x
+        intent(in) c, x
+        dimension c(:), x(:)
+        contains
+        subroutine inner(c, l)
+        TARGET :: c, l
+        intent(in) c, l
+        dimension c(:), l(:)
+        end subroutine
+        end subroutine
+        end module
+        """)
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+def test_arrays_of_submodule_and_unnamed_program_get_target(tmp_path):
+    module = dedent("""\
+        module m
+        interface
+        module subroutine work()
+        end subroutine
+        end interface
+        end module
+        """)
+    submodule = dedent("""\
+        submodule (m) details
+        real :: kept(3)
+        contains
+        module procedure work
+        real :: local(3)
+        real, allocatable :: scratch(:)
+        end procedure
+        end submodule
+        """)
+    program = dedent("""\
+        use m
+        real :: kept(3)
+        call work()
+        end
+        """)
+    changed = [
+        make_arrays_addressable(text) for text in (module, submodule, program)
+    ]
+    assert changed == [
+        module,
+        submodule.replace("real :: kept(3)", "REAL, TARGET :: kept(3)").replace(
+            "real, allocatable :: scratch(:)",
+            "REAL, ALLOCATABLE, TARGET :: scratch(:)",
+        ),
+        program.replace("real :: kept(3)", "REAL, TARGET :: kept(3)"),
+    ]
+    assert make_arrays_addressable(submodule, own=False) == submodule
+    check_syntax(
+        tmp_path,
+        dict(zip(("m.f90", "details.f90", "main.f90"), changed, strict=True)),
+    )
+
+
+def test_local_of_separate_module_procedure_is_no_module_array():
+    text = dedent("""\
+        module m
+        interface
+        module subroutine work(n)
+        integer, intent(in) :: n
+        end subroutine
+        end interface
+        contains
+        module procedure work
+        real :: local(n)
+        end procedure
+        end module
+        """)
+    assert make_arrays_addressable(text) == text
 
 
 def test_only_allocatable_dummy_of_external_definition_gets_target():
