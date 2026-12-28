@@ -1475,6 +1475,8 @@ OVERLOADS = (
             "reshape(mask,[(1,i=1,2)])",
             ".not.reshape(mask,[(1,i=1,2)])",
             "all(reshape(mask,[(1,i=1,2)]),dim=1)",
+            "[mask(j)]",
+            "mask(reshape([1],[(1,i=1,1)]))",
             "reshape(mask,[(1,i=1,2)]).and.mask(1)",
             "reshape(mask,matrix(:,1))",
             "pack(mask,.true.)",

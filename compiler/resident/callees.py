@@ -2549,8 +2549,9 @@ def _read_operand_type(
         result = _read_intrinsic_result(operand, at, scopes)
         if result is None:
             return None
-        category, rank = result
-        return _OperandType(category, rank.minimum) if rank.exact else None
+        if not result.rank.exact:
+            return None
+        return _OperandType(result.category, result.rank.minimum)
     if base := _LITERAL_TYPES.get(kind):
         if kind == "Char_Literal_Constant" and get_literal_kind(operand):
             return None
@@ -2558,7 +2559,7 @@ def _read_operand_type(
         return _OperandType(category, 0) if category else None
 
     reference = _read_reference_type(operand, at, scopes)
-    if reference is None:
+    if reference is None or reference.rank is None:
         return None
     category = _categorize(reference.dtype)
     return None if category is None else _OperandType(category, reference.rank)
@@ -2566,7 +2567,7 @@ def _read_operand_type(
 
 class _ReferenceType(NamedTuple):
     dtype: str
-    rank: int
+    rank: int | None
     owner: VisibleNames
 
 
@@ -2586,7 +2587,7 @@ def _read_reference_type(
     declared = found.declaration
     lookup = scopes.names.look_at(at)
     owner = lookup.enter_declaration(found.origin)
-    rank = 0
+    rank: int | None = 0
     for place, part in enumerate(list_path_parts(operand)):
         if place:
             component = owner.select_component(declared.dtype, path[place])
@@ -2596,16 +2597,22 @@ def _read_reference_type(
             owner = component.owner
         axes = _read_rank(declared)
         if kind_of(part) == "Part_Ref":
+            if not axes:
+                return None
             axes = _read_selected_rank(part, axes, scopes)
-        if axes is None:
-            return None
-        rank += axes
+        # A subscript can select a scalar or a vector of the same element type.
+        rank = None if rank is None or axes is None else rank + axes
     return _ReferenceType(declared.dtype, rank, owner)
+
+
+class _IntrinsicResult(NamedTuple):
+    category: _Category
+    rank: OperandRank
 
 
 def _read_intrinsic_result(
     reference: Base, at: Base, scopes: Scopes
-) -> tuple[_Category, OperandRank] | None:
+) -> _IntrinsicResult | None:
     """
     Read the type and rank of the result of a reference at ``at`` to an
     intrinsic function whose result has a fixed type: LOGICAL for
@@ -2619,8 +2626,10 @@ def _read_intrinsic_result(
     if category is None or not means_intrinsic(name, at, scopes):
         return None
     if name in _SCALAR_RESULTS:
-        return category, OperandRank(0)
-    return category, OperandRanks(scopes).infer_rank(reference)
+        return _IntrinsicResult(category, OperandRank(0))
+    return _IntrinsicResult(
+        category, OperandRanks(scopes).infer_rank(reference)
+    )
 
 
 def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
@@ -2648,7 +2657,7 @@ def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
 
 
 def _read_selected_rank(
-    reference: Base, rank: int | None, scopes: Scopes
+    reference: Base, rank: int, scopes: Scopes
 ) -> int | None:
     """
     Read the rank of what subscripts select of an array of ``rank``: 0 for
@@ -2658,7 +2667,7 @@ def _read_selected_rank(
     Returns None where the rank is not known, as for a function reference.
     """
     subscripts = get_argument_list(reference)
-    if not rank or subscripts is None:
+    if subscripts is None:
         return None
 
     parts = list_children(subscripts)
@@ -2776,7 +2785,7 @@ def _read_result_kind(
 def _read_intrinsic_actual(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
-    """Read the result of a scalar inquiry, reduction or conversion."""
+    """Read an intrinsic result's element type and rank where known."""
     name = get_reference_name(value)
     result = _read_intrinsic_result(value, at, scopes)
     if result is not None:
