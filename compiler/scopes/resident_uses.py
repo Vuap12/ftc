@@ -82,7 +82,7 @@ from compiler.resident.callees import (
     OperandRanks,
     means_intrinsic,
 )
-from compiler.resident.names import Variable
+from compiler.resident.names import Variable, list_entry_specifications
 from compiler.scopes.associate_names import (
     find_leading_name,
     find_stand_in,
@@ -790,13 +790,8 @@ class _ArrayUses:
     def _get_operand_ranks(self) -> OperandRanks:
         return OperandRanks(
             self.facts.get_routine_scopes(self.routine),
-            self._infer_source_rank,
+            self._find_operand_type,
         )
-
-    def _infer_source_rank(self, argument: Base) -> int | None:
-        """Count known axes, including results of source functions."""
-        actual = self._find_operand_type(argument)
-        return actual.rank if actual is not None else None
 
     def _resolve_assignment(self, site: CallSite) -> CallSite | None:
         """Return the possible call, or None for intrinsic assignment alone."""
@@ -1484,9 +1479,8 @@ def find_arrays_to_preserve(
         # A result length can appear on the FUNCTION statement itself.
         nodes = [
             item
-            for part in ("Function_Stmt", "Specification_Part")
-            if (declarations := find_part(owner.scope.node, part)) is not None
-            for item in walk_nodes(declarations)
+            for part in list_entry_specifications(owner.scope.node)
+            for item in walk_nodes(part)
             if kind_of(item) in SPECIFICATION_EXPRESSIONS
         ]
         if owner.execution is not None:

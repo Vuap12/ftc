@@ -369,6 +369,20 @@ def test_assignment_reads_old_values(
         AssignmentInput("holder(b * size(dim=1, array=obj%c))"),
         AssignmentInput("holder(b * sum(shape(source=obj%c)))"),
         AssignmentInput("made()", routines=write_made("[1.0d0]")),
+        AssignmentInput(
+            "made()",
+            routines=dedent("""\
+                function made() result(to)
+                  type(holder) :: to
+                  interface
+                    subroutine unused(x)
+                      import :: obj
+                      real :: x(int(obj%c(1)))
+                    end subroutine
+                  end interface
+                  to%c = [1.0d0]
+                end function"""),
+        ),
     ],
 )
 def test_assignment_without_value_read_releases(tmp_path, case):
@@ -1495,6 +1509,13 @@ def test_transfer_vector_selects_defined_assignment(
         "values(count(matrix > 0, int(1)))",
         "values(count(matrix > 0, dim=int(1)))",
         "values(sum(matrix, int(1)))",
+        "values(sum(matrix, +int(1)))",
+        "values(sum(matrix, dim=+int(1)))",
+        "values(sum(matrix, sum([1])))",
+        "values(sum(matrix, dim=sum([1])))",
+        "values(sum(matrix, abs(1)))",
+        "values(maxloc(idx, .not. logical(.false.)))",
+        "values(maxloc(idx, all([.true.])))",
         "values(sum(matrix, dim=int(1)))",
         "values(maxloc(idx, logical(.true.)))",
         "values(maxloc(idx, mask=logical(.true.)))",
@@ -1569,6 +1590,8 @@ def test_array_expression_selects_defined_assignment(
         "maxloc(idx, int(1))",
         "count(idx > 0, int(1))",
         "sum(matrix, logical(.true.))",
+        "sum(matrix, .not. logical(.false.))",
+        "maxloc(idx, sum([1]))",
         "maxloc(reshape(idx, [2]), dim=1)",
         "sum(reshape(idx, [2, idx(1:0)]), dim=1) - 1",
         "sum(reshape(idx, [2, sum(reshape(idx, [2, 0]), dim=1)]), dim=1) - 1",

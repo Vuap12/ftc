@@ -14,7 +14,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from fnmatch import fnmatchcase
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from fparser.two.Fortran2003 import Data_Ref
 from fparser.two.utils import Base, walk
@@ -121,6 +121,10 @@ from compiler.resident.source_types import (
     TypeBinding,
     read_source_types,
 )
+
+if TYPE_CHECKING:
+    from compiler.frontend.call_bindings import OriginalActualType
+
 
 # The qualified name that stands for all **Outside code**.
 # It calls each routine of the sources that the sources hand it.
@@ -1847,7 +1851,7 @@ class OperandRanks(NamedTuple):
     """Infer ranks of assignment operands with the current source bindings."""
 
     scopes: Scopes
-    infer_source_rank: Callable[[Base], int | None]
+    find_source_type: Callable[[Base], OriginalActualType | None]
 
     def infer_elemental_rank(self, arguments: Iterable[Base]) -> OperandRank:
         """All nonscalar operands of an elemental operation conform."""
@@ -1861,6 +1865,47 @@ class OperandRanks(NamedTuple):
                 minimum = max(minimum, rank.minimum)
         return OperandRank(minimum, exact)
 
+    def _has_intrinsic_operator(self, expression: Base) -> bool:
+        """Check that the operator cannot resolve to a defined operation."""
+        if kind_of(expression) not in _INTRINSIC_OPERATIONS:
+            return False
+        visible = _read_visible_redefinitions(
+            self.scopes, self.scopes.routine.list_blocks_at(expression)
+        )
+        specs = read_generic_specs(f"operator({get_operator(expression)})")
+        return not visible.outside and not specs & visible.specs
+
+    def _find_reduction_argument_category(
+        self, value: Base
+    ) -> _Category | None:
+        """A valid positional DIM or MASK is either INTEGER or LOGICAL."""
+        typed = _read_operand_type(value, value, self.scopes)
+        if typed is not None:
+            return typed.category
+        if self._has_intrinsic_operator(value):
+            operator = get_operator(value).lower()
+            if operator in _ARITHMETIC:
+                return _Category.NUMERIC
+            if operator in _LOGICAL_OPERATORS | _EQUALITY | _ORDERING:
+                return _Category.LOGICAL
+        if kind_of(value) == "Intrinsic_Function_Reference":
+            name = get_reference_name(value)
+            if means_intrinsic(name, value, self.scopes):
+                if name in _REDUCED_RESULTS:
+                    return _REDUCED_RESULTS[name]
+                if name in {"logical", "parity", "btest"}:
+                    return _Category.LOGICAL
+                if (
+                    name in _SCALAR_REDUCTIONS
+                    or name in _LOCATIONS
+                    or name in INTRINSICS
+                    and name != "merge"
+                ):
+                    return _Category.NUMERIC
+                return None
+        actual = self.find_source_type(value)
+        return _categorize(actual.dtype) if actual is not None else None
+
     def _infer_reduction_rank(
         self,
         name: str,
@@ -1873,35 +1918,29 @@ class OperandRanks(NamedTuple):
         if candidate is None:
             return without_dim
 
-        first = (
+        source_dummy = (
             "mask" if name in _REDUCED_RESULTS or name == "parity" else "array"
         )
-        source = _find_rank_argument(actuals, (first,), first)
+        source = _find_rank_argument(actuals, (source_dummy,), source_dummy)
         rank = self.infer_rank(source) if source is not None else _UNKNOWN_RANK
         with_dim = OperandRank(max(0, rank.minimum - 1), rank.exact)
         if (
             get_keyword(candidate) is not None
-            or first == "mask"
+            or source_dummy == "mask"
             or name == "norm2"
         ):
             return with_dim
 
         # Only an integer scalar can supply DIM.
-        candidate = unwrap_parentheses(candidate)
-        typed = _read_operand_type(candidate, candidate, self.scopes)
-        if typed is not None:
-            if typed.category == _Category.LOGICAL or typed.rank:
-                return without_dim
+        category = self._find_reduction_argument_category(
+            unwrap_parentheses(candidate)
+        )
+        if category == _Category.LOGICAL:
+            return without_dim
+        if category == _Category.NUMERIC:
             return with_dim
         if self.infer_rank(candidate).minimum:
             return without_dim
-        if kind_of(candidate) == "Intrinsic_Function_Reference":
-            conversion = get_reference_name(candidate)
-            if means_intrinsic(conversion, candidate, self.scopes):
-                if conversion == "logical":
-                    return without_dim
-                if conversion in {"int", "nint", "floor", "ceiling"}:
-                    return with_dim
         if without_dim == with_dim:
             return without_dim
         return OperandRank(
@@ -1956,19 +1995,14 @@ class OperandRanks(NamedTuple):
         kind = kind_of(argument)
         if kind == "Array_Constructor":
             return OperandRank(1)
-        if kind in _INTRINSIC_OPERATIONS:
-            visible = _read_visible_redefinitions(
-                self.scopes, self.scopes.routine.list_blocks_at(argument)
-            )
-            specs = read_generic_specs(f"operator({get_operator(argument)})")
-            if not visible.outside and not specs & visible.specs:
-                return self.infer_elemental_rank(list_operands(argument))
+        if self._has_intrinsic_operator(argument):
+            return self.infer_elemental_rank(list_operands(argument))
         if kind != "Intrinsic_Function_Reference" or not means_intrinsic(
             get_reference_name(argument), argument, self.scopes
         ):
-            rank = self.infer_source_rank(argument)
-            if rank is not None:
-                return OperandRank(rank)
+            actual = self.find_source_type(argument)
+            if actual is not None:
+                return OperandRank(actual.rank)
             return self._infer_selection_rank(argument)
 
         name = get_reference_name(argument)
