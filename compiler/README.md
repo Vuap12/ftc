@@ -57,6 +57,8 @@ routines = ["Tiny::*"]
 | `$program::box` or `$program::box::inner` | Main program or its internal Routine, by exact name |
 | `diffuse` or `outer::inner` | Match across modules, including matching names in the main program |
 
+FTC names a main program without a `PROGRAM` statement `fort_main_1`, or the next free number.
+
 In the TOML description, use these keys to control coverage.
 
 | Key | Effect |
