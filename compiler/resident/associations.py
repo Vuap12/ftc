@@ -1066,6 +1066,10 @@ class Scopes:
             found = self.find(selected[0], found.construct)
         return _Start(found, components)
 
+    def is_associate_name(self, name: str, at: Base) -> bool:
+        """Does ASSOCIATE or SELECT TYPE give ``name`` its meaning here?"""
+        return isinstance(self._find_construct_naming(name, at), _Associated)
+
     def find(self, name: str, at: Base) -> _Associated | Named | None:
         """
         Find what the innermost scope around ``at`` that names ``name`` makes
