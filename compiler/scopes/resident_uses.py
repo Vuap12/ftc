@@ -56,7 +56,6 @@ from compiler.frontend.syntax import (
     find_parent_of_kind,
     find_parent_past,
     find_part,
-    get_actual_value,
     get_assignment_target,
     get_assignment_value,
     get_namelist_group,
@@ -770,17 +769,7 @@ class _ArrayUses:
 
             # An elemental function declares a scalar result even for a
             # call on an array.
-            arguments = (
-                list_operands(site.node)
-                if site.call.implicit_binding
-                else [get_actual_value(arg) for arg in site.call.actuals]
-            )
-            if site.call.receiver is not None and any(
-                target.passed is not None
-                for target in site.call.callees.routines
-            ):
-                arguments.append(site.call.receiver)
-
+            arguments = site.list_argument_values(include_receiver=True)
             rank = self._get_operand_ranks().infer_elemental_rank(arguments)
             return replace(result, rank=rank.minimum) if rank.exact else None
 

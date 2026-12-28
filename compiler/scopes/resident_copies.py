@@ -61,7 +61,6 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_children,
-    list_operands,
     list_reference_parts,
     parse_alone,
     unwrap_parentheses,
@@ -414,11 +413,7 @@ def _find_reached_routines(
         callee = find_routine(analysis, target.routine)
         if callee is None:
             continue
-        actuals = (
-            list_operands(site.node)
-            if site.call.implicit_binding
-            else site.call.actuals
-        )
+        actuals = site.list_written_arguments()
         associated: dict[str, Base] = {}
         for value, dummy in pair_call_arguments(
             callee.arguments, actuals, target
@@ -631,11 +626,7 @@ def _find_handing_calls(
             found = site.call.callees
             operation = site.call.implicit_binding
             if operation or found.reason:
-                values = (
-                    list_operands(site.node)
-                    if operation
-                    else [get_actual_value(item) for item in site.call.actuals]
-                )
+                values = site.list_argument_values()
                 if (
                     kind_of(site.node) == "Assignment_Stmt"
                     and not facts.may_assign_integer

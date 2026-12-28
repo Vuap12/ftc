@@ -1866,7 +1866,7 @@ class OperandRanks(NamedTuple):
         return OperandRank(minimum, exact)
 
     def _has_intrinsic_operator(self, expression: Base) -> bool:
-        """Check that the operator cannot resolve to a defined operation."""
+        """Rule out a defined operation."""
         if kind_of(expression) not in _INTRINSIC_OPERATIONS:
             return False
         visible = _read_visible_redefinitions(
@@ -1891,20 +1891,60 @@ class OperandRanks(NamedTuple):
         if kind_of(value) == "Intrinsic_Function_Reference":
             name = get_reference_name(value)
             if means_intrinsic(name, value, self.scopes):
-                if name in _REDUCED_RESULTS:
-                    return _REDUCED_RESULTS[name]
-                if name in {"logical", "parity", "btest"}:
-                    return _Category.LOGICAL
-                if (
-                    name in _SCALAR_REDUCTIONS
-                    or name in _LOCATIONS
-                    or name in INTRINSICS
-                    and name != "merge"
-                ):
-                    return _Category.NUMERIC
-                return None
+                return self._find_intrinsic_category(
+                    name, list_actual_arguments(value)
+                )
         actual = self.find_source_type(value)
         return _categorize(actual.dtype) if actual is not None else None
+
+    def _find_intrinsic_category(
+        self, name: str, actuals: Sequence[Base]
+    ) -> _Category | None:
+        """Distinguish INTEGER and LOGICAL intrinsic results for DIM or MASK."""
+        if name in _REDUCED_RESULTS:
+            return _REDUCED_RESULTS[name]
+        if name in {
+            "logical",
+            "parity",
+            "btest",
+            "bge",
+            "bgt",
+            "ble",
+            "blt",
+            "lge",
+            "lgt",
+            "lle",
+            "llt",
+            "is_iostat_end",
+            "is_iostat_eor",
+        }:
+            return _Category.LOGICAL
+        if name in {"merge", "transfer", "dot_product"}:
+            if name == "merge":
+                keywords = INTRINSICS[name].keywords
+                sources = {"tsource", "fsource"}
+            elif name == "transfer":
+                keywords = ("source", "mold", "size")
+                sources = {"mold"}
+            else:
+                keywords = ("vector_a", "vector_b")
+                sources = set(keywords)
+            for value, key in pair_actuals(keywords, actuals):
+                if key in sources:
+                    category = self._find_reduction_argument_category(
+                        unwrap_parentheses(value)
+                    )
+                    if category is not None:
+                        return category
+            return None
+        if (
+            name in _SCALAR_REDUCTIONS
+            or name in _LOCATIONS
+            or name in ELEMENTAL_INTRINSICS
+            or name in INTRINSICS
+        ):
+            return _Category.NUMERIC
+        return None
 
     def _infer_reduction_rank(
         self,

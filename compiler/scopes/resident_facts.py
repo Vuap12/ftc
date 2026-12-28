@@ -17,6 +17,7 @@ from compiler.frontend.source_effects import SourceEffects
 from compiler.frontend.syntax import (
     find_parent_past,
     find_part,
+    get_actual_value,
     get_array_specs,
     get_module_name,
     get_parent,
@@ -24,6 +25,7 @@ from compiler.frontend.syntax import (
     list_attributes,
     list_children,
     list_declared_names,
+    list_operands,
     parse_fortran,
 )
 from compiler.frontend.uses import read_use_statement
@@ -47,6 +49,30 @@ class CallSite(NamedTuple):
 
     node: Base
     call: Call
+
+    def list_written_arguments(self) -> Sequence[Base]:
+        """Keep argument keywords for binding to the target's dummies."""
+        if self.call.implicit_binding:
+            return list_operands(self.node)
+        return self.call.actuals
+
+    def list_argument_values(
+        self, *, include_receiver: bool = False
+    ) -> list[Base]:
+        """Read argument values and optionally the passed object."""
+        values = [
+            get_actual_value(item) for item in self.list_written_arguments()
+        ]
+        if (
+            include_receiver
+            and self.call.receiver is not None
+            and any(
+                target.passed is not None
+                for target in self.call.callees.routines
+            )
+        ):
+            values.append(self.call.receiver)
+        return values
 
     def list_source_targets(self) -> list[str]:
         """List source targets, even where other targets are unknown."""
