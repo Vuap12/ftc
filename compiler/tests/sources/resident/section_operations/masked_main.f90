@@ -56,4 +56,10 @@ program main
   a = 1000
   call if_outside(a, b, n)
   print *, a
+  a = 1000
+  call section_beside_nest(a, b, n)
+  print *, a
+  a = 1000
+  call maximum_beside_nest(a, b, n)
+  print *, a
 end program main

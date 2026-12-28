@@ -160,6 +160,36 @@ contains
     end if
   end subroutine if_outside
 
+  subroutine section_beside_nest(a, b, n)
+    integer, intent(in) :: n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    integer :: i, j
+    do j = 1, n
+      do i = 1, n
+        a(i, j) = -b(i, j)
+      end do
+      where (b(:, j) > 0)
+        a(1:n, j) = 2 * b(1:n, j)
+      end where
+    end do
+  end subroutine section_beside_nest
+
+  subroutine maximum_beside_nest(a, b, n)
+    integer, intent(in) :: n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    real :: r(n, n)
+    integer :: i, j
+    r = b
+    do j = 1, n
+      do i = 1, n
+        a(i, j) = -b(i, j)
+      end do
+      where (b(:, j) > 0)
+        a(:, j) = int(maxval(r(:, j)))
+      end where
+    end do
+  end subroutine maximum_beside_nest
+
   subroutine negate(value)
     integer, intent(inout) :: value
     value = -value

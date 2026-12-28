@@ -915,8 +915,8 @@ def _list_outside_nests(nodes: Iterable[Base]) -> Iterator[Base]:
     List the statements and constructs that stand in no nest.
 
     Those are the ones outside every loop, in IF branches too, and those in the
-    body of a loop that holds a nest beside other statements: such a loop
-    runs around nests, and an array assignment in its body is one more of them.
+    body of a loop that holds a nest beside other statements. Other constructs,
+    such as WHERE, are listed whole.
     """
     for node in nodes:
         if kind_of(node) == "If_Construct":
@@ -928,7 +928,12 @@ def _list_outside_nests(nodes: Iterable[Base]) -> Iterator[Base]:
 
 
 def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
-    """List the assignments that stand in no nest."""
+    """
+    List the assignments that stand in no nest (see ``_list_outside_nests``).
+
+    A loop that holds a nest beside other statements runs around nests, and an
+    array assignment in its body is one more of them.
+    """
     for node in _list_outside_nests(nodes):
         kind = kind_of(node)
         if kind == "If_Stmt" and kind_of(node.items[1]) == "Assignment_Stmt":
@@ -1099,8 +1104,8 @@ _TYPE_KEEPING = frozenset(
 
 class SectionOperationRecord(Place):
     """
-    A statement in a nest that operates on sections of run-time extent: what
-    became loops, or why it stays.
+    A statement that operates on sections of run-time extent: what became
+    loops, or why it stays.
     """
 
     # The name of each reduction that became loops, such as ``sum``, and
@@ -1808,15 +1813,16 @@ def lower_section_operations(
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
 
-        # The statements that stand in no nest, by their ids, with those of
-        # WHERE and FORALL constructs there.
-        outside = {
-            id(item)
-            for node in _list_outside_nests(execution.content)
-            for item in (
-                walk(node) if kind_of(node) in MANY_ASSIGNING else [node]
-            )
-        }
+        # The statements that stand in no nest, by their ids.
+        # Those of WHERE and FORALL constructs are apart in ``masked``.
+        outside: set[int] = set()
+        masked: set[int] = set()
+        for item in _list_outside_nests(execution.content):
+            if kind_of(item) in MANY_ASSIGNING:
+                masked.update(id(inner) for inner in walk(item))
+            else:
+                outside.add(id(item))
+
         integers: list[str] = []
         declarations: list[str] = []
         for node in walk(execution):
@@ -1829,7 +1835,7 @@ def lower_section_operations(
 
             # A statement of its own: not the action of a one-line IF (taken
             # with it), WHERE or FORALL.
-            nested = id(node) not in outside
+            nested = id(node) not in outside and id(node) not in masked
             if (
                 kind_of(statement) != "Assignment_Stmt"
                 or getattr(node, "item", None) is None
@@ -1849,6 +1855,19 @@ def lower_section_operations(
                     indent + (INDENT if condition is not None else ""),
                     nested,
                 )
+
+                # A construct beside a nest keeps its section assignments too,
+                # which ``lower_array_statements`` does not look at.
+                if (
+                    written is None
+                    and id(node) in masked
+                    and _is_in_nest(node, execution)
+                ):
+                    nested = True
+                    written = _write_section_statement(
+                        statement, names, numbers, indent, nested
+                    )
+
                 if written is not None:
                     _require_loops_allowed(node, execution)
                     if getattr(

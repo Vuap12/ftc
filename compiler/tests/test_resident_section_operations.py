@@ -449,6 +449,8 @@ MASKED_ASSIGNMENTS = [
         ("where_outside", 127, "WHERE"),
         ("forall_outside", 136, "FORALL"),
         ("where_beside_nest", 150, "WHERE"),
+        ("section_beside_nest", 172, "WHERE"),
+        ("maximum_beside_nest", 188, "WHERE"),
     )
 ]
 
@@ -475,22 +477,13 @@ def test_where_and_forall_constructs_keep_their_assignments(tmp_path):
     # One-line forms and whole sections without a reduction stay too, without a
     # record.
     for routine in (
-        "where_section",
-        "elsewhere_section",
-        "where_sum",
-        "forall_sum",
-        "forall_section",
-        "forall_where",
-        "where_outside",
-        "forall_outside",
-        "where_beside_nest",
-        "where_statement",
-        "forall_statement",
-        "where_whole",
+        *(record["routine"] for record in MASKED_ASSIGNMENTS),
+        "masked::where_statement",
+        "masked::forall_statement",
+        "masked::where_whole",
     ):
-        assert read_routine_text(text, routine) == read_routine_text(
-            MASKED, routine
-        )
+        name = routine.removeprefix("masked::")
+        assert read_routine_text(text, name) == read_routine_text(MASKED, name)
 
     # The same section under an IF becomes its loop.
     for number, routine in enumerate(("if_construct", "if_statement"), 1):
