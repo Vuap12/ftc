@@ -147,7 +147,9 @@ def _is_section_in_place(
     )
 
 
-def build_statement_form(nodes: Sequence[Base]) -> StatementForm:
+def build_statement_form(
+    nodes: Sequence[Base], *, conditional_access: bool
+) -> StatementForm:
     """
     Build the record of the shape of host statements.
 
@@ -157,7 +159,8 @@ def build_statement_form(nodes: Sequence[Base]) -> StatementForm:
     one-line IF comes with its ``condition``, the names in it and its
     ``action``, so that the access can go inside the condition. ``leaves`` says
     that control can leave from inside (RETURN, GOTO, EXIT ...), past whatever
-    follows.
+    follows. With conditional access disabled the whole IF must follow
+    the access.
 
     For ``if (n > 0) return``:
 
@@ -180,7 +183,7 @@ def build_statement_form(nodes: Sequence[Base]) -> StatementForm:
             kind_of(item) in LEAVING for node in nodes for item in walk(node)
         ),
     }
-    if form["kind"] == "If_Stmt":
+    if conditional_access and form["kind"] == "If_Stmt":
         condition, action = nodes[0].items[0], nodes[0].items[1]
         form.update(
             condition=write_text_of(condition),
@@ -1038,7 +1041,6 @@ class _ArrayUses:
             if (
                 has_assumed_rank
                 and id(name) not in self.others
-                and id(name) not in skipped
                 and is_assumed_rank_name(self.analysis, scope, name)
             ):
                 self.touches_assumed_rank = True

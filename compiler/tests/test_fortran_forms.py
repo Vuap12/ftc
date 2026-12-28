@@ -138,6 +138,11 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
     entry = read_entry_source(prepared["entries"][0])
     assert "implicit none (external)" in entry.lower()
 
+    check_prepared_fortran(tmp_path, prepared)
+
+
+def check_prepared_fortran(tmp_path, prepared):
+    """Compile the prepared host source with its runtime and interfaces."""
     subprocess.run(
         [
             require_fortran(),
@@ -253,6 +258,27 @@ def test_malformed_statements_fail_parsing(statement):
         """).format(statement=statement)
     with pytest.raises(FortranSyntaxError):
         parse_fortran(source)
+
+
+def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..), a(:)
+          integer :: i
+          select rank (resident => x)
+          rank (1)
+            do i = 1, size(resident)
+              a(i) = i
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    check_prepared_fortran(tmp_path, prepared)
 
 
 def test_if_construct_named_like_assumed_rank_dummy_keeps_entry(tmp_path):
@@ -645,6 +671,31 @@ def test_rank_associate_in_implied_do_bound_needs_publication(tmp_path):
     _, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     before, _ = texts["m.f90"].lower().split("n = sum(")
     assert "call resident%publish()" in before
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        dedent("""\
+            if (v(1) > 4) v(1) = v(1) + 1
+            do i = 1, size(v)"""),
+        "do i = 1, int(maxval(v)) - 4",
+    ],
+)
+def test_rank_associate_published_before_control_expression(
+    tmp_path, replacement
+):
+    source = (ASSUMED_RANK / "forward.f90").read_text()
+    loop = "do i = 1, size(v)"
+    _, texts = prepare_sources(
+        tmp_path,
+        {"forward.f90": source.replace(loop, replacement)},
+        ("forwarding::update", "forwarding::triple"),
+    )
+    _, after = texts["forward.f90"].lower().split("call triple(v)")
+    before, _ = after.split("call resident%publish()", 1)
+    assert "v(1)" not in before
+    assert "maxval(v)" not in before
 
 
 def test_rank_associate_recovers_values_written_by_entry(tmp_path):

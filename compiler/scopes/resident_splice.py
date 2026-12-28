@@ -1280,7 +1280,9 @@ def write_entry_call_block(
 
     # Where no nest of the entry has an iteration, the original statements have
     # nothing to do either.
-    active = _write_active_condition("resident", entry_nests.get("runs"))
+    active = "resident%active" + (
+        f" .and. ({entry_nests['runs']})" if entry_nests.get("runs") else ""
+    )
 
     constants = ", ".join(
         [
@@ -1411,36 +1413,33 @@ def _write_callback_guard(
     return indent(block, margin).splitlines()
 
 
-def _write_active_condition(domain: str, runs: str | None) -> str:
-    """Require an active domain and, where known, a nonempty loop."""
-    return f"{domain}%active" + (f" .and. ({runs})" if runs else "")
-
-
 def _write_domain_block(
-    margin: str, runs: str | None, action: str, statements: bool
+    margin: str, active: str, action: str, statements: bool
 ) -> list[str]:
     """
     Run a domain action before the original statements, if any.
 
-    Keep the runtime import out of the original statements and avoid
-    hiding names in the loop bounds, such as SIZE(resident) where
-    resident is a rank associate.
+    Keep the runtime import out of the original statements so it cannot
+    hide a rank associate or other variable named resident.
+
+    With a margin of four blanks, the action ``publish`` and the statements:
+
+            block
+              use fort_resident_application, only: resident
+              if (resident%active) call resident%publish()
+            end block
+        @ORIGINAL@
     """
-    domain = "resident"
-    names = set(re.findall(r"\w+", runs.lower())) if runs else set()
-    index = 0
-    while domain in names:
-        index += 1
-        domain = f"{GENERATED}domain{index}"
-    imported = "resident" if domain == "resident" else f"{domain} => resident"
-    active = _write_active_condition(domain, runs)
-    return [
-        f"{margin}block",
-        f"{margin}  use fort_resident_application, only: {imported}",
-        f"{margin}  if ({active}) call {domain}%{action}()",
-        f"{margin}end block",
-        *([ORIGINAL] if statements else []),
-    ]
+    block = dedent(f"""\
+        block
+          use fort_resident_application, only: resident
+          if ({active}) call resident%{action}()
+        end block
+        """)
+    lines = indent(block, margin).splitlines()
+    if statements:
+        lines.append(ORIGINAL)
+    return lines
 
 
 def write_published_native_block() -> str:
@@ -1448,7 +1447,12 @@ def write_published_native_block() -> str:
     Write the block of a rejected span: publish the domain's device values,
     then run the original statements.
     """
-    return "\n".join(_write_domain_block("    ", None, "publish", True)) + "\n"
+    return (
+        "\n".join(
+            _write_domain_block("    ", "resident%active", "publish", True)
+        )
+        + "\n"
+    )
 
 
 def collect_bound_resources(packages: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -1978,7 +1982,10 @@ def write_host_access_block(
     )
     margin = "      " if inner is not None else "    "
 
-    runs = code.get("runs")
+    # A loop that has no iteration needs nothing.
+    active = "resident%active" + (
+        f" .and. ({code['runs']})" if code.get("runs") else ""
+    )
 
     if code.get("leave"):
         # Entries run somewhere inside these statements, beside host code that
@@ -1989,7 +1996,7 @@ def write_host_access_block(
                 margin, code["callback"]["name"], code["targets"]
             )
             if code.get("targets")
-            else _write_domain_block(margin, runs, "end_epoch", False)
+            else _write_domain_block(margin, active, "end_epoch", False)
         )
         return (
             "\n".join(
@@ -2009,13 +2016,13 @@ def write_host_access_block(
             _group_touched(arrays),
             through,
             margin,
-            _write_active_condition("resident", runs),
+            active,
             opening,
             bound,
             gathering=code.get("gathering", False),
         )
     else:
-        body = _write_domain_block(margin, runs, "publish", not opening)
+        body = _write_domain_block(margin, active, "publish", not opening)
     return (
         "\n".join(
             _wrap_in_condition(inner, body) if inner is not None else body

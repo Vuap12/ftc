@@ -70,7 +70,6 @@ from compiler.scopes.resident_records import (
     EntryNestsRecord,
     HostCode,
     HostStatement,
-    HostUses,
     IncomingReadReason,
     ListChoiceReason,
     ModuleImport,
@@ -536,7 +535,7 @@ class _RoutineScan:
             item["object"] = item["name"].rsplit("%", 1)[0]
         return item
 
-    def collect_uses(self, nodes: Sequence[Base]) -> HostUses:
+    def collect_uses(self, nodes: Sequence[Base]) -> HostCode:
         """
         Collect what host code uses.
 
@@ -571,10 +570,19 @@ class _RoutineScan:
         inside = list_fields_inside(
             self.analysis, self.routine, nodes, through.references
         )
-        found: HostUses = {
+
+        # A guard or loop bound may itself need the latest device values.
+        # Keep even inquiries in their original scope, where a rank
+        # associate may have the same name as a runtime import.
+        conditional = not uses.touches_assumed_rank
+        found: HostCode = {
             "arrays": list_touched_arrays(uses),
             "calls": sorted(uses.calls - {OPAQUE, REENTRANT}),
+            **build_statement_form(nodes, conditional_access=conditional),
         }
+        if conditional and (runs := self._write_runs_condition(nodes)):
+            found["runs"] = runs
+
         if reached:
             found["reached"] = reached
         if through.fields:
@@ -608,15 +616,7 @@ class _RoutineScan:
         that is unknown.
         """
         try:
-            return {
-                **self.collect_uses(nodes),
-                **build_statement_form(nodes),
-                **(
-                    {"runs": runs}
-                    if (runs := self._write_runs_condition(nodes))
-                    else {}
-                ),
-            }
+            return self.collect_uses(nodes)
         except CompilationError:
             return {}
 
@@ -659,7 +659,6 @@ class _RoutineScan:
                 else text[: _QUOTED_LENGTH - len(_CUT)] + _CUT,
                 "id": make_host_statement_id(self.routine.qualified, text),
                 **used,
-                **build_statement_form(nodes),
                 "acknowledged": acknowledged,
             }
 
@@ -684,10 +683,6 @@ class _RoutineScan:
                 kind_of(node) in CONSTRUCT_HEADERS for node in nodes
             ):
                 statement["opens"] = self.spans(nodes[0])[1]
-
-            # Loops that do not run need nothing.
-            if runs := self._write_runs_condition(nodes):
-                statement["runs"] = runs
 
             mark_as_alternative(statement, outer)
             self.found.host_statements.append(statement)
