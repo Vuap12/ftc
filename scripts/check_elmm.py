@@ -756,7 +756,7 @@ def pair_groups(
 
 
 def read_entries(preparation: Path, side_root: str) -> dict[str, RecordedEntry]:
-    """Read which **Entry** each folder in `resident/entries` holds."""
+    """Read the **Entry** in each folder that `ENTRIES_RECORD` names."""
     from compiler.resident.yields import EntryKey
 
     # `packages.json` leaves out **Entries** that no package has.

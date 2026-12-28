@@ -282,8 +282,8 @@ Generated files changed (1):
     and then by their lines.
     The report can then name the wrong one of several Entries with the same Nests or code,
     or pair a new Entry with a rewritten one.
-  - Files of Entries that the compiler rejected and modules of Nests without an Entry pair by their hash,
-    or with each other by equal text.
+  - Entries that the compiler rejected and modules of Nests without an Entry pair by their hash,
+    or with each other if the text of all their files is equal.
   - Files without a partner are listed for their own side.
 
 ### Shared runs and cache

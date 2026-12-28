@@ -989,7 +989,7 @@ def write_entries(folder, *entries, files=None, source=None):
     for entry in entries:
         directory = f"resident/entries/{entry.digits}0000"
         keys[directory] = EntryKey(entry.routine, ((entry.line, entry.line),))
-        lines[entry.line] = entry.text or entry.nests.strip()
+        lines[entry.line] = (entry.text or entry.nests).strip()
         texts |= {
             f"{directory}/shared_entry.cu": entry.cuda,
             f"{directory}/runtime.hpp": "#pragma once\n",
@@ -1316,18 +1316,19 @@ def test_entries_that_take_lines_of_others_pair_by_their_nests(
 
 
 def test_moved_entries_of_same_code_pair_by_their_nests(tmp_path, capsys):
-    # The head also has an **Entry** for the first of three **Nests** that
-    # give the same code.
+    # The base has the same code for the second and third of three **Nests**.
+    # The head also has an **Entry** for the first, with that code too.
+    # The code of the second changed.
     base = write_entries(
         tmp_path / "base",
-        Written("aaaaaaaaaaa2", 20, FIRST, ONE, text=SECOND.strip()),
-        Written("aaaaaaaaaaa3", 30, FIRST, ONE, text=THIRD.strip()),
+        Written("aaaaaaaaaaa2", 20, FIRST, ONE, text=SECOND),
+        Written("aaaaaaaaaaa3", 30, FIRST, ONE, text=THIRD),
     )
     head = write_entries(
         tmp_path / "head",
         Written("bbbbbbbbbbb1", 11, FIRST, ONE),
-        Written("bbbbbbbbbbb2", 21, FIRST, TWO, text=SECOND.strip()),
-        Written("bbbbbbbbbbb3", 31, FIRST, ONE, text=THIRD.strip()),
+        Written("bbbbbbbbbbb2", 21, FIRST, TWO, text=SECOND),
+        Written("bbbbbbbbbbb3", 31, FIRST, ONE, text=THIRD),
     )
 
     compare_files(base, head)
