@@ -894,16 +894,6 @@ def _collect_bindable_names(
     }
 
 
-def collect_explicit_targets(scope: Base) -> set[str]:
-    """Collect dummy arrays declared TARGET, including separate statements."""
-    dummies = collect_dummy_names(scope)
-    return {
-        name
-        for name, variable in _read_variables(scope, dummies).items()
-        if name in dummies and {"target", "dimension"} <= variable.attributes
-    }
-
-
 def collect_dummy_targets(scope: Base) -> set[str]:
     """Collect dummy arrays eligible for a new TARGET in a project."""
     dummies = collect_dummy_names(scope)

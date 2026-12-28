@@ -169,20 +169,8 @@ WORK = dedent("""\
     end subroutine""")
 
 
-API = dedent("""\
-    module api
-    implicit none
-    abstract interface
-    subroutine work_i(a)
-    integer, intent(in) :: a(3)
-    end subroutine
-    end interface
-    contains
-    subroutine apply(cb)
-    procedure(work_i) :: cb
-    end subroutine
-    end module
-    """)
+CALLBACKS = RESIDENT / "target_callbacks"
+API = (CALLBACKS / "api.f90").read_text()
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -842,66 +830,33 @@ def test_generic_call_matches_callback_of_unseen_specific(tmp_path):
 
 
 def test_unseen_external_interfaces_agree_across_scopes(tmp_path):
-    module = dedent("""\
-        module client
-        use api
-        contains
-        {work}
-        subroutine choose()
-        interface
-        subroutine ext(y)
-        integer, intent(in) :: y(3)
-        end subroutine
-        end interface
-        procedure(work_i), pointer :: p
-        p => work
-        p => ext
-        end subroutine
-        subroutine other()
-        interface
-        subroutine ext(z)
-        integer, intent(in) :: z(3)
-        end subroutine
-        end interface
-        end subroutine
-        end module
-        """).format(work=WORK)
-    client = check_client(tmp_path, module)
+    _, texts = prepare_sources(
+        tmp_path,
+        [CALLBACKS / "api.f90", CALLBACKS / "unseen.f90"],
+        ("client::work",),
+    )
+    check_syntax(tmp_path, texts)
+    client = texts["unseen.f90"]
     assert "TARGET :: y(3)" in client
     assert "TARGET :: z(3)" in client
 
 
 def test_registration_in_alternate_entry_targets_its_own_dummy(tmp_path):
-    module = dedent("""\
-        module m
-        use api
-        contains
-        subroutine work(x)
-        integer, intent(in) :: x(3), y(3)
-        return
-        entry work_alt(y)
-        !$fort observe(y)
-        end subroutine
-        subroutine choose(z)
-        integer, intent(in) :: z(3)
-        procedure(work_i), pointer :: p
-        p => work_alt
-        call work_alt(z)
-        end subroutine
-        end module
-        """)
     _, texts = prepare_sources(
-        tmp_path, {"api.f90": API, "m.f90": module}, ("m::choose",)
+        tmp_path,
+        [CALLBACKS / "api.f90", CALLBACKS / "alternate.f90"],
+        ("m::choose",),
     )
     assert "TARGET :: a(3)" in texts["api.f90"]
-    text = texts["m.f90"]
+    text = texts["alternate.f90"]
     assert "TARGET :: y(3)" in text
     assert "TARGET :: z(3)" in text
     assert "TARGET :: x" not in text
     check_syntax(tmp_path, texts)
 
 
-@pytest.mark.parametrize("flag", ["1", "n"])
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("flag", ["1", "n", "-1"])
 @pytest.mark.parametrize(
     ("dummies", "declaration"),
     [
@@ -911,8 +866,18 @@ def test_registration_in_alternate_entry_targets_its_own_dummy(tmp_path):
     ],
 )
 def test_generic_callback_excludes_known_argument_mismatch(
-    tmp_path, flag, dummies, declaration
+    tmp_path, flag, dummies, declaration, external
 ):
+    other = dedent("""\
+        subroutine apply_other(cb,{dummies})
+        {imports}
+        procedure(quiet_i) :: cb
+        {declaration}
+        end subroutine""").format(
+        dummies=dummies,
+        imports="import quiet_i" if external else "",
+        declaration=declaration,
+    )
     module = dedent("""\
         module client
         use api, only: work_i
@@ -922,7 +887,8 @@ def test_generic_callback_excludes_known_argument_mismatch(
         end subroutine
         end interface
         interface apply
-        module procedure apply_int, apply_other
+        module procedure apply_int
+        {specific}
         end interface
         contains
         {work}
@@ -930,10 +896,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         procedure(work_i) :: cb
         integer :: flag
         end subroutine
-        subroutine apply_other(cb,{dummies})
-        procedure(quiet_i) :: cb
-        {declaration}
-        end subroutine
+        {implementation}
         subroutine choose(n)
         integer :: n
         procedure(quiet_i),pointer :: p
@@ -943,7 +906,10 @@ def test_generic_callback_excludes_known_argument_mismatch(
         end subroutine
         end module
         """).format(
-        work=WORK, flag=flag, dummies=dummies, declaration=declaration
+        work=WORK,
+        flag=flag,
+        specific=other if external else "module procedure apply_other",
+        implementation="" if external else other,
     )
     client = check_client(tmp_path, module)
     assert "TARGET :: b(3)" not in client
@@ -994,4 +960,109 @@ def test_local_c_implementation_can_match_pointer_interface(tmp_path, label):
         """)
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
     assert "TARGET :: a(3)" in texts["m.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("optional", [False, True])
+def test_generic_call_accepts_separate_dimension_and_optional_callback(
+    tmp_path, optional
+):
+    module = dedent(f"""\
+        module client
+        use api
+        interface run
+        module procedure work,other
+        end interface
+        contains
+        subroutine work(x{",cb" if optional else ""})
+        integer, intent(in) :: x
+        dimension :: x(3)
+        {"procedure(work_i), optional :: cb" if optional else ""}
+        !$fort observe(x)
+        end subroutine
+        subroutine other(zz)
+        real, intent(in) :: zz(3)
+        end subroutine
+        subroutine choose(y)
+        integer, intent(in) :: y(3)
+        call run(y)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: y(3)" in texts["client.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("external", ["", "external :: work_alt"])
+def test_external_alternate_entry_requires_explicit_interface(
+    tmp_path, external
+):
+    source = dedent(f"""\
+        module m
+        contains
+        subroutine choose()
+        {external}
+        call work_alt([1,2,3])
+        end subroutine
+        end module
+        subroutine work(x)
+        integer,intent(in)::x(3),y(3)
+        return
+        entry work_alt(y)
+        !$fort observe(y)
+        end subroutine
+        """)
+    with pytest.raises(
+        ValueError, match=r"(?i)work_alt\(y\).*explicit interface"
+    ):
+        prepare_sources(tmp_path, {"m.f90": source}, ("m::choose",))
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "procedure(work_i), pointer :: p",
+        dedent("""\
+        procedure(work_i) :: p
+        pointer :: p"""),
+        dedent("""\
+        interface
+        subroutine p(a)
+        integer,intent(in)::a(3)
+        end subroutine
+        end interface
+        pointer :: p"""),
+    ],
+)
+def test_local_pointer_does_not_describe_same_named_external(
+    tmp_path, declaration
+):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine choose()
+        {declaration}
+        p => work
+        end subroutine
+        subroutine other()
+        interface
+        subroutine p(q)
+        integer,intent(in)::q(3)
+        end subroutine
+        end interface
+        procedure(p),pointer :: unused
+        external :: z
+        unused => z
+        end subroutine
+        end module
+        """).format(work=WORK, declaration=declaration)
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "client.f90": module}, ("client::work",)
+    )
+    assert "TARGET :: q" not in texts["client.f90"]
     check_syntax(tmp_path, texts)

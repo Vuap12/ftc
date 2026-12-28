@@ -1907,10 +1907,9 @@ def _find_declaration(
 
 
 def has_type_mismatch(
-    match: MatchedCall,
+    arguments: Mapping[str, Base],
     at: Base,
     scopes: Scopes,
-    routines: SourceRoutines,
     body: Base,
 ) -> bool:
     """
@@ -1919,8 +1918,8 @@ def has_type_mismatch(
     An INTEGER flag excludes a REAL overload, even when both accept a
     callback whose characteristics are unknown. Kinds can be aliases.
     """
-    types = routines.dummy_types.get(match.callee.routine, {})
-    missing = types.keys() - match.arguments.keys()
+    declared = scopes.names.modules.read_scope(body).variables
+    missing = set(list_dummy_names(body)) - arguments.keys()
     if missing:
         optional = {
             name
@@ -1928,15 +1927,24 @@ def has_type_mismatch(
             if kind_of(statement) == "Optional_Stmt"
             for name in list_entity_names(statement)
         }
-        if any(not types[name].optional for name in missing - optional):
-            return True
+        for name in missing - optional:
+            dummy = declared.get(name)
+            if dummy is not None and not _OPTIONAL.search(dummy.attributes):
+                return True
 
     elemental = "elemental" in list_prefix_specs(read_header(body))
-    for name, actual in match.arguments.items():
-        wanted = types.get(name)
-        if wanted is None or wanted.argument is None:
+    for name, actual in arguments.items():
+        dummy = declared.get(name)
+        if dummy is None:
             continue
+        expected = _TYPE_AND_KIND.fullmatch(normalize(dummy.dtype))
+        if expected is None:
+            continue
+
         value = unwrap_parentheses(get_actual_value(actual))
+        while kind_of(value) == "Level_2_Unary_Expr":
+            (operand,) = list_operands(value)
+            value = unwrap_parentheses(operand)
         given = _read_argument_type(value, at, scopes)
         if given is not None:
             base = given.type_and_kind.partition("(")[0]
@@ -1948,16 +1956,15 @@ def has_type_mismatch(
                 "Logical_Literal_Constant": "logical",
                 "Char_Literal_Constant": "character",
             }.get(kind_of(value))
-        if base:
-            rank = given.rank if given is not None else 0
-            if rank != wanted.argument.rank and not elemental:
-                return True
-        expected = wanted.argument.type_and_kind.partition("(")[0]
-        if (
-            base
-            and base != expected
-            and {base, expected} != {"real", "doubleprecision"}
-        ):
+        if base is None:
+            continue
+        rank = given.rank if given is not None else 0
+        if not elemental and _read_rank(dummy) not in {None, rank}:
+            return True
+        if base != expected[1] and {base, expected[1]} != {
+            "real",
+            "doubleprecision",
+        }:
             return True
     return False
 

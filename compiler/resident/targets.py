@@ -79,7 +79,6 @@ from compiler.resident.routines import (
 from compiler.resident.storage import (
     collect_dummy_names,
     collect_dummy_targets,
-    collect_explicit_targets,
 )
 from compiler.scopes.resident_splice import ARRAY_BINDINGS
 
@@ -168,7 +167,9 @@ class _Targets:
         self.model = model
         self.required: dict[_Name, _Binding] = {}
         self.dummies: dict[int, set[str]] = {}
+        self.eligible: dict[int, set[str]] = {}
         self.entries: dict[int, _Signature] = {}
+        self.external_entries: dict[str, Base] = {}
         self.external_interfaces: dict[str, Base] = {}
         self.implicit_interfaces: dict[_Name, str | None] = {}
         self.generics: dict[_Name, dict[str, list[str]]] = defaultdict(dict)
@@ -212,24 +213,31 @@ class _Targets:
                 and second_result.body is not None
             ):
                 self.match(first_result.body, second_result.body)
-            one = self.read_signature(left)
-            other = self.read_signature(right)
+            left_signature = self.read_signature(left)
+            right_signature = self.read_signature(right)
             for left_name, right_name in zip(
-                one.dummies, other.dummies, strict=False
+                left_signature.dummies, right_signature.dummies, strict=False
             ):
-                first = _Name(id(one.scope), left_name)
-                second = _Name(id(other.scope), right_name)
-                if first in self.interfaces and second in self.interfaces:
-                    self.match(self.interfaces[first], self.interfaces[second])
+                left_dummy = _Name(id(left_signature.scope), left_name)
+                right_dummy = _Name(id(right_signature.scope), right_name)
+                if (
+                    left_dummy in self.interfaces
+                    and right_dummy in self.interfaces
+                ):
+                    self.match(
+                        self.interfaces[left_dummy],
+                        self.interfaces[right_dummy],
+                    )
                 else:
-                    self.edges[first].add(second)
-                    self.edges[second].add(first)
+                    self.edges[left_dummy].add(right_dummy)
+                    self.edges[right_dummy].add(left_dummy)
 
     def forbid(self, body: Base, node: Base, reason: str) -> None:
         interface = self.read_signature(body)
-        for dummy in collect_dummy_targets(interface.scope).intersection(
-            interface.dummies
-        ):
+        scope = id(interface.scope)
+        if scope not in self.eligible:
+            self.eligible[scope] = collect_dummy_targets(interface.scope)
+        for dummy in self.eligible[scope].intersection(interface.dummies):
             self.conflicts[_Name(id(interface.scope), dummy)] = _Conflict(
                 f"{interface.name}({dummy}) cannot have TARGET because {reason}",
                 node,
@@ -247,10 +255,14 @@ class _Targets:
                 )
             )
 
-        dummies = self.dummies[id(scope)] = collect_dummy_names(scope)
+        self.dummies[id(scope)] = collect_dummy_names(scope)
+        local = (
+            self.dummies[id(scope)]
+            | self.model.modules.read_scope(scope).pointers
+        )
         for body, header in list_interface_bodies(scope, abstract=False):
             name = get_routine_name(header)
-            if name in dummies or is_separate_module_procedure(header):
+            if name in local or is_separate_module_procedure(header):
                 continue
             self.match_external(name, body, header, get_header_binding(header))
 
@@ -269,12 +281,8 @@ class _Targets:
                 )
             ):
                 for name in list_declared_names(statement):
-                    external = (
-                        name not in dummies
-                        and not declares_routine_pointers(statement)
-                    )
                     self.implicit_interfaces[_Name(id(scope), name)] = (
-                        name if external else None
+                        None if name in local else name
                     )
 
     def index_routine(self, routine: Routine) -> None:
@@ -287,6 +295,7 @@ class _Targets:
             if routine.hosts:
                 self.interfaces[_Name(id(routine.hosts[0]), names.name)] = entry
             else:
+                self.external_entries[names.name] = entry
                 other = self.external_interfaces.setdefault(names.name, entry)
                 self.match(other, entry)
         if routine.hosts:
@@ -367,17 +376,19 @@ class _Targets:
                     )
                     continue
                 interface = declared.body
-                pointer = declares_routine_pointers(statement)
-                if pointer:
+                if declares_routine_pointers(statement):
                     initializers.append(
                         _Initializer(lookup, statement, interface)
                     )
                 if interface is None:
                     continue
-                dummies = self.dummies[id(scope)]
+                pointers = self.model.modules.read_scope(scope).pointers
                 for name in list_declared_names(statement):
                     self.interfaces[_Name(id(scope), name)] = interface
-                    if not pointer and name not in dummies:
+                    if (
+                        name not in pointers
+                        and name not in self.dummies[id(scope)]
+                    ):
                         self.match_external(
                             name,
                             interface,
@@ -720,17 +731,24 @@ class _Targets:
         call: Call,
         body: Base,
         passed: str | None = None,
-    ) -> None:
+        *,
+        overloaded: bool = False,
+    ) -> bool:
+        """Forward a call if the visible interface can accept it."""
         signature = self.read_signature(body)
         callee = Callee(signature.name, passed)
         arguments = match_arguments(call, signature.dummies, callee)
-        if arguments is not None:
-            self.forward(scopes, node, signature.scope, arguments)
-            # An unseen callback can retain an explicitly targeted argument.
-            for name in (
-                collect_explicit_targets(signature.scope) & arguments.keys()
-            ):
-                self.require(scopes, arguments[name], node)
+        if arguments is None or (
+            overloaded
+            and has_type_mismatch(arguments, node, scopes, signature.scope)
+        ):
+            return False
+        self.forward(scopes, node, signature.scope, arguments)
+        # An unseen callback can retain an explicitly targeted argument.
+        declared = self.model.modules.read_scope(signature.scope)
+        for name in declared.targets & declared.arrays & arguments.keys():
+            self.require(scopes, arguments[name], node)
+        return True
 
     def match_generic(self, key: _Name | None, name: str, call: Call) -> Call:
         """Keep specifics from this type and the ancestors it extends."""
@@ -791,17 +809,20 @@ class _Targets:
             return
 
         matches = list(match_calls(call, self.model.routines))
-        if len(matches) > 1 or call.callees.outside or call.callees.missing:
+        overloaded = (
+            len(matches) + len(call.callees.outside) + len(call.callees.missing)
+            > 1
+        )
+        if overloaded:
             matches = [
                 match
                 for match in matches
                 if (candidate := self.model.scopes.get(match.callee.routine))
                 is None
                 or not has_type_mismatch(
-                    match,
+                    match.arguments,
                     node,
                     scopes,
-                    self.model.routines,
                     candidate.routine.node,
                 )
             ]
@@ -838,30 +859,50 @@ class _Targets:
 
         # A generic name can still select a visible callback interface
         # when its specific implementation is outside the sources.
+        unknown = False
         for missing in call.callees.missing:
-            self.forward_interface(
-                scopes, node, call, missing.interface, missing.passed
-            )
+            if self.forward_interface(
+                scopes,
+                node,
+                call,
+                missing.interface,
+                missing.passed,
+                overloaded=overloaded,
+            ):
+                unknown = True
         for outside in call.callees.outside:
             if outside.interface is not None:
                 self.forward_interface(
-                    scopes, node, call, outside.interface, outside.passed
+                    scopes,
+                    node,
+                    call,
+                    outside.interface,
+                    outside.passed,
+                    overloaded=overloaded,
                 )
 
-        if call.callees.reason or call.callees.dummies:
+        if unknown or call.callees.unresolved or call.callees.dummies:
             if (
-                not call.callees.missing
+                not unknown
                 and not call.implicit_binding
                 and method is None
                 and kind_of(node) != "Data_Ref"
             ):
                 name = str(get_designator(node)).lower()
-                interface = self.find_explicit_body(
-                    scopes.names.look_at(node), name
-                )
+                lookup = scopes.names.look_at(node)
+                interface = self.find_explicit_body(lookup, name)
                 if interface is not None:
                     self.forward_interface(scopes, node, call, interface)
                     return
+                entry = self.external_entries.get(name)
+                if entry is not None:
+                    key = self.resolve(lookup, name)
+                    if key is None or self.implicit_interfaces.get(key) == name:
+                        self.forbid(
+                            entry,
+                            node,
+                            f"{node} needs an explicit interface for {name}",
+                        )
 
             # An opaque call may forward any of its actual arguments.
             for value in call.actuals:
