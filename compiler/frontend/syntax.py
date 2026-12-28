@@ -1867,7 +1867,7 @@ ARRAY_ATTRIBUTES = frozenset(
     {"Dimension_Stmt", "Target_Stmt", "Allocatable_Stmt", "Pointer_Stmt"}
 )
 
-_DUMMY_ATTRIBUTES = frozenset(
+_NAME_LIST_ATTRIBUTES = frozenset(
     {
         "Asynchronous_Stmt",
         "Contiguous_Stmt",
@@ -1891,21 +1891,21 @@ class AttributeStatements:
         return self.names_by_kind.get("Contiguous_Stmt", set())
 
 
-def read_dummy_attributes(statement: Base) -> dict[str, Base | None]:
-    """Read each Dummy name in order and any shape its statement gives."""
+def read_attribute_entities(statement: Base) -> dict[str, Base | None]:
+    """Read each listed name in order and any shape its statement gives."""
     kind = kind_of(statement)
     if kind in ARRAY_ATTRIBUTES:
         return get_array_specs(statement)
-    if kind in _DUMMY_ATTRIBUTES:
+    if kind in _NAME_LIST_ATTRIBUTES:
         return dict.fromkeys(list_entity_names(statement))
     return {}
 
 
 def read_attribute_statements(spec: Base | None) -> AttributeStatements:
-    """Collect names and assumed ranks given by separate Dummy attributes."""
+    """Collect names and assumed ranks given by separate attributes."""
     attributes = AttributeStatements()
     for statement in list_children(spec):
-        if specs := read_dummy_attributes(statement):
+        if specs := read_attribute_entities(statement):
             kind = kind_of(statement)
             attributes.names_by_kind.setdefault(kind, set()).update(specs)
             attributes.assumed_rank.update(
@@ -1937,7 +1937,7 @@ def _inherit_declarations(header: Base) -> Iterator[Base]:
         }:
             declared = list_declared_names(statement)
         else:
-            declared = list(read_dummy_attributes(statement))
+            declared = list(read_attribute_entities(statement))
 
         if names.isdisjoint(declared):
             continue

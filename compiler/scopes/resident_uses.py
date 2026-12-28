@@ -1063,9 +1063,7 @@ class _ArrayUses:
                     self.needs_rank_publication = True
 
             if has_assumed_rank:
-                owner = find_assumed_rank_scope(
-                    self.analysis, scope, name, self.others
-                )
+                owner = find_assumed_rank_scope(self.analysis, scope, name)
                 if owner is not None:
                     self.needs_rank_publication = True
                     if owner is self.routine.scope.parent:

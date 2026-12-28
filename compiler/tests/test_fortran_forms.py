@@ -138,9 +138,8 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
         tmp_path, {"m.f90": source}, ("m::fill", "m::update")
     )
     assert prepared["selection"]["entries"] == 1
-    (rejected,) = prepared["selection"]["rejected"]
+    rejected = check_rank_rejection(prepared)
     assert rejected["routine"] == "m::update"
-    assert "assumed-rank" in rejected["reason"]
     assert rejected["reason"].endswith(array)
     assert f"select rank ({selector})" in texts["m.f90"].lower()
     assert "implicit none (type, external)" in texts["m.f90"].lower()
@@ -273,6 +272,7 @@ def check_rank_rejection(prepared):
     """The only rejection names an assumed-rank dependency."""
     (rejected,) = prepared["selection"]["rejected"]
     assert "assumed-rank" in rejected["reason"]
+    return rejected
 
 
 def check_host_only_rank_nest(tmp_path, prepared):
@@ -469,12 +469,13 @@ class RankLoop(NamedTuple):
 
 
 @pytest.fixture(
+    name="rank_loop",
     params=[
         RankLoop("do i = 1, 10", "end do"),
         RankLoop("do 55 i = 1, 10", "55 continue"),
-    ]
+    ],
 )
-def rank_loop(request):
+def get_rank_loop(request):
     """Exercise both block and labeled DO statements."""
     return request.param
 

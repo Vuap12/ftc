@@ -43,9 +43,9 @@ from compiler.frontend.syntax import (
     list_equivalence_objects,
     list_written_in,
     parse_fortran,
+    read_attribute_entities,
     read_attribute_statements,
     read_base_name,
-    read_dummy_attributes,
     require_part,
     walk_ancestors,
     walk_nodes,
@@ -1058,7 +1058,7 @@ def read_attributed_names(statement: Base) -> Mapping[str, Base | None]:
         )
     if kind in {"Common_Stmt", "Cray_Pointer_Stmt"}:
         return get_array_specs(statement)
-    return read_dummy_attributes(statement)
+    return read_attribute_entities(statement)
 
 
 def read_separate_attributes(

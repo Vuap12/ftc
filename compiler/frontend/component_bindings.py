@@ -1122,12 +1122,8 @@ def find_assumed_rank_scope(
     analysis: SourceEffects,
     scope: Scope,
     name: Base,
-    non_variable_ids: set[int],
 ) -> Scope | None:
-    """Find the scope declaring an assumed-rank Dummy or its associate."""
-    if not is_variable_name(name, non_variable_ids):
-        return None
-
+    """Resolve a variable name to its assumed-rank Dummy or associate scope."""
     local = find_source_scope(analysis, name, scope)
     return analysis.assumed_rank.resolve(local, str(name).lower())
 
@@ -1141,9 +1137,8 @@ def find_assumed_rank_reference(
 
     non_variable_ids = collect_other_names(node)
     for item in walk_nodes(node):
-        if (
-            find_assumed_rank_scope(analysis, scope, item, non_variable_ids)
-            is not None
+        if is_variable_name(item, non_variable_ids) and (
+            find_assumed_rank_scope(analysis, scope, item) is not None
         ):
             return item
     return None
