@@ -2,7 +2,7 @@
 
 import subprocess
 from itertools import product
-from textwrap import dedent
+from textwrap import dedent, indent
 from typing import NamedTuple
 
 import pytest
@@ -31,6 +31,11 @@ from compiler.tests.resident_application_support import (
     require_fortran,
 )
 from compiler.tests.source_paths import RESIDENT
+
+
+def prepare_fill(tmp_path, source):
+    """Prepare only m::fill and return the report and host sources."""
+    return prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
 
 
 @pytest.mark.parametrize(
@@ -197,7 +202,8 @@ def check_prepared_fortran(tmp_path, prepared):
 def test_assumed_rank_inquiry_keeps_only_dependent_nest_on_host(
     tmp_path, declaration
 ):
-    source = dedent("""\
+    declaration = indent(declaration, " " * 8).lstrip()
+    source = dedent(f"""\
         module m
         contains
         subroutine fill(x, a, b)
@@ -212,8 +218,8 @@ def test_assumed_rank_inquiry_keeps_only_dependent_nest_on_host(
         end do
         end subroutine
         end module
-        """).format(declaration=declaration)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+        """)
+    prepared, _ = prepare_fill(tmp_path, source)
     assert prepared["selection"]["entries"] == 1
     check_rank_rejection(prepared)
 
@@ -252,11 +258,11 @@ def test_named_select_rank_survives_submodule_round_trip():
     ],
 )
 def test_malformed_statements_fail_parsing(statement):
-    source = dedent("""\
+    source = dedent(f"""\
         subroutine read_values(x)
         {statement}
         end subroutine
-        """).format(statement=statement)
+        """)
     with pytest.raises(FortranSyntaxError):
         parse_fortran(source)
 
@@ -276,7 +282,7 @@ def check_host_only_rank_nest(tmp_path, prepared):
 
 def check_rank_source(tmp_path, source):
     """Prepare m::fill and compile its host-only Nest."""
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, _ = prepare_fill(tmp_path, source)
     check_host_only_rank_nest(tmp_path, prepared)
 
 
@@ -302,7 +308,7 @@ def test_rank_access_precedes_block_declarations(tmp_path, bound):
         end subroutine
         end module
         """)
-    prepared, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, texts = prepare_fill(tmp_path, source)
     check_host_only_rank_nest(tmp_path, prepared)
     before, _ = texts["m.f90"].lower().split("real :: t(")
     assert before.index("30 continue") < before.index("call resident%publish()")
@@ -322,6 +328,55 @@ def test_labeled_do_records_rank_dependency(tmp_path, selector, array):
             do 10 i = 1, 10
               a(i) = {array}(i)
         10  continue
+          end select
+        end subroutine
+        end module
+        """)
+    check_rank_source(tmp_path, source)
+
+
+@pytest.mark.parametrize("alias", ["rank", "select", "default"])
+def test_outer_associate_keeps_rank_keywords(tmp_path, alias):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..), a(:)
+          integer :: i
+          associate ({alias} => a)
+            select rank (v => x)
+            rank (1)
+              do i = 1, 10
+                {alias}(i) = v(i)
+              end do
+            rank default
+              continue
+            end select
+          end associate
+        end subroutine
+        end module
+        """)
+    check_rank_source(tmp_path, source)
+
+
+def test_branch_to_associate_inside_rank_guard(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..), a(:)
+          integer :: i
+          select rank (x)
+          rank (1)
+            go to 10
+        10  associate (b => x)
+              do i = 1, 10
+                b(i) = b(i) + a(i)
+              end do
+              go to 20
+        20  end associate
           end select
         end subroutine
         end module
@@ -430,30 +485,36 @@ def test_pure_rank_access_avoids_runtime_calls(tmp_path, target):
         end subroutine
         end module
         """)
-    prepared, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, texts = prepare_fill(tmp_path, source)
     assert "use fort_resident_application" not in texts["m.f90"].lower()
     check_host_only_rank_nest(tmp_path, prepared)
 
 
+class RankArgument(NamedTuple):
+    """Caller variable, actual argument and required Host access."""
+
+    variable: str
+    argument: str
+    access: str
+
+
 @pytest.mark.parametrize(
-    ("actual", "argument", "access"),
+    "case",
     [
-        ("resident", "resident", "publish"),
-        ("fort_host", "fort_host", "publish"),
-        ("a", "a", "host_takes"),
-        ("a", "resident=a", "host_takes"),
+        RankArgument("resident", "resident", access="publish"),
+        RankArgument("fort_host", "fort_host", access="publish"),
+        RankArgument("a", "a", access="host_takes"),
+        RankArgument("a", "resident=a", access="host_takes"),
     ],
 )
-def test_assumed_rank_call_keeps_actual_visible(
-    tmp_path, actual, argument, access
-):
+def test_assumed_rank_call_keeps_actual_visible(tmp_path, case):
     source = dedent(f"""\
         module m
         implicit none
         contains
-        subroutine fill({actual})
-          real :: {actual}(:)
-          call update({argument})
+        subroutine fill({case.variable})
+          real :: {case.variable}(:)
+          call update({case.argument})
         end subroutine
         subroutine update(resident)
           real :: resident(..)
@@ -471,7 +532,7 @@ def test_assumed_rank_call_keeps_actual_visible(
         tmp_path, {"m.f90": source}, ("m::fill", "m::update")
     )
     before, _ = texts["m.f90"].lower().split("call update(")
-    assert f"call resident%{access}(" in before
+    assert f"call resident%{case.access}(" in before
     check_host_only_rank_nest(tmp_path, prepared)
 
 
@@ -492,7 +553,7 @@ def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):
         end subroutine
         end module
         """)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, _ = prepare_fill(tmp_path, source)
     check_prepared_fortran(tmp_path, prepared)
 
 
@@ -515,7 +576,7 @@ def test_if_construct_named_like_assumed_rank_dummy_keeps_entry(tmp_path):
         end subroutine
         end module
         """)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, _ = prepare_fill(tmp_path, source)
     assert prepared["selection"]["entries"] == 1
 
 
@@ -536,7 +597,7 @@ def test_component_named_like_assumed_rank_dummy_still_gets_entry(tmp_path):
         end subroutine
         end module
         """)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, _ = prepare_fill(tmp_path, source)
     assert prepared["selection"]["entries"] == 1
 
 
@@ -751,7 +812,7 @@ def test_direct_and_nested_rank_associates_keep_nest_on_host(tmp_path, case):
         end subroutine
         end module
         """)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, _ = prepare_fill(tmp_path, source)
     assert prepared["selection"]["entries"] == 0
     check_rank_rejection(prepared)
 
@@ -810,7 +871,7 @@ def test_select_type_keeps_rank_rejection(tmp_path, case):
         end subroutine
         end module
         """)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    prepared, _ = prepare_fill(tmp_path, source)
     assert prepared["selection"]["entries"] == 0
     if case.depends:
         check_rank_rejection(prepared)
@@ -871,16 +932,24 @@ def test_caller_takes_array_before_assumed_rank_call(
     assert "resident%held(x)" in access
 
 
+class InnerAssociation(NamedTuple):
+    """Construct introducing a local alias named x."""
+
+    opening: str
+    guard: str
+    closing: str
+
+
 @pytest.mark.parametrize(
-    ("opening", "guard", "closing"),
+    "case",
     [
-        ("associate (x => a(i))", "", "end associate"),
-        ("select type (x => c(i))", "type is(real)", "end select"),
+        InnerAssociation("associate (x => a(i))", "", "end associate"),
+        InnerAssociation(
+            "select type (x => c(i))", "type is(real)", "end select"
+        ),
     ],
 )
-def test_inner_alias_hides_assumed_rank_dummy(
-    tmp_path, opening, guard, closing
-):
+def test_inner_alias_hides_assumed_rank_dummy(tmp_path, case):
     path = write_module(
         tmp_path,
         dedent(f"""\
@@ -889,10 +958,10 @@ def test_inner_alias_hides_assumed_rank_dummy(
           class(*) :: c(:)
           integer :: i
           do i = 1, 10
-            {opening}
-            {guard}
+            {case.opening}
+            {case.guard}
               b(i) = x
-            {closing}
+            {case.closing}
           end do
         end subroutine
         """),
@@ -918,7 +987,7 @@ def test_rank_associate_in_implied_do_bound_needs_publication(tmp_path):
         end subroutine
         end module
         """)
-    _, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    _, texts = prepare_fill(tmp_path, source)
     before, _ = texts["m.f90"].lower().split("n = sum(")
     assert "call resident%publish()" in before
 
@@ -949,13 +1018,23 @@ def test_rank_associate_published_before_control_expression(
     assert "maxval(v)" not in before
 
 
+class HostCapture(NamedTuple):
+    """Dummy of the internal Routine and argument passed to update."""
+
+    dummy: str
+    argument: str
+    captures: bool
+
+
 @pytest.mark.parametrize(
-    ("dummy", "argument", "captures"),
-    [("a", "a", False), ("resident", "resident", False), ("a", "x", True)],
+    "case",
+    [
+        HostCapture("a", "a", captures=False),
+        HostCapture("resident", "resident", captures=False),
+        HostCapture("a", "x", captures=True),
+    ],
 )
-def test_only_reference_to_host_dummy_counts_as_capture(
-    tmp_path, dummy, argument, captures
-):
+def test_only_reference_to_host_dummy_counts_as_capture(tmp_path, case):
     path = write_module(
         tmp_path,
         dedent(f"""\
@@ -963,9 +1042,9 @@ def test_only_reference_to_host_dummy_counts_as_capture(
           real :: x(..), values(:)
           call inner(values)
         contains
-          subroutine inner({dummy})
-            real :: {dummy}(:)
-            call update({argument})
+          subroutine inner({case.dummy})
+            real :: {case.dummy}(:)
+            call update({case.argument})
           end subroutine
         end subroutine
         subroutine update(y)
@@ -978,7 +1057,7 @@ def test_only_reference_to_host_dummy_counts_as_capture(
     )
     record = scan("example::outer::inner")
     assert record is not None
-    assert record.get("captures_assumed_rank", False) is captures
+    assert record.get("captures_assumed_rank", False) is case.captures
 
 
 def test_rank_loop_that_launches_entry_and_reads_result_leaves_epoch(tmp_path):

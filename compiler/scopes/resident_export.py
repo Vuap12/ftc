@@ -298,8 +298,8 @@ class ExportSetting:
     # ``find_launching_routines``).
     launching: Collection[str]
 
-    # The routines whose statements ask the domain where they stand: the
-    # selected and the followed ones.
+    # Selected and followed Routines that handle their own Host access.
+    # A PURE Routine using assumed rank leaves this to its caller.
     asking: Collection[str]
 
     # The routines that a selected or followed routine calls inside a DO loop,
@@ -391,6 +391,7 @@ class _RoutineScan:
         )
         self.routine = self.analysis.routines[qualified]
         self.launching, self.asking = setting.launching, setting.asking
+        self.caller_handles_access = qualified not in setting.asking
         self.found = Exported()
         self.spans = Spans()
 
@@ -550,7 +551,7 @@ class _RoutineScan:
         Which of them count is decided where the selected and the kept arrays
         are known.
         """
-        if self.routine.qualified not in self.asking:
+        if self.caller_handles_access:
             # The caller handles all Host access for a PURE Routine.
             return {
                 "arrays": [],
@@ -866,7 +867,7 @@ class _SelectedRoutine(_RoutineScan):
             return
 
         group = self._make_candidate(nodes, sequence, outer)
-        if self.routine.qualified not in self.asking:
+        if self.caller_handles_access:
             self._record_rejection(
                 group,
                 "PURE Routine with assumed-rank data requires host execution",

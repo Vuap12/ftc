@@ -91,8 +91,10 @@ from compiler.frontend.syntax import (
     get_actual_value,
     get_assignment_target,
     get_association_header,
+    get_construct_name,
     get_counted_variable,
     get_keyword_argument,
+    get_label,
     get_namelist_group,
     get_reference_name,
     is_inside,
@@ -374,6 +376,12 @@ def _find_reason_to_keep(
     ``lines`` those of its source. Returns None where the construct's
     associate names may be written out.
     """
+    # Writing out the body would remove either branch target.
+    if get_label(get_association_header(construct)) is not None or (
+        get_label(construct.content[-1]) is not None
+    ):
+        return "a label names the ASSOCIATE or END ASSOCIATE statement"
+
     subscripted: set[str] = set()
     bases: set[str] = set()
     for name, selector in _list_construct_associations(construct):
@@ -464,7 +472,20 @@ def _find_reason_to_keep(
     # Written where an inner scope gives names anew, a selector would read the
     # names that the scope hides.
     # A use of an associate name that it hides is a use of the inner one.
+    aliases = set(list_associate_names(construct))
     for inner in _list_inner_scopes(construct, scopes):
+        # Text substitution cannot distinguish an alias from a keyword
+        # or construct name in SELECT RANK and its guards.
+        if kind_of(inner.node) == "Select_Rank_Construct":
+            header = get_association_header(inner.node)
+            name = get_construct_name(header)
+            reserved = {"select", "rank", "default", "end", "endselect"}
+            if name:
+                reserved.add(name.lower())
+
+            if not reserved.isdisjoint(aliases):
+                return "an associate name occurs in the SELECT RANK syntax"
+
         used = set(list_names_in(inner.region))
         for name, selector in _list_construct_associations(construct):
             hidden = inner.names & set(list_names_in(selector))
@@ -473,7 +494,7 @@ def _find_reason_to_keep(
 
         # Only the names of an inner ASSOCIATE construct stay where the outer
         # ones are written out (see ``_map_inner_names``).
-        reused = inner.names & set(list_associate_names(construct))
+        reused = inner.names & aliases
         if reused and kind_of(inner.node) != "Associate_Construct":
             return f"an inner scope hides {', '.join(sorted(reused))}"
 

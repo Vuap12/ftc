@@ -7,6 +7,7 @@ import os
 import tomllib
 from pathlib import Path
 from textwrap import dedent, indent
+from typing import NamedTuple
 
 import pytest
 from fparser.two.utils import walk
@@ -4684,28 +4685,34 @@ def test_interface_keywords_identify_written_argument(arguments, bound):
     assert not summary.reasons
 
 
+class HostTyping(NamedTuple):
+    """Typing rules and whether the effects of inner are known."""
+
+    module_typing: str
+    host_typing: str
+    known: bool
+
+
 @pytest.mark.parametrize(
-    ("module_typing", "host_typing", "known"),
+    "case",
     [
-        ("", "implicit none ()", True),
-        ("", "implicit none (type)", True),
-        ("", "implicit none (external, type)", True),
-        ("", "implicit none (external)", False),
-        ("implicit none", "implicit none (external)", True),
+        HostTyping("", "implicit none ()", known=True),
+        HostTyping("", "implicit none (type)", known=True),
+        HostTyping("", "implicit none (external, type)", known=True),
+        HostTyping("", "implicit none (external)", known=False),
+        HostTyping("implicit none", "implicit none (external)", known=True),
     ],
 )
-def test_host_implicit_typing_controls_possible_host_writes(
-    module_typing, host_typing, known
-):
+def test_host_implicit_typing_controls_possible_host_writes(case):
     # The host mentions k as a keyword.
     # Only implicit typing could make an undeclared name of the host
     # a variable shared with inner.
     source = dedent(f"""\
         module m
-        {module_typing}
+        {case.module_typing}
         contains
           subroutine host()
-            {host_typing}
+            {case.host_typing}
             call use_value(k=1)
           contains
             subroutine inner()
@@ -4718,7 +4725,9 @@ def test_host_implicit_typing_controls_possible_host_writes(
           end subroutine
         end module
         """)
-    assert summarize_changes([source])["m::host::inner"].is_known() is known
+    assert (
+        summarize_changes([source])["m::host::inner"].is_known() is case.known
+    )
 
 
 def test_contiguous_statement_preserves_intent_in_across_calls():
