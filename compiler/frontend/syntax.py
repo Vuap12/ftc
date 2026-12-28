@@ -40,16 +40,25 @@ from fparser.two.Fortran2003 import (
     Execution_Part,
     Function_Subprogram,
     Internal_Subprogram_Part,
+    Main_Program0,
     Module_Stmt,
     Name,
     Program,
+    Program_Unit,
     Specification_Part,
     Subroutine_Subprogram,
+    add_comments_includes_directives,
 )
 from fparser.two.Fortran2008.intrinsics_f08 import Intrinsic_Name
 from fparser.two.parser import ParserFactory
 from fparser.two.symbol_table import SYMBOL_TABLES, SymbolTable
-from fparser.two.utils import Base, BlockBase, EndStmtBase, walk
+from fparser.two.utils import (
+    Base,
+    BlockBase,
+    EndStmtBase,
+    NoMatchError,
+    walk,
+)
 
 from compiler.ir.kinds import CHARACTER_KIND, DEFAULT_KIND, DOUBLE_KIND
 
@@ -117,6 +126,46 @@ class Separate_Module_Subprogram(BlockBase):
         )
 
 
+def _match_units(reader: FortranReaderBase) -> tuple[list[Base]]:
+    """
+    Match all program units of a source, for ``Program``.
+
+    fparser's own rule keeps nothing but the main program where that has no
+    PROGRAM statement. This one keeps the other units. The comments and
+    INCLUDE lines before such a program belong to it, since an included file
+    may declare its variables. Raises ``NoMatchError`` where a unit is no
+    valid Fortran.
+    """
+    content: list[Base] = []
+    unnamed = False
+    leading: list[Base] = []
+    add_comments_includes_directives(leading, reader)
+    try:
+        while True:
+            try:
+                unit = Program_Unit(reader)
+            except NoMatchError:
+                # Only one main program can lack a PROGRAM statement.
+                if unnamed:
+                    raise
+
+                unnamed = True
+                for node in reversed(leading):
+                    cast("Any", node).restore_reader(reader)
+                leading = []
+                unit = Main_Program0(reader)
+
+            # A text of comments alone has no unit.
+            content += [*leading, *([unit] if unit else [])]
+            leading = []
+            add_comments_includes_directives(leading, reader)
+
+            # Stop at the end of the text.
+            cast("Any", reader).put_item(reader.next())
+    except StopIteration:
+        return ([*content, *leading],)
+
+
 @cache
 def load_parser() -> type[Program]:
     """
@@ -131,6 +180,9 @@ def load_parser() -> type[Program]:
         # Only after CONTAINS, where a routine list cannot appear.
         Base.subclasses["Module_Subprogram"].append(Separate_Module_Subprogram)
         Base.subclasses[End_Routine_Stmt.__name__] = []
+
+        # Without a PROGRAM statement, fparser drops the other units.
+        parser.match = staticmethod(_match_units)
         return parser
 
 
@@ -399,7 +451,8 @@ def _read_declarations(
         opened = header[1] if header else _read_opened(statement, open_blocks)
 
         # A main program may begin without a PROGRAM statement.
-        if not open_blocks and opened is None:
+        # No other unit begins with an INTERFACE statement.
+        if not open_blocks and opened in (None, _Block.INTERFACE):
             open_blocks.append(_MAIN_PROGRAM)
 
         if _Block.HIDING not in open_blocks:
@@ -1165,6 +1218,41 @@ def list_constant_names(statement: Base) -> list[str]:
         str(require_part(definition, "Name")).lower()
         for definition in list_children(definitions)
     ]
+
+
+def list_cray_pointees(statement: Base) -> list[str]:
+    """
+    List the lower-case names that a Cray POINTER statement gives storage:
+    ``["w", "v"]`` for ``pointer (ip, w), (iq, v(4))``.
+    """
+    _keyword, pairs = statement.items
+    pointees = [pair.items[1] for pair in list_children(pairs)]
+    return [
+        str(item if kind_of(item) == "Name" else item.items[0]).lower()
+        for item in pointees
+    ]
+
+
+def read_implicit_types(statement: Base) -> dict[str, str] | None:
+    """
+    Read the type that an IMPLICIT statement gives each lower-case letter.
+
+    ``{"a": "REAL", "b": "REAL", "i": "INTEGER"}`` for
+    ``implicit real (a-b), integer (i)``; None for IMPLICIT NONE.
+    """
+    specs = statement.items[0]
+    if isinstance(specs, str):
+        return None
+
+    types: dict[str, str] = {}
+    for spec in list_children(specs):
+        dtype, ranges = spec.items
+        for first, last in (item.items for item in list_children(ranges)):
+            begin, end = ord(first.lower()), ord((last or first).lower())
+            types.update(
+                (chr(code), str(dtype)) for code in range(begin, end + 1)
+            )
+    return types
 
 
 def find_dimension(attributes: NodeOrSequence | None) -> Base | None:
@@ -1970,6 +2058,23 @@ def get_header_prefix(header: Base) -> Base | None:
     ``pure elemental`` of ``pure elemental function f(x)``; None without them.
     """
     return header.items[0]
+
+
+def find_result_type_spec(header: Base) -> Base | None:
+    """
+    Find the **Type spec** that a FUNCTION statement gives its result.
+
+    ``REAL(KIND = 8)`` for ``pure real(8) function f(x)``. Returns None for
+    one without a type and for a SUBROUTINE statement.
+    """
+    return next(
+        (
+            item
+            for item in list_children(get_header_prefix(header))
+            if kind_of(item) in {"Intrinsic_Type_Spec", "Declaration_Type_Spec"}
+        ),
+        None,
+    )
 
 
 def list_prefix_specs(header: Base) -> set[str]:

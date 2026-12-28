@@ -8,6 +8,7 @@ import re
 import subprocess
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from itertools import count
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
@@ -32,13 +33,23 @@ from compiler.frontend.syntax import (
 )
 from compiler.ir import FileLine
 from compiler.resident.editing import (
+    Edit,
+    apply_edits,
+    find_free_name,
     normalize_line_ends,
     read_code,
+    read_indent,
     separate_statements,
     split_comment,
 )
 from compiler.resident.files import Identity, make_distinct_name, read_identity
-from compiler.resident.routines import RoutinePatterns, Selected, read_header
+from compiler.resident.routines import (
+    RoutinePatterns,
+    Selected,
+    find_unnamed_program,
+    read_header,
+    read_line_span,
+)
 from compiler.scopes.line_maps import (
     LineMap,
     carry_line_map,
@@ -131,6 +142,14 @@ _ROUTINE_END = re.compile(r"(?i)^[ \t]*end[ \t]*(?:subroutine|function)\b")
 # The directive that gives each thread its own copy of a variable.
 _THREADPRIVATE = re.compile(r"(?i)threadprivate\b")
 
+# An INCLUDE line, or a line that only a build with OpenMP reads and that may
+# include a file or belong to a program unit.
+_POSSIBLE_UNIT = re.compile(
+    r"(?i)^[ \t]*(?:include[ \t]*['\"]"
+    r"|!\$[ \t].*\b(?:include|program|module|submodule|subroutine|function"
+    r"|block[ \t]*data)\b)"
+)
+
 # The preprocessor's options: those of an optimized OpenMP build, so that a
 # source sees the macros it is built with.
 PREPROCESSOR_OPTIONS = (
@@ -169,7 +188,9 @@ def configure_sources(
     are untouched. Included files are searched for in each source's own
     directory, then in the ``include`` directories. The preprocessor is the
     compiler ``fortran``, and it runs on ``jobs`` sources at a time. Statements
-    that share a line are put on lines of their own.
+    that share a line are put on lines of their own. A main program without a
+    PROGRAM statement gets one, so that it is found like any other, unless
+    whole units may stand in its first lines (see ``_name_main_program``).
 
     OpenMP directives are blanked only inside the routines named in
     ``routines`` (``module::name``, ``module::host::name`` for an internal
@@ -255,6 +276,8 @@ def configure_sources(
         else frozenset()
     )
 
+    texts = [output.text for output in outputs]
+    program_names: set[str] = set()
     for output in outputs:
         source, before, command = output.source, output.before, output.command
 
@@ -262,7 +285,11 @@ def configure_sources(
         # changes no other, and lines that end where the parser's do.
         normalized = normalize_line_ends(output.text)
         with trace_changes():
-            text = separate_statements(normalized)
+            text = _name_main_program(
+                separate_statements(normalized),
+                texts,
+                program_names,
+            )
             line_map = follow_line_map(normalized, output.line_map, text)
         lines = text.splitlines(keepends=True)
         removed: list[dict[str, int | str]] = []
@@ -308,6 +335,46 @@ def configure_sources(
         "routines": sorted(selected.patterns),
         "sources": records,
     }
+
+
+def _name_main_program(
+    text: str, texts: Collection[str], taken: set[str]
+) -> str:
+    """
+    Write the PROGRAM statement that a main program lacks.
+
+    Its name is in none of ``texts``, those of all sources, nor ``taken``,
+    which gains it. The statement stands before the comments directly above the
+    program, since a directive or an OpenMP conditional line among them has to
+    follow it.
+
+    A program stays as it is where whole units may stand in those lines or in
+    a file that it begins by including: they would end before the program.
+    """
+    program = find_unnamed_program(text)
+    if program is None:
+        return text
+
+    lines = text.splitlines(keepends=True)
+    statement = place = read_line_span(program)[0]
+    for line in range(statement - 1, 0, -1):
+        code = lines[line - 1].strip()
+        if code.startswith("!"):
+            place = line
+        elif code:
+            break
+    if any(map(_POSSIBLE_UNIT.match, lines[place - 1 : statement])):
+        return text
+
+    name = find_free_name(
+        (f"fort_main_{number}" for number in count(1)), texts, taken
+    )
+    taken.add(name)
+
+    # Fixed form needs the blanks that its statements begin with.
+    indent = read_indent(lines[statement - 1])
+    edit = Edit.insert_before(place, [f"{indent}program {name}\n"])
+    return "".join(apply_edits(lines, [edit]))
 
 
 def read_line_markers(output: str) -> tuple[str, LineMap]:

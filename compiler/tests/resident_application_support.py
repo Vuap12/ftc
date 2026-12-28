@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from textwrap import dedent
 from typing import Any, NamedTuple
 
 import pytest
@@ -423,6 +424,48 @@ def run_before_and_after(tmp_path, source, main: str | Path, rewritten):
         run_fortran_program(tmp_path / name, [text], main=main).split()
         for name, text in (("before", source), ("after", rewritten))
     ]
+
+
+# A routine that can compare `name` with character constants.
+_NAMED_SOURCE = dedent("""\
+    module work
+      implicit none
+    contains
+      subroutine step(a, b, name, n)
+        integer, intent(in) :: n
+        real, intent(inout) :: a(n,n), b(n,n)
+        character(*), intent(in) :: name
+        integer :: j
+    {body}
+      end subroutine
+    end module
+    """)
+
+
+def write_named_source(body: str) -> str:
+    """Write the module `work` with `body` as the body of its routine."""
+    return _NAMED_SOURCE.format(body=body)
+
+
+def write_named_main(constant: str) -> str:
+    """
+    Write a program that prints what `work` assigns to `a`, first with
+    `constant` as the name and then with another one.
+    """
+    return dedent(f"""\
+        program main
+          use work
+          implicit none
+          real :: a(2,2), b(2,2)
+          b = reshape([3., 4., 5., 6.], [2, 2])
+          a = 0
+          call step(a, b, {constant}, 2)
+          print '(4i4)', int(a)
+          a = 0
+          call step(a, b, 'other', 2)
+          print '(4i4)', int(a)
+        end program
+        """)
 
 
 def run_fortran_program(
