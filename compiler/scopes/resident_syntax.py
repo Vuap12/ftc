@@ -40,6 +40,7 @@ from compiler.frontend.syntax import (
     unwrap_parentheses,
     walk_ancestors,
 )
+from compiler.ir.intrinsics import ARRAY_INQUIRIES, INTRINSICS
 from compiler.resident.editing import LITERAL_OR_COMMENT
 
 DO_CONSTRUCT = "Block_Nonlabel_Do_Construct"
@@ -60,14 +61,14 @@ SPECIFICATION_EXPRESSIONS = frozenset(
 
 # The intrinsic functions that ask about an array without reading a value of it.
 _INQUIRY_ARGUMENT = {
-    "lbound": "array",
-    "ubound": "array",
-    "size": "array",
+    **{
+        name: INTRINSICS[name].keywords[0]
+        for name in ARRAY_INQUIRIES | {"kind"}
+    },
     "shape": "source",
     "allocated": "array",
     "associated": "pointer",
     "present": "a",
-    "kind": "x",
     "rank": "a",
     "storage_size": "a",
     "is_contiguous": "array",

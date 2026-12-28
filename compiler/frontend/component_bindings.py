@@ -55,6 +55,7 @@ __all__ = [
     "find_declaring_schema",
     "find_declaring_type",
     "find_member",
+    "find_parent_component",
     "find_references",
     "find_source_scope",
     "holds_unlisted_array",
@@ -225,6 +226,17 @@ def find_declaring_schema(
     type of the line declares the component, or where one of them is not known
     whole.
     """
+    for current in _list_schemas(schema, resolve):
+        if member in current.members:
+            return current, current.members[member]
+    return None
+
+
+def _list_schemas(
+    schema: ComponentSchema,
+    resolve: Callable[[Scope, str], ComponentSchema | None],
+) -> Iterator[ComponentSchema]:
+    """Visit a type followed by each of its ancestors."""
     seen: set[int] = set()
     current: ComponentSchema | None = schema
     while (
@@ -233,12 +245,21 @@ def find_declaring_schema(
         and id(current.node) not in seen
     ):
         seen.add(id(current.node))
-        if member in current.members:
-            return current, current.members[member]
-
+        yield current
         current = (
             resolve(current.scope, current.parent) if current.parent else None
         )
+
+
+def find_parent_component(
+    schema: ComponentSchema,
+    member: str,
+    resolve: Callable[[Scope, str], ComponentSchema | None],
+) -> ComponentSchema | None:
+    """Find the type selected explicitly by a parent component like ext%base."""
+    for current in _list_schemas(schema, resolve):
+        if current.parent == member:
+            return resolve(current.scope, member)
     return None
 
 
@@ -299,15 +320,10 @@ def list_array_components(
             if typename
             else None
         )
-        seen: set[int] = set()
-        while (
-            schema is not None
-            and not schema.reason
-            and id(schema.node) not in seen
-            and depth < _NESTED_OBJECTS
-        ):
-            seen.add(id(schema.node))
-            for member in schema.members:
+        if schema is None or depth >= _NESTED_OBJECTS:
+            return
+        for current in _list_schemas(schema, analysis.derived_types.resolve):
+            for member in current.members:
                 try:
                     binding, inner = _bind_field(
                         analysis,
@@ -326,12 +342,6 @@ def list_array_components(
                     found.append(binding)
                 elif not binding.rank and _read_typename(binding.dtype):
                     visit(binding, inner, binding.name, depth + 1)
-
-            schema = (
-                analysis.derived_types.resolve(schema.scope, schema.parent)
-                if schema.parent
-                else None
-            )
 
     if not owner.rank and not owner.attributes & {
         "pointer",
@@ -452,11 +462,17 @@ def find_member(
     Returns None where the sources do not say. Unlike a binding, this is also
     there for a pointer or an allocatable component.
     """
-    found = _find_declaration(
-        analysis, scope, _read_typename(dtype) or _read_classname(dtype), member
-    )
-    if found is None:
+    typename = _read_typename(dtype) or _read_classname(dtype)
+    resolve = analysis.derived_types.resolve
+    owner = resolve(scope, typename) if typename else None
+    if owner is None:
         return None
+    found = find_declaring_schema(owner, member, resolve)
+    if found is None:
+        ancestor = find_parent_component(owner, member, resolve)
+        if ancestor is None:
+            return None
+        return Member(f"type({ancestor.name})", frozenset(), 0, ancestor.scope)
 
     schema, component = found
     return Member(
@@ -521,6 +537,22 @@ def _bind_field(
         schema, member, analysis.derived_types.resolve
     )
     if found is None:
+        # A parent component narrows the declared type without changing
+        # storage: ext%base%c and ext%c have the same resource.
+        ancestor = find_parent_component(
+            schema, member, analysis.derived_types.resolve
+        )
+        if ancestor is not None:
+            binding = replace(
+                parent,
+                name=str(node).lower(),
+                dtype=f"type({ancestor.name})",
+                declaring_scope=ancestor.scope,
+            )
+            binding.component_object = getattr(
+                parent, "component_object", parent
+            )
+            return binding, ancestor.scope
         raise CompilationError(
             "source component declaration is unavailable: " + member
         )

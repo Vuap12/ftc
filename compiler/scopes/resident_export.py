@@ -600,7 +600,7 @@ class _RoutineScan:
         try:
             return {
                 **self.collect_uses(nodes),
-                **build_statement_form(nodes),
+                **build_statement_form(self.facts, self.routine, nodes),
                 **(
                     {"runs": runs}
                     if (runs := self._write_runs_condition(nodes))
@@ -649,7 +649,7 @@ class _RoutineScan:
                 else text[: _QUOTED_LENGTH - len(_CUT)] + _CUT,
                 "id": make_host_statement_id(self.routine.qualified, text),
                 **used,
-                **build_statement_form(nodes),
+                **build_statement_form(self.facts, self.routine, nodes),
                 "acknowledged": acknowledged,
             }
 

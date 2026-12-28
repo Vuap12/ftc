@@ -53,6 +53,7 @@ from compiler.frontend.source_effects import (
 from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
+    find_parent_past,
     find_part,
     get_actual_value,
     get_assignment_target,
@@ -62,6 +63,7 @@ from compiler.frontend.syntax import (
     get_specifier,
     kind_of,
     list_actual_arguments,
+    list_children,
     list_names_given_values,
     list_operands,
     list_prefix_specs,
@@ -76,6 +78,7 @@ from compiler.resident.callees import (
     INTRINSIC_ROUTINES,
     Callee,
     has_intrinsic_type,
+    means_intrinsic,
 )
 from compiler.resident.names import Variable
 from compiler.scopes.associate_names import (
@@ -163,7 +166,9 @@ def _is_section_in_place(
     )
 
 
-def build_statement_form(nodes: Sequence[Base]) -> StatementForm:
+def build_statement_form(
+    facts: ExportFacts, routine: Routine, nodes: Sequence[Base]
+) -> StatementForm:
     """
     Build the record of the shape of host statements.
 
@@ -206,7 +211,11 @@ def build_statement_form(nodes: Sequence[Base]) -> StatementForm:
             ),
         )
         argument = find_allocation_test(condition)
-        if argument is not None:
+        if argument is not None and means_intrinsic(
+            "allocated",
+            condition,
+            facts.get_call_model().scopes[routine.qualified],
+        ):
             form["allocation_test"] = normalize_text_of(argument)
     return form
 
@@ -721,52 +730,70 @@ class _ArrayUses:
         scope = find_source_scope(self.analysis, value, self.routine.scope)
         return find_operand_type(self.analysis, scope, value)
 
+    def _resolve_assignment(self, site: CallSite) -> CallSite | None:
+        """Return the possible call, or None for intrinsic assignment alone."""
+        target = get_assignment_target(site.node)
+        if not self.list_held_arrays(target):
+            return site
+
+        found = site.call.callees
+        operands = list_operands(site.node)
+        left, right = (self._find_operand_type(value) for value in operands)
+        routines = {
+            item: find_routine(self.analysis, item.routine)
+            for item in found.routines
+        }
+        matches = {
+            item: matches_assignment(self.analysis, routine, (left, right))
+            for item, routine in routines.items()
+        }
+        if True not in matches.values():
+            if None not in matches.values():
+                if not found.reason and not found.outside:
+                    return None
+                self.before_release.append(target)
+                return site
+
+            # Intrinsic assignment to a scalar object needs a scalar of
+            # the same type.
+            # If an overload takes that pair too, only defined assignment
+            # is possible even for an unknown result.
+            value = unwrap_parentheses(get_assignment_value(site.node))
+            scopes = self.facts.get_call_model().scopes[self.routine.qualified]
+            if not (
+                kind_of(value) == "Array_Constructor"
+                or has_intrinsic_type(value, scopes)
+                or any(
+                    matches_assignment(self.analysis, routine, (left, left))
+                    for routine in routines.values()
+                )
+            ):
+                self.before_release.append(target)
+                return site
+
+        self.defined_assignment_targets.add(id(target))
+        # Both operands are explicit even for a type-bound assignment
+        # with PASS.
+        found = found._replace(
+            routines=tuple(
+                item._replace(passed=None)
+                for item, match in matches.items()
+                if match is not False
+            )
+        )
+        return CallSite(
+            site.node, site.call._replace(actuals=operands, callees=found)
+        )
+
     def _note_call(self, site: CallSite) -> None:
         """Note the effects of every possible target, including unknown ones."""
+        if kind_of(site.node) == "Assignment_Stmt":
+            assignment = self._resolve_assignment(site)
+            if assignment is None:
+                return
+            site = assignment
         call = site.call
         found = call.callees
-        if kind_of(site.node) == "Assignment_Stmt":
-            target = get_assignment_target(site.node)
-            if self.list_held_arrays(target):
-                operands = list_operands(site.node)
-                types = [self._find_operand_type(value) for value in operands]
-                matches = {
-                    item: matches_assignment(
-                        self.analysis,
-                        find_routine(self.analysis, item.routine),
-                        types,
-                    )
-                    for item in found.routines
-                }
-                # A scalar object cannot take a numeric or logical value by
-                # intrinsic assignment, even if its exact kind is unknown.
-                if True in matches.values() or (
-                    None in matches.values()
-                    and has_intrinsic_type(
-                        get_assignment_value(site.node),
-                        self.facts.get_call_model().scopes[
-                            self.routine.qualified
-                        ],
-                    )
-                ):
-                    self.defined_assignment_targets.add(id(target))
-                    # Both operands are explicit even for a type-bound
-                    # assignment with PASS.
-                    found = found._replace(
-                        routines=tuple(
-                            item._replace(passed=None)
-                            for item, match in matches.items()
-                            if match is not False
-                        )
-                    )
-                    call = call._replace(actuals=operands, callees=found)
-                    site = CallSite(site.node, call)
-                elif None in matches.values() or found.reason or found.outside:
-                    # Either the routine or intrinsic assignment can run.
-                    self.before_release.append(target)
-                else:
-                    return
-
         if (
             found.routines == (Callee(INTRINSIC + "move_alloc"),)
             and not found.reason
@@ -911,17 +938,25 @@ class _ArrayUses:
             if kind is ChangeKind.STORE:
                 # The unit of a WRITE is a number, which is read, or an
                 # internal file: no entry keeps characters.
-                if id(
-                    reference
-                ) not in self.defined_assignment_targets and not _is_unit(
+                if id(reference) in self.defined_assignment_targets or _is_unit(
                     reference
                 ):
-                    self._note_store(unwrap_substring(reference))
-                    if (
-                        find_parent_of_kind(reference, "Dealloc_Opt")
-                        is not None
-                    ):
-                        self.before_release.append(reference)
+                    continue
+                self._note_store(unwrap_substring(reference))
+                option = find_parent_of_kind(reference, "Dealloc_Opt")
+                if option is not None:
+                    self.before_release.append(reference)
+                    # With STAT, failure on another object can leave this
+                    # allocation in use after the statement.
+                    if get_specifier(option).keyword == "STAT":
+                        statement = find_parent_past(
+                            option, {"Dealloc_Opt_List"}
+                        )
+                        objects = list_children(
+                            find_part(statement, "Allocate_Object_List")
+                        )
+                        if len(objects) > 1:
+                            self.before_release.extend(objects)
             elif kind is ChangeKind.DEALLOCATE:
                 self._note_deallocation(reference)
             elif kind is ChangeKind.ALLOCATE:

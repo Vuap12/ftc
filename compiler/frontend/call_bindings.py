@@ -24,6 +24,7 @@ from compiler.frontend.component_bindings import (
     _read_classname,
     _read_typename,
     find_declaring_schema,
+    find_parent_component,
     find_source_scope,
 )
 from compiler.frontend.kinds import PLAIN_TYPES, is_double_literal
@@ -522,6 +523,11 @@ class _OriginalTypes:
             ).lower()
             found = find_declaring_schema(schema, name, self.resolve)
             if found is None:
+                ancestor = find_parent_component(schema, name, self.resolve)
+                if ancestor is not None and kind_of(part) == "Name":
+                    schema = ancestor
+                    dtype, width = f"type({schema.name})", None
+                    continue
                 raise CompilationError(
                     "original call component declaration unavailable: " + name
                 )
@@ -693,7 +699,7 @@ class _OriginalTypes:
                 )
 
 
-def _operand_rank(binding: Binding) -> int:
+def _read_operand_rank(binding: Binding) -> int:
     """Include bounds outside the type declaration, even in an expression."""
     scope = binding.declaring_scope
     if scope is not None and not binding.rank:
@@ -710,7 +716,7 @@ class _OperandTypes(_OriginalTypes):
         self, binding: Binding, *, components: bool = False
     ) -> OriginalActualType:
         typed = super().read_declared_type(binding, components=components)
-        return replace(typed, rank=_operand_rank(binding))
+        return replace(typed, rank=_read_operand_rank(binding))
 
 
 def find_operand_type(
@@ -757,14 +763,16 @@ def matches_assignment(
         dummy = callee.scope.bindings.get(name)
         if dummy is None or actual is None:
             return None
-        if actual.rank != _operand_rank(dummy):
-            return False
         if dummy.dtype == "class(*)":
+            if actual.rank != _read_operand_rank(dummy):
+                return False
             continue
 
         expected = find_operand_type(analysis, callee.scope, dummy)
         if expected is None:
             return None
+        if actual.rank != expected.rank:
+            return False
         if actual.schema is not None and expected.schema is not None:
             if actual.schema.node is not expected.schema.node:
                 return None if dummy.dtype.startswith("class") else False

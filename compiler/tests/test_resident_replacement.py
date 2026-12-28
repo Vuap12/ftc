@@ -399,6 +399,12 @@ def test_called_replacement_ends_stay_before_loop(tmp_path, array, action):
     assert host.index("resident%end_epoch") < host.index("doi=1,n")
 
 
+EXTENSION = dedent("""\
+    type, extends(holder) :: extended
+    end type
+    type(extended) :: ext""")
+
+
 def write_assignment_interface(name):
     """Expose one module routine as defined assignment."""
     return dedent(f"""\
@@ -413,6 +419,14 @@ def write_assignment_interface(name):
         ("other", "type(holder)", "r%c", take("l%c")),
         ("other", "class(holder)", "r%c", take("l%c")),
         ("other", "class(*)", "1", take("l%c")),
+        ("merge(other, other, n > 0)", "type(holder)", "r%c", take("l%c")),
+        ("ext", "class(holder)", "r%c", take("l%c")),
+        (
+            "[other]",
+            "type(holder), dimension(:)",
+            "r(1)%c",
+            "resident%publish()",
+        ),
         (
             "make([1, 2])",
             "type(holder), dimension(:)",
@@ -425,22 +439,33 @@ def write_assignment_interface(name):
     ],
 )
 @pytest.mark.parametrize("explicit_call", [False, True])
-@pytest.mark.parametrize("type_bound", [False, True])
+@pytest.mark.parametrize(
+    ("target", "arrow"),
+    [
+        ("obj", None),
+        ("obj", " => "),
+        ("out%in", "=>"),
+    ],
+)
 def test_defined_assignment_leaves_access_to_callee(
-    tmp_path, rhs, dtype, value, access, explicit_call, type_bound
+    tmp_path, rhs, dtype, value, access, explicit_call, target, arrow
 ):
-    statement = f"call add_to(obj, {rhs})" if explicit_call else f"obj = {rhs}"
+    statement = (
+        f"call add_to({target}, {rhs})"
+        if explicit_call
+        else f"{target} = {rhs}"
+    )
     interface = write_assignment_interface("add_to")
     bindings = ""
-    if type_bound:
+    if arrow:
         interface = ""
-        bindings = dedent("""\
+        bindings = dedent(f"""\
             contains
             procedure :: add_to
-            generic :: assignment(=) => add_to""")
+            generic :: assignment(=){arrow}add_to""")
     add_to = dedent(f"""\
         subroutine add_to(l, r)
-          {"class" if type_bound else "type"}(holder), intent(inout) :: l
+          {"class" if arrow else "type"}(holder), intent(inout) :: l
           {dtype}, intent(in) :: r
           l%c = l%c + {value}
         end subroutine
@@ -453,8 +478,8 @@ def test_defined_assignment_leaves_access_to_callee(
         prepare_step(
             tmp_path,
             statement,
-            array="obj%c",
-            extra=interface,
+            array=f"{target}%c",
+            extra=EXTENSION + "\n" + interface,
             bindings=bindings,
             routines=add_to,
         )
@@ -678,28 +703,47 @@ def test_array_operand_of_defined_assignment(tmp_path, rhs, separate):
         assert callee.index(take("l%c")) < callee.index("l%c=l%c+r(1)")
 
 
-@pytest.mark.parametrize("target", ["obj", "out%in"])
-@pytest.mark.parametrize("arrow", ["=>", " => "])
-def test_type_bound_assignment_of_whole_object(tmp_path, target, arrow):
-    bindings = dedent(f"""\
-        contains
-        procedure :: add_to
-        generic :: assignment(=){arrow}add_to""")
+def test_shadowed_allocation_test_does_not_guarantee_release(tmp_path):
     routine = dedent("""\
-        subroutine add_to(l, r)
-          class(holder), intent(inout) :: l
-          type(holder), intent(in) :: r
-          l%c = l%c + r%c
-        end subroutine""")
+        logical function allocated(x)
+          real(8), intent(in) :: x(:)
+          allocated = .false.
+        end function""")
     host = extract_host_code(
         prepare_step(
-            tmp_path,
-            f"{target} = other",
-            array=f"{target}%c",
-            bindings=bindings,
-            routines=routine,
+            tmp_path, "if (allocated(a)) deallocate(a)", routines=routine
         )
     )
-    caller, callee = host.split("subroutineadd_to(l,r)")
-    assert "resident%" not in caller
-    assert callee.index(take("l%c")) < callee.index("l%c=l%c+r%c")
+    assert release("a") not in host
+    assert host.index(take("a")) < host.index("if(allocated(a))deallocate(a)")
+
+
+@pytest.mark.parametrize(
+    ("statement", "access", "name"),
+    [
+        ("ext = extended(ext%holder)", take, "ext%c"),
+        ("ext = extended(ext%holder%c * 2)", take, "ext%holder%c"),
+        ("ext = extended(ext%c * 2)", take, "ext%c"),
+        ("ext = extended(other)", release, "ext%c"),
+        ("ext%holder = other", release, "ext%holder%c"),
+        ("other = ext%holder", observe, "ext%holder%c"),
+    ],
+)
+def test_parent_component_access(tmp_path, statement, access, name):
+    host = extract_host_code(
+        prepare_step(tmp_path, statement, array="ext%c", extra=EXTENSION)
+    )
+    assert host.index(access(name)) < host.index(statement.replace(" ", ""))
+    if access != release:
+        assert release("ext%c") not in host
+        assert release("ext%holder%c") not in host
+
+
+@pytest.mark.parametrize("objects", ["a, b", "b, a"])
+def test_failed_deallocation_can_leave_another_array_allocated(
+    tmp_path, objects
+):
+    statement = f"deallocate({objects}, stat=ierr)"
+    host = extract_host_code(prepare_step(tmp_path, statement))
+    assert host.index(take("a")) < host.index(statement.replace(" ", ""))
+    assert release("a") not in host
