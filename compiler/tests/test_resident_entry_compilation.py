@@ -232,6 +232,53 @@ def test_entry_split_into_nests_keeps_source_order(tmp_path):
     assert len(build.files) == 9
 
 
+def assert_shared_directory_holds_last(build):
+    """All kept entries share a directory, which must hold the last one."""
+    entries = build.record["entries"]
+    (directory,) = {Path(item["directory"]).name for item in entries}
+    report = json.loads(build.files[f"{directory}/compiler-report.json"])
+    assert report["scoped"] == entries[-1]["entry"]
+    assert report["scoped"] != entries[-2]["entry"]
+
+
+def test_later_of_entries_sharing_directory_leaves_its_files(tmp_path):
+    exported = export_sweeps(tmp_path)
+    last = exported["entries"][1]
+    (other,) = export_resident_entries(
+        [SWEEPS], ["sweeps::other"], tmp_path / "other"
+    )["entries"]
+    shared = {**other, "source_identity": last["source_identity"]}
+
+    # The jobs differ, so neither takes the result of the other.
+    for entries in ([shared, last], [last, shared], [last, shared, last]):
+        folder = tmp_path / "-".join(item["routine"][8:] for item in entries)
+        folder.mkdir()
+        build = compile_serial_and_pooled(
+            folder, {**exported, "entries": entries}
+        )
+        assert [
+            item["entry_nests"]["entry"] for item in build.record["entries"]
+        ] == [item["entry"] for item in entries]
+        assert_shared_directory_holds_last(build)
+
+
+def test_later_entry_leaves_its_files_after_nest_sharing_its_directory(
+    tmp_path,
+):
+    # The pool starts the later entry before the split adds the nest.
+    exported = export_sweeps(tmp_path, sharing=(FIRST_NEST,))
+    build = compile_serial_and_pooled(tmp_path, exported)
+    assert list_kept_lines(build) == [FIRST_NEST, LAST_NEST]
+    assert_shared_directory_holds_last(build)
+
+
+def test_unused_later_entry_leaves_no_files_for_nest_that_fails(tmp_path):
+    exported = export_sweeps(tmp_path, sharing=(SECOND_NEST,), unused=True)
+    build = compile_serial_and_pooled(tmp_path, exported)
+    assert list_kept_lines(build) == [FIRST_NEST]
+    assert len(build.files) == 5
+
+
 def test_in_process_compilation_writes_entry_as_command_line_writes_it(
     tmp_path,
 ):

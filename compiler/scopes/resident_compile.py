@@ -178,9 +178,11 @@ class _Attempts:
     the processes of ``pool``.
 
     Without a pool an entry is compiled when its result is asked for. With one,
-    each entry that may be asked for is compiled as soon as it is known; the
-    directories of those that are not asked for in the end are removed, so the
-    output is the same either way.
+    each entry that may be asked for is compiled as soon as it is known.
+
+    The output is the same either way. The files of an attempt go when its
+    result turns out not to be needed, or when another job is asked for first
+    that writes the same directory: the attempt is then made anew in its turn.
     """
 
     # The attempts that the pool was given, by the directory that each writes.
@@ -194,8 +196,13 @@ class _Attempts:
         self.started, self.used = {}, set()
 
     def start(self, job: _Job) -> None:
-        # Two attempts that would write one directory are not made at once.
-        if self.pool is not None and job.directory not in self.started:
+        # Two attempts that would write one directory are not made at once, and
+        # none is made ahead over files that are asked for already.
+        if (
+            self.pool is not None
+            and job.directory not in self.started
+            and job.directory not in self.used
+        ):
             self.started[job.directory] = _Started(
                 job, self.pool.submit(_attempt, job)
             )
@@ -204,27 +211,37 @@ class _Attempts:
         """
         Wait for the outcome of a job, compiling it here unless the pool does.
 
-        An attempt of the pool that writes the same directory ends first.
+        An attempt of the pool at another job that writes the same directory
+        ends first, and its result is not used from then on.
         """
-        self.used.add(job.directory)
         started = self.started.get(job.directory)
-        if started is not None:
-            outcome = started.future.result()
-            if started.job == job:
-                return outcome
-        return _attempt(job)
+        if started is not None and started.job != job:
+            self._drop(job.directory)
+            started = None
+
+        self.used.add(job.directory)
+        return _attempt(job) if started is None else started.future.result()
 
     def close(self) -> None:
         """
         End the attempts whose results were not asked for, and remove their
         directories.
         """
-        for directory, started in self.started.items():
-            if directory not in self.used:
-                if not started.future.cancel():
-                    started.future.exception()
+        for directory in list(self.started):
+            self._drop(directory)
 
-                shutil.rmtree(directory, ignore_errors=True)
+    def _drop(self, directory: Path) -> None:
+        """
+        End the attempt that writes a directory, and remove the directory where
+        no result in it was asked for.
+        """
+        future = self.started.pop(directory).future
+        if directory in self.used:
+            return
+
+        if not future.cancel():
+            future.exception()
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 class _Pending(NamedTuple):
