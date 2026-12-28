@@ -22,6 +22,7 @@ from fparser.two.utils import Base, NoMatchError, walk
 from compiler.frontend.arguments import (
     Actual,
     list_explicit_dummies,
+    map_actual_arguments,
     pair_actuals,
 )
 from compiler.frontend.kinds import (
@@ -77,7 +78,7 @@ from compiler.frontend.syntax import (
     list_reference_parts,
     list_written_in,
     parse_alone,
-    read_binding_label,
+    read_character_literal,
     read_constant_definitions,
     read_generic_binding,
     read_specific_binding,
@@ -1068,13 +1069,23 @@ def _has_pointer_result(names: Names) -> bool:
     )
 
 
-def is_external_label(label: str | None, routines: SourceRoutines) -> bool:
-    """Only complete binding labels can rule out a local implementation."""
-    return not routines.bound_to_c or (
-        label is not None
-        and label not in routines.labels
-        and len(routines.bound_to_c) == sum(map(len, routines.labels.values()))
-    )
+def resolve_c_binding(
+    binding: HeaderBinding,
+    name: str,
+    lookup: VisibleNames,
+    routines: SourceRoutines,
+) -> tuple[str, ...] | None:
+    """Return local definitions, () for outside code or None when unknown."""
+    if not routines.bound_to_c:
+        return ()
+    label = _read_source_label(binding, name, lookup)
+    if label is None:
+        return None
+    if label in routines.labels:
+        return routines.labels[label]
+    if len(routines.bound_to_c) != sum(map(len, routines.labels.values())):
+        return None
+    return ()
 
 
 def _evaluate_selector(text: str, lookup: VisibleNames | None) -> int | None:
@@ -1143,7 +1154,11 @@ def _find_label_value(owner: Base, name: str) -> _CharacterValue | None:
     return None
 
 
-def read_source_label(
+# Avoid materializing huge CHARACTER objects while evaluating a label.
+_MAX_LABEL_LENGTH = 65536
+
+
+def _read_source_label(
     binding: HeaderBinding, name: str, lookup: VisibleNames
 ) -> str | None:
     """Read a C label including named constants and concatenations."""
@@ -1168,16 +1183,34 @@ def read_source_label(
                     if text is None or initial.length == "*":
                         return text
                     length = _evaluate_selector(initial.length, declared)
-                    if length is not None:
-                        return text[: max(0, length)]
+                    if length is not None and length <= _MAX_LABEL_LENGTH:
+                        return text[: max(0, length)].ljust(length)
             return None
-        if kind_of(value) == "Intrinsic_Function_Reference" and str(
-            get_designator(value)
-        ).lower() in {"trim", "adjustl", "adjustr"}:
-            (arg,) = list_actual_arguments(value)
-            text = evaluate(get_actual_value(arg), visible, seen)
-            # A C binding label has no leading or trailing blanks.
-            return None if text is None else text.strip()
+        if kind_of(value) == "Intrinsic_Function_Reference":
+            function = str(get_designator(value)).lower()
+            arguments = map_actual_arguments(
+                ("string", "ncopies"), list_actual_arguments(value)
+            )
+            if not arguments or "string" not in arguments:
+                return None
+            text = evaluate(arguments["string"], visible, seen)
+            if text is None:
+                return None
+            if function == "trim":
+                return text.rstrip(" ")
+            if function == "adjustl":
+                return text.lstrip(" ").ljust(len(text))
+            if function == "adjustr":
+                return text.rstrip(" ").rjust(len(text))
+            if function == "repeat" and "ncopies" in arguments:
+                count = _evaluate_selector(str(arguments["ncopies"]), visible)
+                if (
+                    count is not None
+                    and 0 <= count <= _MAX_LABEL_LENGTH
+                    and len(text) * count <= _MAX_LABEL_LENGTH
+                ):
+                    return text * count
+            return None
         if kind_of(value) == "Level_3_Expr" and get_operator(value) == "//":
             parts = []
             for part in list_operands(value):
@@ -1186,11 +1219,12 @@ def read_source_label(
                     return None
                 parts.append(text)
             return "".join(parts)
-        return read_binding_label(HeaderBinding(value), name)
+        return read_character_literal(value)
 
-    return (
-        name if binding.name is None else evaluate(binding.name, lookup, set())
-    )
+    if binding.name is None:
+        return name
+    text = evaluate(binding.name, lookup, set())
+    return None if text is None else text.strip(" ")
 
 
 def _collect_labels(
@@ -1213,7 +1247,7 @@ def _collect_labels(
             if routine.hosts
             else scopes.names
         )
-        label = read_source_label(binding, get_routine_name(header), lookup)
+        label = _read_source_label(binding, get_routine_name(header), lookup)
         if label is not None:
             labels[label] = (*labels.get(label, ()), routine.qualified)
     return labels
@@ -2793,13 +2827,11 @@ def _resolve_declared_routine(
     body = find_declared_interface(declaration, lookup)
     binding = get_declared_binding(declaration)
     if binding is not None:
-        label = read_source_label(binding, name, lookup)
-        if label is not None and label in routines.labels:
-            resolved = Callees(
-                tuple(Callee(each) for each in routines.labels[label])
-            )
+        definitions = resolve_c_binding(binding, name, lookup, routines)
+        if definitions:
+            resolved = Callees(tuple(Callee(each) for each in definitions))
             return _with_interface(name, body, resolved, routines)
-        if is_external_label(label, routines):
+        if definitions is not None:
             return Callees(
                 outside=(
                     OutsideCode(
@@ -2891,14 +2923,14 @@ def _resolve_interface(
             f"calls {name}, which has an interface but no body in the sources",
         )
 
-    label = read_source_label(binding, name, lookup)
-    if label is None:
+    definitions = resolve_c_binding(binding, name, lookup, routines)
+    if definitions is None:
         return _note_missing_body(
             body,
             f"calls {name}, whose binding label the sources do not show",
         )
-    if label in routines.labels:
-        return Callees(tuple(Callee(each) for each in routines.labels[label]))
+    if definitions:
+        return Callees(tuple(Callee(each) for each in definitions))
     return Callees(outside=(OutsideCode(body),))
 
 

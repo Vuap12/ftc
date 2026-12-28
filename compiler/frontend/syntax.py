@@ -1826,11 +1826,19 @@ def read_binding_label(binding: HeaderBinding, name: str) -> str | None:
     if binding.name is None:
         return name
 
-    if kind_of(binding.name) != "Char_Literal_Constant":
-        return None
+    value = read_character_literal(binding.name)
+    return None if value is None else value.strip()
 
-    literal = re.fullmatch(r"""\s*(['"])(.*)\1\s*""", str(binding.name))
-    return None if literal is None else literal[2].strip()
+
+def read_character_literal(value: Base) -> str | None:
+    """Read the content of a quoted literal, preserving its blanks."""
+    if kind_of(value) != "Char_Literal_Constant":
+        return None
+    literal = re.fullmatch(r"""\s*(['"])(.*)\1\s*""", str(value))
+    if literal is None:
+        return None
+    quote = literal[1]
+    return literal[2].replace(quote * 2, quote)
 
 
 def _get_source_item(node: Base) -> Line | Comment:
@@ -2106,6 +2114,11 @@ def is_separate_module_procedure(header: Base) -> bool:
     body each have one.
     """
     return "module" in list_prefix_specs(header)
+
+
+def is_separate_module_body(host: Base, header: Base) -> bool:
+    """A MODULE prefix on a body in a module alone needs no ancestor."""
+    return kind_of(host) == "Submodule" and is_separate_module_procedure(header)
 
 
 def is_declared_pure(routine: Base) -> bool:

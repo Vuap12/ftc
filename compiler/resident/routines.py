@@ -33,6 +33,7 @@ from compiler.frontend.syntax import (
     get_result_name,
     get_routine_name,
     get_submodule_names,
+    is_separate_module_body,
     is_separate_module_procedure,
     join_module_routine,
     kind_of,
@@ -656,9 +657,7 @@ def list_routines(
             name = get_routine_name(statement)
             owner = prefix
             if inherits_header or (
-                hosts
-                and kind_of(hosts[0]) == "Submodule"
-                and is_separate_module_procedure(statement)
+                hosts and is_separate_module_body(hosts[0], statement)
             ):
                 interface = _find_separate_interface(name, hosts)
                 if interface is None:

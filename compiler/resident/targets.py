@@ -26,6 +26,7 @@ from compiler.frontend.syntax import (
     get_result_name,
     get_routine_interface,
     get_routine_name,
+    is_separate_module_body,
     is_separate_module_procedure,
     kind_of,
     list_actual_arguments,
@@ -47,7 +48,6 @@ from compiler.resident.callees import (
     find_declared_interface,
     find_passed_dummy,
     has_type_mismatch,
-    is_external_label,
     list_calls,
     list_hidden_calls,
     match_arguments,
@@ -55,8 +55,8 @@ from compiler.resident.callees import (
     qualify_external,
     read_derived_type_name,
     read_receiver_type_name,
-    read_source_label,
     read_type_bindings,
+    resolve_c_binding,
     takes_arguments,
 )
 from compiler.resident.change_summaries import (
@@ -182,6 +182,7 @@ class _Targets:
         self.dummies: dict[int, set[str]] = {}
         self.eligible: dict[int, set[str]] = {}
         self.entries: dict[int, _Signature] = {}
+        self.inherited: dict[int, Base] = {}
         self.external_interfaces: dict[str, Base] = {}
         self.implicit_interfaces: dict[_Name, str | None] = {}
         self.generics: dict[_Name, dict[str, list[str]]] = defaultdict(dict)
@@ -203,7 +204,7 @@ class _Targets:
             get_routine_name(read_header(body)), list_dummy_names(body), body
         )
 
-    def match(self, left: Base, right: Base) -> None:
+    def queue_match(self, left: Base, right: Base) -> None:
         """Both interfaces must agree by position, even with different names."""
         self.matches.append(_Match(left, right))
 
@@ -224,7 +225,7 @@ class _Targets:
                 and first_result.body is not None
                 and second_result.body is not None
             ):
-                self.match(first_result.body, second_result.body)
+                self.queue_match(first_result.body, second_result.body)
             left_signature = self.read_signature(left)
             right_signature = self.read_signature(right)
             for left_name, right_name in zip(
@@ -236,7 +237,7 @@ class _Targets:
                     left_dummy in self.interfaces
                     and right_dummy in self.interfaces
                 ):
-                    self.match(
+                    self.queue_match(
                         self.interfaces[left_dummy],
                         self.interfaces[right_dummy],
                     )
@@ -323,7 +324,7 @@ class _Targets:
                     other = self.external_interfaces.setdefault(
                         names.name, entry
                     )
-                    self.match(other, entry)
+                    self.queue_match(other, entry)
         if owners:
             routines = self.model.routines
             self.model = self.model._replace(
@@ -335,20 +336,23 @@ class _Targets:
 
     def index_routine(self, routine: Routine) -> None:
         """Link separate implementations to their declared interfaces."""
-        if routine.hosts:
-            header = read_header(routine.node)
-            name = get_routine_name(header)
-            if is_separate_module_procedure(header):
-                owner, _ = routine.qualified.rsplit("::", 1)
-                interface = self.interfaces.get(
-                    _Name(id(self.model.units[owner]), name)
-                )
-                if interface is not None:
-                    self.match(interface, routine.node)
-            else:
-                self.interfaces[_Name(id(routine.hosts[0]), name)] = (
-                    routine.node
-                )
+        if not routine.hosts:
+            return
+
+        header = read_header(routine.node)
+        name = get_routine_name(header)
+        if is_separate_module_body(routine.hosts[0], header):
+            owner, _ = routine.qualified.rsplit("::", 1)
+            interface = self.interfaces.get(
+                _Name(id(self.model.units[owner]), name)
+            )
+            if interface is not None:
+                self.queue_match(interface, routine.node)
+                if header is read_header(interface):
+                    self.inherited[id(routine.node)] = interface
+                return
+
+        self.interfaces[_Name(id(routine.hosts[0]), name)] = routine.node
 
     def match_external(
         self,
@@ -364,27 +368,26 @@ class _Targets:
             # routine must agree across scopes.
             other = self.external_interfaces.setdefault(name, body)
             if other is not body:
-                self.match(other, body)
+                self.queue_match(other, body)
                 return
             implementations = (qualify_external(name),)
         else:
-            label = read_source_label(binding, name, lookup)
-            implementations = (
-                self.model.routines.labels.get(label, ())
-                if label is not None
-                else ()
+            definitions = resolve_c_binding(
+                binding, name, lookup, self.model.routines
             )
-            if not implementations:
+            if not definitions:
                 self.forbid(
                     body,
                     declaration,
                     "its external BIND(C) interface must stay unchanged"
-                    if is_external_label(label, self.model.routines)
+                    if definitions is not None
                     else "FTC cannot identify a local definition for its BIND(C) label",
                 )
+                return
+            implementations = definitions
         for implementation in implementations:
             if scopes := self.model.scopes.get(implementation):
-                self.match(body, scopes.routine.node)
+                self.queue_match(body, scopes.routine.node)
 
     def read_declared_interface(
         self, node: Base, lookup: VisibleNames
@@ -436,6 +439,16 @@ class _Targets:
                             get_declared_binding(statement),
                             lookup,
                         )
+
+        # A MODULE PROCEDURE inherits the callback interface of each
+        # dummy, including an interface local to its ancestor declaration.
+        for scope, ancestor in self.inherited.items():
+            for name in self.dummies[scope]:
+                inherited = self.interfaces.get(_Name(id(ancestor), name))
+                if inherited is not None:
+                    key = _Name(scope, name)
+                    self.interfaces[key] = inherited
+                    self.unavailable_interfaces.discard(key)
 
         for initializer in initializers:
             self.read_initial_targets(*initializer)
@@ -517,7 +530,7 @@ class _Targets:
                     and ancestor.body is not None
                     and method.body is not None
                 ):
-                    self.match(ancestor.body, method.body)
+                    self.queue_match(ancestor.body, method.body)
 
     def iter_type_chain(self, key: _Name | None) -> Iterator[_Name]:
         """Visit a type and its ancestors, innermost first."""
@@ -659,7 +672,7 @@ class _Targets:
                             and result.body is not None
                             and found.body is not None
                         ):
-                            self.match(result.body, found.body)
+                            self.queue_match(result.body, found.body)
                         result = found
             return result
         return interface
@@ -775,7 +788,7 @@ class _Targets:
                 f"{node} requires an explicit interface for the procedure pointer",
             )
         else:
-            self.match(pointer, target.body)
+            self.queue_match(pointer, target.body)
 
     def find_dummy(self, scopes: Scopes, value: Base, at: Base) -> _Name | None:
         """Follow a section or an associate name to its dummy argument."""

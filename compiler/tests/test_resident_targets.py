@@ -228,17 +228,22 @@ def check_client(tmp_path, module):
     return texts["client.f90"]
 
 
-def test_callback_argument_requires_target_through_renamed_import(tmp_path):
+@pytest.mark.parametrize("prefix", ["", "module "])
+@pytest.mark.parametrize("use", ["call run(cb=work)", "p => work"])
+def test_callback_argument_requires_target_through_renamed_import(
+    tmp_path, prefix, use
+):
     module = dedent("""\
         module client
-        use api, only: run => apply
+        use api, only: work_i,run => apply
         contains
         subroutine choose()
-        call run(cb=work)
+        procedure(work_i),pointer :: p
+        {use}
         end subroutine
-        {work}
+        {prefix}{work}
         end module
-        """).format(work=WORK)
+        """).format(work=WORK, prefix=prefix, use=use)
     check_client(tmp_path, module)
 
 
@@ -1021,6 +1026,9 @@ class LabelCase(NamedTuple):
         LabelCase("'lib'", "'lib'", matches=True),
         LabelCase("local_name", "'lib'", matches=True),
         LabelCase("short_name", "'lib'", matches=True),
+        LabelCase("truncated", "'lib'", matches=True),
+        LabelCase("repeat('lib',1)", "'lib'", matches=True),
+        LabelCase("'lib'", "repeat('lib',1)", matches=True),
         LabelCase("separate_name", "'lib'", matches=True),
         LabelCase("named_length", "'lib'", matches=True),
         LabelCase("adjustl('lib')", "'lib'", matches=True),
@@ -1038,6 +1046,7 @@ def test_c_implementation_must_match_pointer_interface(
         module m
         character(*), parameter :: local_name='lib'
         character(3), parameter :: short_name='library'
+        character(4), parameter :: truncated=' library'
         integer, parameter :: n=3
         character(n),parameter :: named_length='lib'
         character(3) :: separate_name
@@ -1206,7 +1215,7 @@ def test_implicit_call_cannot_follow_bound_interface_in_another_scope(tmp_path):
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_callback_in_constructor_initializer(tmp_path, local):
+def test_constructor_initializer_matches_callback_interface(tmp_path, local):
     initializer = "type(callbacks),save :: obj = callbacks(work)"
     module = dedent(f"""\
         module worker
@@ -1326,4 +1335,54 @@ def test_generic_interface_selects_alternate_entry_by_argument_type(tmp_path):
     text = texts[source.name]
     assert "TARGET :: t(3)" not in text
     assert "TARGET :: s(3)" in text
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        dedent("""\
+        interface
+        subroutine cb(v)
+        integer,intent(in)::v(3)
+        end subroutine
+        end interface"""),
+        dedent("""\
+        abstract interface
+        subroutine local_i(v)
+        integer,intent(in)::v(3)
+        end subroutine
+        end interface
+        procedure(local_i) :: cb"""),
+    ],
+)
+def test_separate_module_body_inherits_callback_interface(
+    tmp_path, declaration
+):
+    module = dedent("""\
+        module m
+        interface
+        module subroutine apply(cb)
+        {declaration}
+        end subroutine
+        end interface
+        contains
+        {work}
+        subroutine choose()
+        call apply(work)
+        end subroutine
+        end module
+        """).format(declaration=declaration, work=WORK)
+    body = dedent("""\
+        submodule(m) sub
+        contains
+        module procedure apply
+        call cb([1,2,3])
+        end procedure
+        end submodule
+        """)
+    _, texts = prepare_sources(
+        tmp_path, {"m.f90": module, "impl.f90": body}, ("m::work",)
+    )
+    assert "TARGET :: v(3)" in texts["m.f90"]
     check_syntax(tmp_path, texts)
