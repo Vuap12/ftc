@@ -678,48 +678,11 @@ EVIDENCE: tuple[ReadEvidence, ...] = (
 )
 
 
-def pair_in_order(
-    before: Sequence[FileGroup], now: Sequence[FileGroup]
-) -> list[GroupPair]:
-    """
-    Pair groups that share evidence, in the order given.
-
-    Where one side has more of them, **Entries** at the same lines come first.
-    """
-    pairs: list[GroupPair] = []
-    if len(before) != len(now):
-        by_lines = {group.entry: group for group in now if group.entry}
-        for group in before:
-            if group.entry and (same := by_lines.pop(group.entry, None)):
-                pairs.append(GroupPair(group, same))
-
-    left = make_pairing(pairs, before, now)
-    return pairs + [
-        GroupPair(old, new)
-        for old, new in zip(left.removed, left.added, strict=False)
-    ]
-
-
-def make_pairing(
-    pairs: list[GroupPair],
-    before: Sequence[FileGroup],
-    now: Sequence[FileGroup],
-) -> Pairing:
-    """Find the groups that `pairs` leave without a partner."""
-    paired_before = {pair.before.identity for pair in pairs}
-    paired_now = {pair.now.identity for pair in pairs}
-    return Pairing(
-        pairs,
-        [group for group in before if group.identity not in paired_before],
-        [group for group in now if group.identity not in paired_now],
-    )
-
-
 def pair_more(
     pairing: Pairing, read_evidence: ReadEvidence, *, equal_counts: bool
 ) -> Pairing:
     """
-    Pair groups without a partner by one kind of evidence.
+    Pair groups without a partner by one kind of evidence, in the order given.
 
     With `equal_counts`, evidence only pairs groups where equally many of each
     side share it.
@@ -738,9 +701,44 @@ def pair_more(
         if evidence is not None and (
             len(before) == len(now) or not equal_counts
         ):
-            pairs += pair_in_order(before, now)
+            pairs += map(GroupPair, before, now)
 
-    return make_pairing(pairs, pairing.removed, pairing.added)
+    paired_before = {pair.before.identity for pair in pairs}
+    paired_now = {pair.now.identity for pair in pairs}
+    return Pairing(
+        pairs,
+        [old for old in pairing.removed if old.identity not in paired_before],
+        [new for new in pairing.added if new.identity not in paired_now],
+    )
+
+
+def find_unmoved_routines(
+    before: Sequence[FileGroup], now: Sequence[FileGroup]
+) -> set[str]:
+    """
+    Find the **Routines** whose **Nests** are at the same lines on both sides.
+
+    One side can have more of them in **Entries** than the other.
+    """
+
+    def read_lines(
+        groups: Sequence[FileGroup],
+    ) -> dict[str, set[tuple[int, int]]]:
+        """Read the lines of the **Nests** in **Entries**, by **Routine**."""
+        lines: dict[str, set[tuple[int, int]]] = {}
+        for group in groups:
+            if group.entry:
+                lines.setdefault(group.entry.routine, set()).update(
+                    group.entry.spans
+                )
+        return lines
+
+    old, new = read_lines(before), read_lines(now)
+    return {
+        routine
+        for routine in old.keys() & new.keys()
+        if old[routine] <= new[routine] or new[routine] <= old[routine]
+    }
 
 
 def pair_groups(
@@ -750,8 +748,9 @@ def pair_groups(
     Pair the groups of one kind.
 
     Equal hashes pair first, or equal source paths for copies. **Entries** then
-    pair by evidence, starting with evidence that equally many groups share.
-    Their order tells repeated ones apart, even where all of them moved.
+    pair by their lines in the **Routines** where no **Nest** moved.
+    The others pair by evidence, starting with evidence that equally many
+    groups share. Their order tells repeated ones apart, even where all moved.
     """
     pairing = pair_more(
         Pairing([], before, now),
@@ -763,13 +762,24 @@ def pair_groups(
     if kind != ENTRY_KIND:
         return pairing
 
+    unmoved = find_unmoved_routines(before, now)
+    pairing = pair_more(
+        pairing,
+        lambda group: (
+            group.entry
+            if group.entry and group.entry.routine in unmoved
+            else None
+        ),
+        equal_counts=True,
+    )
+
     for equal_counts in (True, False):
         for read_evidence in EVIDENCE:
             pairing = pair_more(
                 pairing, read_evidence, equal_counts=equal_counts
             )
 
-    # Lines alone come last, since another **Entry** can move to them.
+    # Elsewhere, lines alone come last: another **Entry** can move to them.
     return pair_more(pairing, lambda group: group.entry, equal_counts=False)
 
 

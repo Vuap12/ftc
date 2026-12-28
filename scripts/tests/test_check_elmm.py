@@ -961,7 +961,7 @@ def test_change_in_each_file_type_names_file(tmp_path, capsys, path):
 
 
 class Written(NamedTuple):
-    """The files of an **Entry** at one line."""
+    """The files of an **Entry** whose **Nests** take one line each."""
 
     # The first digits of its hash.
     digits: str
@@ -971,6 +971,9 @@ class Written(NamedTuple):
     cuda: str
     routine: str = "m::step"
 
+    # The line of a second **Nest**, if it has one.
+    second: int | None = None
+
 
 def write_entries(folder, *entries, files=None):
     """Write a preparation of `entries` and other `files`."""
@@ -978,7 +981,10 @@ def write_entries(folder, *entries, files=None):
     keys = {}
     for entry in entries:
         directory = f"resident/entries/{entry.digits}0000"
-        keys[directory] = EntryKey(entry.routine, ((entry.line, entry.line),))
+        lines = [entry.line, *([entry.second] if entry.second else [])]
+        keys[directory] = EntryKey(
+            entry.routine, tuple((line, line) for line in lines)
+        )
         texts |= {
             f"{directory}/shared_entry.cu": entry.cuda,
             f"{directory}/runtime.hpp": "#pragma once\n",
@@ -1215,18 +1221,75 @@ def test_moved_entries_of_same_nests_pair_by_their_code(tmp_path, capsys):
     assert "6 compared, 0 changed, 0 only in base" in capsys.readouterr().out
 
 
-def test_entry_with_other_nests_and_code_pairs_by_lines(tmp_path, capsys):
+@pytest.mark.parametrize("sides", ["base head", "head base"])
+@pytest.mark.parametrize("routine", ["m::step", "m::inner"])
+@pytest.mark.parametrize(
+    ("nests", "cuda", "changed"),
+    [(FIRST, TWO, 1), (FIRST + "\n", ONE, 1), (FIRST + "\n", TWO, 2)],
+    ids=["other-cuda", "other-nests", "both"],
+)
+def test_changed_entry_at_same_lines_is_not_taken_for_one_sided(
+    tmp_path, capsys, sides, routine, nests, cuda, changed
+):
+    # The second side has another copy of the code that the first **Entry** had.
+    first, second = sides.split()
+    one = write_entries(
+        tmp_path / first, Written("aaaaaaaaaaa1", 10, FIRST, ONE)
+    )
+    two = write_entries(
+        tmp_path / second,
+        Written("bbbbbbbbbbb1", 10, nests, cuda),
+        Written("bbbbbbbbbbb2", 20, FIRST, ONE, routine=routine),
+    )
+
+    compare_files(*((one, two) if first == "base" else (two, one)))
+    out = capsys.readouterr().out
+    assert f"3 compared, {changed} changed, " in out
+    assert f"3 only in {second}" in out
+    assert out.count("lines 10-10) -> ") == changed
+    assert out.count("bbbbbbbbbbb2") == out.count("lines 20-20") == 3
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_entries_at_same_lines_pair_when_one_takes_code_of_other(
+    tmp_path, capsys, merged
+):
+    # The head can merge two other **Entries**, which moves no **Nest**.
     base = write_entries(
-        tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
+        tmp_path / "base",
+        Written("aaaaaaaaaaa1", 10, FIRST, ONE),
+        Written("aaaaaaaaaaa2", 20, FIRST, TWO),
+        *([Written("aaaaaaaaaaa3", 1, SECOND, ONE)] if merged else []),
+        *([Written("aaaaaaaaaaa4", 2, SECOND, TWO)] if merged else []),
+    )
+    head = write_entries(
+        tmp_path / "head",
+        Written("bbbbbbbbbbb1", 10, FIRST, TWO),
+        Written("bbbbbbbbbbb2", 20, FIRST, "x = 3;\n"),
+        *([Written("bbbbbbbbbbb3", 1, "", "", second=2)] if merged else []),
+    )
+
+    compare_files(base, head)
+    out = capsys.readouterr().out
+    assert "6 compared, 2 changed, " in out
+    assert out.count("lines 10-10") == out.count("lines 20-20") == 2
+
+
+def test_entry_with_other_nests_and_code_pairs_by_lines(tmp_path, capsys):
+    # The **Routine** also lost an **Entry** and gained one.
+    base = write_entries(
+        tmp_path / "base",
+        Written("aaaaaaaaaaa1", 1, FIRST, ONE),
+        Written("aaaaaaaaaaa2", 2, "", ""),
     )
     head = write_entries(
         tmp_path / "head",
         Written("bbbbbbbbbbb1", 1, FIRST + "\n", TWO),
-        Written("bbbbbbbbbbb2", 2, SECOND, TWO),
+        Written("bbbbbbbbbbb2", 3, SECOND, TWO),
     )
 
     compare_files(base, head)
-    assert "3 compared, 2 changed, 0 only in base, 3 only in head" in (
+    assert "3 compared, 2 changed, 3 only in base, 3 only in head" in (
         capsys.readouterr().out
     )
 
