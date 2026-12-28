@@ -461,8 +461,28 @@ def test_rank_dependent_branch_keeps_entire_nest_on_host(tmp_path, alias):
     check_rank_source(tmp_path, source)
 
 
+class RankLoop(NamedTuple):
+    """Opening and closing statements of a loop that calls a Helper."""
+
+    opening: str
+    closing: str
+
+
+@pytest.fixture(
+    params=[
+        RankLoop("do i = 1, 10", "end do"),
+        RankLoop("do 55 i = 1, 10", "55 continue"),
+    ]
+)
+def rank_loop(request):
+    """Exercise both block and labeled DO statements."""
+    return request.param
+
+
 @pytest.mark.parametrize("function", ["resident", "amount"])
-def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
+def test_branch_calling_helper_that_reads_assumed_rank(
+    tmp_path, rank_loop, function
+):
     source = dedent(f"""\
         module m
         implicit none
@@ -471,13 +491,13 @@ def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
           real :: x(..), a(:)
           logical, intent(in) :: flag
           integer :: i
-          do i = 1, 10
+          {rank_loop.opening}
             if (flag) then
               a(i) = {function}()
             else
               a(i) = 1
             end if
-          end do
+          {rank_loop.closing}
         contains
           integer function {function}()
             {function} = size(x)
@@ -491,7 +511,7 @@ def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
 @pytest.mark.parametrize("function", ["length_of", "wrapper"])
 @pytest.mark.parametrize("prefix", ["", "pure "])
 def test_assumed_rank_helper_keeps_calling_nest_on_host(
-    tmp_path, function, prefix
+    tmp_path, rank_loop, function, prefix
 ):
     source = dedent(f"""\
         module m
@@ -509,9 +529,9 @@ def test_assumed_rank_helper_keeps_calling_nest_on_host(
           real, intent(in) :: a(:)
           real, intent(out) :: b(:)
           integer :: i
-          do i = 1, 10
+          {rank_loop.opening}
             b(i) = {function}(a)
-          end do
+          {rank_loop.closing}
         end subroutine
         end module
         """)
@@ -585,6 +605,35 @@ def test_assumed_rank_call_keeps_actual_visible(tmp_path, case):
     before, _ = texts["m.f90"].lower().split("call update(")
     assert f"call resident%{case.access}(" in before
     check_host_only_rank_nest(tmp_path, prepared)
+
+
+@pytest.mark.parametrize("target", ["update", "wrapper"])
+def test_rank_call_through_pure_wrapper_keeps_actual_visible(tmp_path, target):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(resident)
+          real, intent(inout) :: resident(:)
+          call {target}(resident)
+        end subroutine
+        pure subroutine wrapper(a)
+          real, intent(inout) :: a(:)
+          call update(a)
+        end subroutine
+        pure subroutine update(x)
+          real, intent(inout) :: x(..)
+          select rank (v => x)
+          rank (1)
+            v = v * 2
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, texts = prepare_fill(tmp_path, source)
+    before, _ = texts["m.f90"].lower().split(f"call {target}(resident)")
+    assert "call resident%publish()" in before
+    check_prepared_fortran(tmp_path, prepared)
 
 
 def test_rank_inquiry_keeps_associate_visible_in_host_loop(tmp_path):

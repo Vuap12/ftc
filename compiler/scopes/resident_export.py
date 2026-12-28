@@ -822,6 +822,21 @@ class _SelectedRoutine(_RoutineScan):
         super().__init__(setting, qualified)
         self.handed = find_handed_parts(self.facts, self.routine)
 
+    def _find_rank_reason(self, node: Base) -> str | None:
+        """Explain direct or indirect assumed-rank access in a host loop."""
+        try:
+            check_assumed_rank(self.analysis, self.routine, (node,))
+        except CompilationError as error:
+            return str(error)
+
+        # A fixed-rank caller can pass data to an assumed-rank Helper
+        # or call one that captures it.
+        for callee in list_callees(self.facts, self.routine, node):
+            if callee in self.facts.rank_dependent:
+                return f"assumed-rank data requires host execution in {callee}"
+
+        return None
+
     def record_host_statements(
         self, nodes: Sequence[Base], acknowledged: bool, outer: Outer = ()
     ) -> None:
@@ -829,7 +844,7 @@ class _SelectedRoutine(_RoutineScan):
         if (
             len(nodes) == 1
             and kind_of(nodes[0]).endswith("_Construct")
-            and self.routine.scope.has_assumed_rank()
+            and self.routine.qualified in self.facts.rank_dependent
             and not acknowledged
         ):
             # One Host access covers the construct, so keep it as one
@@ -838,12 +853,13 @@ class _SelectedRoutine(_RoutineScan):
                 if not kind_of(node).endswith("_Do_Construct"):
                     continue
 
-                try:
-                    check_assumed_rank(self.analysis, self.routine, (node,))
-                except CompilationError as error:
-                    group = self._make_candidate(nodes, nodes, outer)
-                    self._record_rejection(group, str(error))
-                    return
+                reason = self._find_rank_reason(node)
+                if reason is None:
+                    continue
+
+                group = self._make_candidate(nodes, nodes, outer)
+                self._record_rejection(group, reason)
+                return
 
         super().record_host_statements(nodes, acknowledged, outer)
 

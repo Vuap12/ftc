@@ -53,6 +53,7 @@ from compiler.frontend.syntax import (
     find_part,
     get_namelist_group,
     get_specifier,
+    is_variable_name,
     kind_of,
     list_actual_arguments,
     list_names_given_values,
@@ -354,7 +355,6 @@ class _ArrayUses:
         self.changed: set[int] = set()
         self.needs_rank_publication = False
         self.captures_assumed_rank = False
-        self.passes_to_assumed_rank_dummy = False
 
         # The names that are whole arrays handed to a routine, by identity.
         self.passed: set[int] = set()
@@ -535,7 +535,6 @@ class _ArrayUses:
             if actual.assumed_rank:
                 # The callee cannot request Host access without a known
                 # rank, so the caller takes the array before handing it on.
-                self.passes_to_assumed_rank_dummy = True
                 self.elsewhere.update(self._note_written_argument(value))
                 continue
 
@@ -1043,17 +1042,20 @@ class _ArrayUses:
         has_assumed_rank = (
             kind_of(node) != "Select_Rank_Stmt" and scope.has_assumed_rank()
         )
+
+        # Check indirect calls too, as a fixed-rank wrapper may pass
+        # the caller's array to an assumed-rank Routine.
+        calls_rank_dependent = not self.facts.rank_dependent.isdisjoint(
+            self.calls
+        )
         for name in walk_nodes(node):
-            if not isinstance(name, Name):
+            if not is_variable_name(name, self.others):
                 continue
 
             # A caller can usually take the actual by name.
             # If a runtime import or generated local could hide a name
             # in the call, publish in a separate block instead.
-            if (
-                self.passes_to_assumed_rank_dummy
-                and id(name) not in self.others
-            ):
+            if calls_rank_dependent:
                 identifier = str(name).lower()
                 if identifier in HOST_IMPORTS or identifier.startswith(
                     GENERATED
@@ -1070,9 +1072,7 @@ class _ArrayUses:
                         self.captures_assumed_rank = True
                     continue
 
-            binding = (
-                self.find_binding(name) if id(name) not in self.others else None
-            )
+            binding = self.find_binding(name)
             if (
                 binding is not None
                 and _is_array_or_pointer(binding)
