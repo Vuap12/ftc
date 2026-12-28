@@ -276,12 +276,13 @@ Generated files changed (1):
   `old -> new` shows both sides when any of these differ.
 - **Pairing**
   - Copies of a source pair by the path of that source.
-  - Entries pair by the hash in their path. When it differs, they pair by their lines in each Routine whose Nests
-    are at the same lines on both sides, even if one side covers more of them.
-    The remaining Entries pair by equal Nests or code in source order, and then by their lines.
-  - Modules of Nests without an Entry pair by their hash or equal text, otherwise each side lists its own.
-  - If the Nests of a Routine moved, or Entries lost some and gained others, the report can pair the wrong Entries:
-    those that share Nests or code, or those whose Nests and code both changed.
+  - Entries pair by the hash in their path. When it differs, they pair by their Routine and lines
+    if the source that these lines refer to is the same on both sides.
+  - If that source differs, Entries of a Routine pair by equal code or equal source text of their Nests, in source order,
+    and then by their lines.
+    The report can then name the wrong one of several Entries with the same Nests, or pair a new Entry with a rewritten one.
+  - Modules of Nests without an Entry pair by their hash, or with each other by equal text.
+  - Files without a partner are listed for their own side.
 
 ### Shared runs and cache
 
