@@ -1295,6 +1295,16 @@ def test_nest_that_only_accumulates_under_mask_stays_whole():
     assert "tag" in record
 
 
+def test_masked_accumulation_is_split_from_scalar_that_it_does_not_read():
+    source = _write_step("""\
+        if (x(i) > 1) s = max(s, x(i))
+        p = y(i)
+        """)
+    _, records = lower_reductions(source, ["sweep::step"])
+    assert records[0].get("split") == ["s"]
+    assert "tag" in records[1]
+
+
 def test_condition_that_does_more_than_compute_keeps_nest_whole():
     counting = _edit(
         INNER,

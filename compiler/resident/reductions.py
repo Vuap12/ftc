@@ -5010,7 +5010,8 @@ def _divide_accumulations(
 
     None where the nest:
     - is not a chain of counted loops around assignments and IFs;
-    - has IFs and assigns no element: it needs no split;
+    - has IFs and only assignments that the accumulations take: it needs no
+      split;
     - accumulates none of the scalars, or does nothing else;
     - names one of them in another way than in its accumulation;
     - has a construct name or a label that both nests would hold;
@@ -5025,7 +5026,7 @@ def _divide_accumulations(
       (``_SplitCalls.can_repeat``).
     """
     split = _read_split_body(nest, masked=True)
-    if split is None or (split.conditions and not split.elements):
+    if split is None:
         return None
 
     statements = split.statements
@@ -5085,6 +5086,10 @@ def _divide_accumulations(
         if not added:
             break
         kept += [statement for group in added for statement in group]
+
+    # The rewrite of a nest that only accumulates takes IFs too.
+    if split.conditions and len(kept) == len(statements):
+        return None
 
     order = split.find_order(taken, calls)
     other_ids = {id(item) for item in others}
