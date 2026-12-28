@@ -181,11 +181,12 @@ def test_unnamed_main_programs_get_names_that_no_source_uses(tmp_path):
     "opening",
     [
         "!$ use omp_lib\nimplicit none\n",
+        "!$ use omp_lib\n\nimplicit none\n",
         "!$omp parallel\nprint *, 1\n!$omp end parallel\n",
         "!$fort enter\nprint *, 1\n!$fort leave\n",
         "      print *, 1\n",
     ],
-    ids=["conditional line", "OpenMP", "residency", "indented"],
+    ids=["conditional line", "blank line", "OpenMP", "residency", "indented"],
 )
 def test_program_statement_stands_before_first_line_of_program(
     tmp_path, opening
