@@ -44,7 +44,8 @@ elements it also assigns, so a statement is rewritten only when
 
 Anything else stays as it is, with the reason in the record. So does an array
 assignment in a WHERE construct or in a FORALL, where Fortran allows no loop.
-A target that ``_find_assigned_array`` does not find has no record.
+An assignment has no record where ``_find_assigned_array`` finds no array in
+its target.
 """
 
 from __future__ import annotations
