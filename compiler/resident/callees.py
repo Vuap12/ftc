@@ -59,6 +59,7 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_children,
+    list_constructor_values,
     list_declared_names,
     list_entity_names,
     list_operands,
@@ -225,20 +226,23 @@ _LITERAL_CATEGORIES = {
     "Char_Literal_Constant": _Category.CHARACTER,
 }
 
-# These transformational functions and inquiries always return arrays.
-_ARRAY_RESULTS = frozenset(
+# Location functions return one index per dimension when DIM is absent.
+_LOCATIONS = frozenset({"findloc", "minloc", "maxloc"})
+
+# These reductions return a scalar when DIM is absent.
+_VALUE_REDUCTIONS = frozenset(
     {
-        "cshift",
-        "eoshift",
-        "pack",
-        "reshape",
-        "shape",
-        "spread",
-        "transpose",
-        "unpack",
+        "maxval",
+        "minval",
+        "sum",
+        "product",
+        "norm2",
+        "parity",
+        "iall",
+        "iany",
+        "iparity",
     }
 )
-
 
 # The intrinsic functions whose result is a scalar of one category, by
 # their names: ``size(a, 2)`` is a scalar INTEGER.
@@ -1798,61 +1802,114 @@ def _read_result_category(
     return None
 
 
+def _minimum_reduction_rank(
+    name: str,
+    actuals: Sequence[Base],
+    scopes: Scopes,
+    minimum_rank: Callable[[Base], int],
+) -> int:
+    """DIM removes one axis. A positional MASK can occupy its place."""
+    position = 2 if name == "findloc" else 1
+    without_dim = int(name in _LOCATIONS)
+    if not may_supply_dim(actuals, position):
+        return without_dim
+
+    first = "mask" if name in _REDUCED_RESULTS or name == "parity" else "array"
+    source = next(
+        (
+            value
+            for value, key in pair_actuals((first,), actuals)
+            if key == first
+        ),
+        None,
+    )
+    with_dim = max(0, minimum_rank(source) - 1) if source is not None else 0
+    if any((get_keyword(item) or "").lower() == "dim" for item in actuals):
+        return with_dim
+
+    # Only an integer scalar can supply DIM.
+    candidate = actuals[position]
+    typed = _read_operand_type(candidate, candidate, scopes)
+    if typed is not None:
+        if typed.category == _Category.LOGICAL or typed.rank:
+            return without_dim
+        return with_dim
+    if minimum_rank(candidate):
+        return without_dim
+    return min(without_dim, with_dim)
+
+
 def excludes_scalar_object(
-    operand: Base, scopes: Scopes, is_array: Callable[[Base], bool]
+    operand: Base, scopes: Scopes, declared_rank: Callable[[Base], int]
 ) -> bool:
     """Tell whether the value cannot be a scalar of derived type."""
 
-    def has_array_rank(argument: Base) -> bool:
-        """A vector subscript or array mask need not have a known kind."""
+    def minimum_rank(argument: Base) -> int:
+        """Prove only the axes that must exist, even for an unknown kind."""
         argument = unwrap_parentheses(argument)
         typed = _read_operand_type(argument, argument, scopes)
         if typed is not None:
-            return typed.rank > 0
+            return typed.rank
         kind = kind_of(argument)
         if kind == "Array_Constructor":
-            return True
+            return 1
         if kind in _INTRINSIC_OPERATIONS:
             visible = _read_visible_redefinitions(
                 scopes, scopes.routine.list_blocks_at(argument)
             )
             specs = read_generic_specs(f"operator({get_operator(argument)})")
             if not visible.outside and not specs & visible.specs:
-                return any(map(has_array_rank, list_operands(argument)))
+                return max(map(minimum_rank, list_operands(argument)))
         if kind != "Intrinsic_Function_Reference":
-            return is_array(argument)
+            return declared_rank(argument)
 
         name = get_reference_name(argument)
         if not means_intrinsic(name, argument, scopes):
-            return is_array(argument)
-        if name in _ARRAY_RESULTS:
-            return True
+            return declared_rank(argument)
         actuals = list_actual_arguments(argument)
         if name in BOUND_INTRINSICS:
-            return not may_supply_dim(actuals)
-        if name in {"findloc", "minloc", "maxloc"}:
-            # Without DIM the result holds one index per array dimension.
-            # A positional LOGICAL or array in its place is a MASK.
-            position = 2 if name == "findloc" else 1
-            if not may_supply_dim(actuals, position):
-                return True
-            if any(get_keyword(item) == "dim" for item in actuals):
-                return False
-            candidate = actuals[position]
-            mask = _read_operand_type(candidate, argument, scopes)
-            if mask is not None:
-                return mask.category == _Category.LOGICAL or mask.rank > 0
-            return has_array_rank(candidate)
+            return int(not may_supply_dim(actuals))
+        if (
+            name in _LOCATIONS
+            or name in _VALUE_REDUCTIONS
+            or name in _REDUCED_RESULTS
+        ):
+            return _minimum_reduction_rank(name, actuals, scopes, minimum_rank)
+        if name in {"shape", "pack"}:
+            return 1
+        if name == "transpose":
+            return 2
+        if name == "reshape":
+            for value, key in pair_actuals(("source", "shape"), actuals):
+                if key == "shape" and kind_of(value) == "Array_Constructor":
+                    axes = list_constructor_values(value)
+                    if all(
+                        kind_of(axis) == "Int_Literal_Constant" for axis in axes
+                    ):
+                        return len(axes)
+            return 1
+        if name in {"cshift", "eoshift", "spread", "unpack"}:
+            first = {"spread": "source", "unpack": "vector"}.get(name, "array")
+            wanted = "mask" if name == "unpack" else first
+            for value, key in pair_actuals((first, "mask"), actuals):
+                if key == wanted:
+                    return max(1, minimum_rank(value) + (name == "spread"))
+            return 1
         if name == "transfer":
-            return any(
-                dummy == "size" or dummy == "mold" and has_array_rank(value)
-                for value, dummy in pair_actuals(
-                    ("source", "mold", "size"), actuals
+            return int(
+                any(
+                    dummy == "size" or dummy == "mold" and minimum_rank(value)
+                    for value, dummy in pair_actuals(
+                        ("source", "mold", "size"), actuals
+                    )
                 )
             )
-        return name in ELEMENTAL_INTRINSICS and any(
-            has_array_rank(get_actual_value(item)) for item in actuals
-        )
+        if name in ELEMENTAL_INTRINSICS:
+            return max(
+                (minimum_rank(get_actual_value(item)) for item in actuals),
+                default=0,
+            )
+        return 0
 
     value = unwrap_parentheses(operand)
     if kind_of(value) == "Array_Constructor":
@@ -1865,7 +1922,7 @@ def excludes_scalar_object(
             array
             and _read_rank(array.declaration)
             and any(
-                kind_of(index) == "Subscript_Triplet" or has_array_rank(index)
+                kind_of(index) == "Subscript_Triplet" or minimum_rank(index)
                 for index in list_subscripts(value)
             )
         )
@@ -1882,10 +1939,10 @@ def excludes_scalar_object(
     # produce a scalar of derived type.
     if name == "merge":
         return any(
-            has_array_rank(argument)
+            minimum_rank(argument)
             or (
                 dummy in {"tsource", "fsource"}
-                and excludes_scalar_object(argument, scopes, is_array)
+                and excludes_scalar_object(argument, scopes, declared_rank)
             )
             for argument, dummy in pair_actuals(
                 INTRINSICS[name].keywords, list_actual_arguments(value)

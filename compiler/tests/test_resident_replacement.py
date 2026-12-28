@@ -1,5 +1,6 @@
 """Host access before an allocation is discarded or replaced."""
 
+from collections.abc import Callable
 from textwrap import dedent
 from typing import NamedTuple
 
@@ -313,20 +314,30 @@ def write_made(expression):
 MAKE_FROM_MODULE_OBJECT = write_made("obj%c * 2")
 
 
+class AssignmentInput(NamedTuple):
+    """Right operand and setup needed to read the old values."""
+
+    rhs: str
+    routines: str = ""
+    setup: str = ""
+
+
 @pytest.mark.parametrize(
     ("rhs", "routines", "setup"),
     [
-        ("holder(obj%c * 2)", "", ""),
-        ("holder([(1d0,j=1,int(obj%c(1)))])", "", ""),
-        ("holder([(1d0,j=1,getsize())])", GET_SIZE, ""),
-        ("holder([(1d0,j=1,n,int(obj%c(1)))])", "", ""),
-        ("holder(c=obj%c * 2)", "", ""),
-        ("scaled(obj)", SCALE, ""),
-        ("scaled(from=obj)", SCALE, ""),
-        ("obj", "", ""),
-        ("made()", MAKE_FROM_MODULE_OBJECT, ""),
-        ("ptr", LINK_POINTER, "call link()"),
-        ("scaled(ptr)", SCALE_POINTER, "call link()"),
+        AssignmentInput("holder(obj%c * 2)"),
+        AssignmentInput("holder([(1d0,j=1,int(obj%c(1)))])"),
+        AssignmentInput(rhs="holder([(1d0,j=1,getsize())])", routines=GET_SIZE),
+        AssignmentInput("holder([(1d0,j=1,n,int(obj%c(1)))])"),
+        AssignmentInput("holder(c=obj%c * 2)"),
+        AssignmentInput(rhs="scaled(obj)", routines=SCALE),
+        AssignmentInput(rhs="scaled(from=obj)", routines=SCALE),
+        AssignmentInput("obj"),
+        AssignmentInput(rhs="made()", routines=MAKE_FROM_MODULE_OBJECT),
+        AssignmentInput(rhs="ptr", routines=LINK_POINTER, setup="call link()"),
+        AssignmentInput(
+            rhs="scaled(ptr)", routines=SCALE_POINTER, setup="call link()"
+        ),
     ],
 )
 @pytest.mark.parametrize("conditional", [False, True])
@@ -700,13 +711,32 @@ def test_assignment_from_array_overload_leaves_scalar_replacement(
     check_access_before(host, "obj=other", "obj%c", release)
 
 
+class BoundRead(NamedTuple):
+    """The bound that reads a component and how the function uses it."""
+
+    declaration: str
+    inquiry: str
+    argument: str = ""
+
+
 @pytest.mark.parametrize(
     ("declaration", "inquiry", "argument"),
     [
-        ("real(8) :: work(int(obj%c(1)))", "size(work)", ""),
-        ("real(8) :: work(getsize())", "size(work)", ""),
-        ("character(len=int(obj%c(1)),kind=1) :: work", "len(work)", ""),
-        ("real(8) :: x(int(obj%c(1)):*)", "lbound(x,1)", "x"),
+        BoundRead(
+            declaration="real(8) :: work(int(obj%c(1)))", inquiry="size(work)"
+        ),
+        BoundRead(
+            declaration="real(8) :: work(getsize())", inquiry="size(work)"
+        ),
+        BoundRead(
+            declaration="character(len=int(obj%c(1)),kind=1) :: work",
+            inquiry="len(work)",
+        ),
+        BoundRead(
+            declaration="real(8) :: x(int(obj%c(1)):*)",
+            inquiry="lbound(x,1)",
+            argument="x",
+        ),
     ],
 )
 def test_function_reads_module_component_in_bound(
@@ -816,15 +846,37 @@ def test_shadowed_allocation_test_does_not_guarantee_release(tmp_path):
     check_access_before(host, "if(allocated(a))deallocate(a)", "a", take)
 
 
+class ParentAccess(NamedTuple):
+    """The parent component spelling and expected handover."""
+
+    statement: str
+    access: Callable[[str], str]
+    name: str
+
+
 @pytest.mark.parametrize(
     ("statement", "access", "name"),
     [
-        ("ext = extended(ext%holder)", take, "ext%c"),
-        ("ext = extended(ext%holder%c * 2)", take, "ext%holder%c"),
-        ("ext = extended(ext%c * 2)", take, "ext%c"),
-        ("ext = extended(other)", release, "ext%c"),
-        ("ext%holder = other", release, "ext%holder%c"),
-        ("other = ext%holder", observe, "ext%holder%c"),
+        ParentAccess(
+            statement="ext = extended(ext%holder)", access=take, name="ext%c"
+        ),
+        ParentAccess(
+            statement="ext = extended(ext%holder%c * 2)",
+            access=take,
+            name="ext%holder%c",
+        ),
+        ParentAccess(
+            statement="ext = extended(ext%c * 2)", access=take, name="ext%c"
+        ),
+        ParentAccess(
+            statement="ext = extended(other)", access=release, name="ext%c"
+        ),
+        ParentAccess(
+            statement="ext%holder = other", access=release, name="ext%holder%c"
+        ),
+        ParentAccess(
+            statement="other = ext%holder", access=observe, name="ext%holder%c"
+        ),
     ],
 )
 def test_parent_component_access(tmp_path, statement, access, name):
@@ -1039,20 +1091,42 @@ def test_nested_object_uses_declaring_scope(
     check_access_before(host, statement, "out%in%c", access)
 
 
+class AssignmentImport(NamedTuple):
+    """How a module exposes an assignment and what its caller does."""
+
+    use: str
+    visibility: str
+    caller_access: Callable[[str], str] | None
+
+
 @pytest.mark.parametrize(
     ("use", "visibility", "caller_access"),
     [
-        ("", "", release),
-        ("use arithmetic, only: add_to", "", release),
-        ("use arithmetic, only: assignment(=)", "", None),
-        ("use arithmetic", "", None),
-        ("use arithmetic", "private :: assignment(=)", release),
-        (
-            "use arithmetic",
-            dedent("""\
+        AssignmentImport(use="", visibility="", caller_access=release),
+        AssignmentImport(
+            use="use arithmetic, only: add_to",
+            visibility="",
+            caller_access=release,
+        ),
+        AssignmentImport(
+            use="use arithmetic, only: assignment(=)",
+            visibility="",
+            caller_access=None,
+        ),
+        AssignmentImport(
+            use="use arithmetic", visibility="", caller_access=None
+        ),
+        AssignmentImport(
+            use="use arithmetic",
+            visibility="private :: assignment(=)",
+            caller_access=release,
+        ),
+        AssignmentImport(
+            use="use arithmetic",
+            visibility=dedent("""\
             private
             public :: assignment(=)"""),
-            None,
+            caller_access=None,
         ),
     ],
 )
@@ -1086,13 +1160,23 @@ def test_assignment_uses_visible_interfaces(
     check_access_before(host, statement, "obj%c", caller_access)
 
 
+class BindingAccess(NamedTuple):
+    """The default, explicit access and resulting visibility."""
+
+    default: str
+    binding_access: str
+    public: bool
+
+
 @pytest.mark.parametrize(
     ("default", "binding_access", "public"),
     [
-        ("", "", True),
-        ("", ", private", False),
-        ("private", "", False),
-        ("private", ", public", True),
+        BindingAccess(default="", binding_access="", public=True),
+        BindingAccess(default="", binding_access=", private", public=False),
+        BindingAccess(default="private", binding_access="", public=False),
+        BindingAccess(
+            default="private", binding_access=", public", public=True
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -1130,14 +1214,37 @@ def test_assignment_uses_accessible_bindings(
     check_access_before(caller, statement, "obj%c", caller_access)
 
 
+class RenamedObject(NamedTuple):
+    """The imported object, its local spelling and expected access."""
+
+    owner: str
+    array: str
+    statement: str
+    access: Callable[[str], str]
+
+
 @pytest.mark.parametrize(
     ("owner", "array", "statement", "access"),
     [
-        ("obj", "x%c", "x = other", release),
-        ("obj", "x%c", "x = x", take),
-        ("obj", "x%c", "other = x", observe),
-        ("out", "x%in%c", "x = outer_t(x%in)", take),
-        ("out", "x%in%c", "x%in = other", release),
+        RenamedObject(
+            owner="obj", array="x%c", statement="x = other", access=release
+        ),
+        RenamedObject(owner="obj", array="x%c", statement="x = x", access=take),
+        RenamedObject(
+            owner="obj", array="x%c", statement="other = x", access=observe
+        ),
+        RenamedObject(
+            owner="out",
+            array="x%in%c",
+            statement="x = outer_t(x%in)",
+            access=take,
+        ),
+        RenamedObject(
+            owner="out",
+            array="x%in%c",
+            statement="x%in = other",
+            access=release,
+        ),
     ],
 )
 def test_whole_object_uses_imported_name(
@@ -1261,7 +1368,7 @@ def prepare_array_assignment(tmp_path, statement, *, declare_intrinsics=False):
     """Prepare a scalar object with assignment from a vector of objects."""
     extra = dedent(f"""\
         type(holder) :: values(2)
-        integer :: idx(2) = [1, 2]
+        integer :: idx(2) = [1, 2], matrix(2, 1) = 1
         {write_assignment_interface("add_to")}""")
     routine = dedent(f"""\
         {write_add_to("type(holder)", "type(holder), dimension(:)", "r(1)%c")}
@@ -1297,6 +1404,12 @@ def prepare_array_assignment(tmp_path, statement, *, declare_intrinsics=False):
         "values(pack(idx, idx > 0) + 0)",
         "values([integer :: 1, 2])",
         "values(maxloc(idx))",
+        "values(maxloc(reshape(idx, [2, 1]), dim=1))",
+        "values(maxloc(reshape(idx, [2, 1]), 1))",
+        "values(minloc(array=matrix, dim=1))",
+        "values(findloc(matrix, 1, 1))",
+        "values(sum(reshape(idx, [1, 2]), dim=1))",
+        "values(sum(matrix, 1))",
         "values(minloc(idx))",
         "values(findloc(idx, 1))",
         "values(maxloc(idx, idx > 0))",
@@ -1337,6 +1450,8 @@ def test_array_expression_selects_defined_assignment(
         "sum(pack(idx, idx > 0)) - 1",
         "maxloc(idx, dim=1)",
         "maxloc(idx, 1)",
+        "maxloc(reshape(idx, [2]), dim=1)",
+        "sum(reshape(idx, [1,2]), reshape(idx, [1,2]) > 0) - 1",
         "minloc(idx, 1)",
         "findloc(idx, 1, 1)",
     ],
@@ -1372,3 +1487,44 @@ def test_declared_intrinsic_bound_selects_scalar(tmp_path, index):
     )
     caller = host.split("subroutineassign()")[1].split("endsubroutine")[0]
     check_access_before(caller, statement, "obj%c", take)
+
+
+@pytest.mark.parametrize(
+    ("declaration", "rhs"),
+    [
+        ("type(holder) :: ptr", "alias"),
+        ("type(holder) :: ptr", "scaled(alias)"),
+        ("type(holder) :: ptr", "holder(alias%c)"),
+        ("real(8) :: ptr(:)", "holder(alias)"),
+        ("real(8) :: ptr", "holder(alias)"),
+    ],
+)
+@pytest.mark.parametrize("conditional", [False, True])
+def test_separate_pointer_reads_old_values(
+    tmp_path, declaration, rhs, conditional
+):
+    target = "obj" if declaration.startswith("type") else "obj%c"
+    shape = "(:)" if declaration == "real(8) :: ptr" else ""
+    modules = dedent(f"""\
+        module data
+          {write_declarations()}
+          {declaration}
+          pointer :: ptr{shape}
+        contains
+          subroutine link()
+            ptr => {target}
+          end subroutine
+          {SCALE}
+        end module""")
+    guard = "if (n > 3) " if conditional else ""
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            f"{guard}obj = {rhs}",
+            array="obj%c",
+            modules=modules,
+            imports="use data, alias => ptr",
+            before_loop="call link()",
+        )
+    )
+    check_access_before(host, f"obj = {rhs}", "obj%c", take)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 from fparser.two.Fortran2003 import (
     Assignment_Stmt,
@@ -817,14 +817,14 @@ class _ArrayUses:
             value = unwrap_parentheses(get_assignment_value(site.node))
             scopes = self.facts.get_call_model().scopes[self.routine.qualified]
 
-            def is_array(argument: Base) -> bool:
-                """Use declared types, including results of source functions."""
+            def declared_rank(argument: Base) -> int:
+                """Count known axes, including results of source functions."""
                 actual = self._find_operand_type(argument)
-                return actual is not None and actual.rank > 0
+                return actual.rank if actual is not None else 0
 
-            defined = excludes_scalar_object(value, scopes, is_array) or any(
-                matches(item, left) for item in routines
-            )
+            defined = excludes_scalar_object(
+                value, scopes, declared_rank
+            ) or any(matches(item, left) for item in routines)
 
         if not defined:
             # Intrinsic assignment of an enclosing object can still call
@@ -1253,11 +1253,16 @@ class _ArrayUses:
             binding = (
                 self.find_binding(name) if id(name) not in self.others else None
             )
-            if (
-                binding is not None
-                and _is_array_or_pointer(binding)
-                and id(name) not in skipped
+            if binding is None or id(name) in skipped:
+                continue
+
+            # POINTER :: p(:) can supply both the pointer attribute and
+            # the rank missing from the type declaration.
+            if self.checking_reads and _has_storage_attribute(
+                self.facts, binding, "pointer"
             ):
+                self.calls.add(OPAQUE)
+            if _is_array_or_pointer(binding):
                 self.arrays[binding.root] = self.note_name_as_written(
                     binding, name
                 )
@@ -1434,6 +1439,25 @@ def is_askable_pointer(binding: Binding, assigned: Collection[str]) -> bool:
     )
 
 
+def _has_storage_attribute(
+    facts: ExportFacts,
+    binding: Binding,
+    attribute: Literal["pointer", "target"],
+) -> bool:
+    """Check inline and separate attributes on the declaring variable."""
+    owner = getattr(binding, "component_object", binding)
+    if attribute in binding.attributes or attribute in owner.attributes:
+        return True
+    scope = owner.declaring_scope
+    if scope is None:
+        return False
+
+    # A USE rename changes the local spelling only.
+    declared = facts.get_call_model().modules.read_scope(scope.node)
+    names = declared.pointers if attribute == "pointer" else declared.targets
+    return read_resource_owner(owner.root) in names
+
+
 def find_arrays_to_preserve(
     facts: ExportFacts, routine: Routine, uses: ArrayUses
 ) -> set[str]:
@@ -1468,24 +1492,13 @@ def find_arrays_to_preserve(
             lambda: scan_body(owner),
         )
 
-    def is_target(binding: Binding) -> bool:
-        """Include a separate TARGET statement on the owning object."""
-        if "target" in binding.attributes:
-            return True
-        owner = getattr(binding, "component_object", binding)
-        scope = owner.declaring_scope
-        if scope is None:
-            return False
-        declared = facts.get_call_model().modules.read_scope(scope.node)
-
-        # A USE rename changes the local spelling, while the TARGET
-        # statement names the entity in its declaring scope.
-        entity = read_resource_owner(owner.root)
-        return entity in declared.targets
-
     # A TARGET dummy and the module object passed to it can name the
     # same storage even when the function reads only the module name.
-    targets = {root for root in uses.released if is_target(uses.arrays[root])}
+    targets = {
+        root
+        for root in uses.released
+        if _has_storage_attribute(facts, uses.arrays[root], "target")
+    }
     dummy_targets = {root for root in targets if is_dummy_resource(root)}
     needed: set[str] = set()
     seen: set[str] = set()
@@ -1503,7 +1516,7 @@ def find_arrays_to_preserve(
         needed.update(reads.arrays)
         if targets:
             for root, binding in reads.arrays.items():
-                if is_target(binding):
+                if _has_storage_attribute(facts, binding, "target"):
                     needed.update(
                         targets if is_dummy_resource(root) else dummy_targets
                     )
