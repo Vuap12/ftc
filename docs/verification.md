@@ -240,7 +240,7 @@ python scripts/check_elmm.py --base main \
 
 | Exit | Result |
 | --- | --- |
-| `0` | Same Entries, no regression |
+| `0` | Same Entries, no regression. Generated code [can still differ](#generated-files). |
 | `1` | Worse yield |
 | `2` | Changed Entries without regression |
 | `3` | Comparison failed |
@@ -251,6 +251,40 @@ The comparisons pair equal numbers of identical Entry nests in source order with
 If source text is missing for a Routine, they use its line ranges.
 An unresolved removal keeps the Routine’s full sequential loop count in the comparison.
 Otherwise, loops in added Entries appear as costs beside those Entries.
+
+### Generated files
+
+For exits `0`, `1` and `2`, the report counts and lists the generated files that differ.
+A refactoring kept the generated code only if the report shows `0 changed` and `0 only in` for both sides.
+The exit status does not depend on these counts.
+
+```text
+Generated files: 9 compared, 1 changed, 0 only in base main, 0 only in HEAD
+Generated files changed (1):
+  resident/entries/5caa9937d2b7f2f3/shared_entry.cu (tiny::scale, lines 13-15)
+```
+
+- **Compared** — Every `.f90`, `.cu` and `.hpp` file under both `preparation/` folders, including copied inputs
+  with these suffixes. Other files, such as C sources, JSON records and build options, are not compared.
+  Neither is the separately built [runtime library](../compiler/runtime/), except the headers that each
+  `runtime.hpp` contains.
+- **Ignored in texts** — The path of the folder that holds `export/` and `preparation/`, also in expansions of `__FILE__`.
+  Hashes that the compiler writes in names, paths, trace records and the numerical build contract.
+  Graph IDs passed to `fort_scope_graph_enqueue_v1` and `fort_scope_graph_enqueue_members_v1`.
+- **Changed** — Any other difference, including a call that names another Entry than before.
+- **Paths** — Relative to `preparation/`, with the Routine and lines of an Entry that the compiler kept.
+  `old -> new` shows both sides when any of these differ.
+- **Pairing**
+  - Copies of a source pair by the path of that source.
+  - Entries pair by the hash in their path. When it differs, they pair by their Routine and lines
+    if the source that these lines refer to is the same on both sides.
+  - If that source differs, Entries of a Routine pair by equal source text of their Nests or equal code, in source order,
+    and then by their lines.
+    The report can then name the wrong one of several Entries with the same Nests or code,
+    or pair a new Entry with a rewritten one.
+  - Entries that the compiler rejected and modules of Nests without an Entry pair by their hash,
+    or with each other if the text of all their files is equal.
+  - Files without a partner are listed for their own side.
 
 ### Shared runs and cache
 
