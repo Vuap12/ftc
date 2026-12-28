@@ -1,18 +1,18 @@
 program compare_sweeps
+  use iso_fortran_env, only: output_unit
   use m, only: tiled => sweep
   use m_joined, only: joined => sweep
   implicit none
-  integer :: n, tn, cases
+  integer :: n, tn
 
-  cases = 0
   do n = 1, 12
     do tn = -3, n+2
       if (tn == 0) cycle
+      print '("n=",i0," tn=",i0)', n, tn
+      flush(output_unit)
       call compare(n, tn)
-      cases = cases + 1
     end do
   end do
-  print '(i0)', cases
 
 contains
   subroutine compare(n, tn)
@@ -32,6 +32,6 @@ contains
     expected = x
     call tiled(n, tn, expected, u, t)
     call joined(n, tn, x, u, t)
-    if (any(x /= expected)) print '("n=",i0," tn=",i0)', n, tn
+    if (any(x /= expected)) error stop "joined and tiled sweeps differ"
   end subroutine
 end program
