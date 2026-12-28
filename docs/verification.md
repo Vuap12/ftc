@@ -255,7 +255,7 @@ Otherwise, loops in added Entries appear as costs beside those Entries.
 ### Generated files
 
 For exits `0`, `1` and `2`, the report counts and lists the generated files that differ.
-Only `0 changed` with `0 only in` either side shows that a refactoring kept the generated code.
+A refactoring kept the generated code only if the report shows `0 changed` and `0 only in` for both sides.
 The exit status does not depend on these counts.
 
 ```text
@@ -264,14 +264,16 @@ Generated files changed (1):
   resident/entries/5caa9937d2b7f2f3/shared_entry.cu (tiny::scale, lines 13-15)
 ```
 
-- **Compared** — Every `.f90`, `.cu` and `.hpp` file under both `preparation/` folders, including the
-  copied inputs. JSON records and build options are not compared.
-- **Ignored** — The folder that holds `export/` and `preparation/`, also in expansions of `__FILE__`.
-  Hashes that the compiler writes in names, folders, trace records and the numerical build contract.
+- **Compared** — Every `.f90`, `.cu` and `.hpp` file under both `preparation/` folders, including copied inputs
+  with these suffixes. Other files, such as C sources, JSON records and build options, are not compared.
+  Neither is the [runtime library](../compiler/runtime/), which is not part of a preparation.
+- **Ignored in texts** — The path of the folder that holds `export/` and `preparation/`, also in expansions of `__FILE__`.
+  Hashes that the compiler writes in names, paths, trace records and the numerical build contract.
   Graph IDs passed to `fort_scope_graph_enqueue_v1` and `fort_scope_graph_enqueue_members_v1`.
 - **Changed** — Any other difference, including a call that names another Entry than before.
-- **Paths** — Relative to `preparation/`. `old -> new` shows both when the hash in a path or the Entry's lines differ.
-  Files pair by the hash in their path or, when it changed, by equal code and then by the Entry's lines.
+- **Paths** — Relative to `preparation/`. `old -> new` shows both sides when the hash in the path or the Entry's lines differ.
+- **Pairing** — By the hash in the path. When it differs, Entries pair by equal Nests or code in source order,
+  then by their lines. If one of several identical Entries is missing and the others moved, the report can name another copy.
 
 ### Shared runs and cache
 
