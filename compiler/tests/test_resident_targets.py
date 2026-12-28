@@ -1021,9 +1021,17 @@ def test_forwarded_component_uses_host_type(tmp_path, pointer):
     check_syntax(tmp_path, texts)
 
 
+class AssignmentCase(NamedTuple):
+    store: str
+    load: str
+
+
 @pytest.mark.parametrize(
     ("store", "load"),
-    [("obj = x", "y = obj"), ("call obj%store(x)", "call obj%load(y)")],
+    [
+        AssignmentCase("obj = x", "y = obj"),
+        AssignmentCase("call obj%store(x)", "call obj%load(y)"),
+    ],
 )
 def test_assignment_forwards_to_unseen_binding(tmp_path, store, load):
     module = dedent("""\
@@ -1428,6 +1436,38 @@ OVERLOADS = (
         "logical(4) :: flag",
         "logical(8)",
     ),
+    OverloadCase(
+        "parity([(i>1,i=1,3)])", "flag", "logical(8) :: flag", "logical(4)"
+    ),
+    OverloadCase(
+        "parity([(mask(i).and.i==1,i=1,1)])",
+        "flag",
+        "logical(4) :: flag",
+        "logical(8)",
+    ),
+    OverloadCase(
+        "[(i,i=1,3)]",
+        "flag",
+        "integer(8) :: flag(:)",
+        "integer(4),dimension(:)",
+    ),
+    OverloadCase(
+        "[(i8,i8=1,3)]",
+        "flag",
+        "integer(4) :: flag(:)",
+        "integer(8),dimension(:)",
+    ),
+    *(
+        OverloadCase(
+            f"parity({expression})", "flag", "logical(4) :: flag", "logical(8)"
+        )
+        for expression in (
+            "reshape(mask,[1,1])",
+            "pack(mask,.true.)",
+            "spread(source=mask,dim=1,ncopies=1)",
+            "merge(mask,mask,.true.)",
+        )
+    ),
     OverloadCase("[1,2]", "flag", "integer :: flag", "integer,dimension(:)"),
     OverloadCase(
         "int([1,2])", "flag", "integer :: flag", "integer,dimension(:)"
@@ -1587,6 +1627,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         allocatable :: other_buffer
         pointer :: other_ptr
         type(wrapper) :: box,boxes(1)
+        integer(8) :: i8
         complex(8) :: c
         logical(8) :: mask(1)
         integer :: matrix(1,1)

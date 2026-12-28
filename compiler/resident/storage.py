@@ -684,7 +684,7 @@ def _list_typing_scopes(scope: Base) -> list[Base]:
     return found
 
 
-def _find_implicit_types(scope: Base) -> dict[str, str]:
+def find_implicit_types(scope: Base) -> dict[str, str]:
     """
     Find the type that a scope gives names without a type declaration, by
     their first letter.
@@ -759,7 +759,7 @@ def _read_variables(
     # Only a name without a type declaration needs the types of the hosts.
     untyped = separate.keys() - found.keys()
     if untyped:
-        implicit = _find_implicit_types(scope)
+        implicit = find_implicit_types(scope)
         types = {
             name: implicit[name[0]] for name in untyped if name[0] in implicit
         }

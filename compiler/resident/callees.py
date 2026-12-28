@@ -147,6 +147,7 @@ from compiler.resident.source_types import (
     TypeBinding,
     read_source_types,
 )
+from compiler.resident.storage import find_implicit_types
 
 if TYPE_CHECKING:
     from compiler.frontend.call_bindings import OriginalActualType
@@ -351,6 +352,17 @@ _MERGE_SOURCES = tuple(
 
 # TRANSFER uses MOLD for the result type and optionally SIZE for its extent.
 _TRANSFER_KEYWORDS = ("source", "mold", "size")
+
+# Array transformations preserve the type and kind of this argument.
+_TRANSFORM_SOURCES = {
+    "cshift": "array",
+    "eoshift": "array",
+    "pack": "array",
+    "reshape": "source",
+    "spread": "source",
+    "transpose": "matrix",
+    "unpack": "vector",
+}
 
 # Location functions return one index per dimension when DIM is absent.
 _LOCATIONS = frozenset({"findloc", "minloc", "maxloc"})
@@ -2201,6 +2213,23 @@ def _infer_subscript_rank(
     return OperandRank(count, exact)
 
 
+def _list_type_sources(name: str, actuals: Sequence[Base]) -> Iterator[Base]:
+    """List the arguments that determine an intrinsic result's type."""
+    if name == "merge":
+        keywords = INTRINSICS[name].keywords
+        sources = _MERGE_SOURCES
+    elif name == "transfer":
+        keywords = _TRANSFER_KEYWORDS
+        sources = ("mold",)
+    elif name == "dot_product":
+        keywords = sources = ("vector_a", "vector_b")
+    else:
+        keywords = sources = (_TRANSFORM_SOURCES[name],)
+    for value, key in pair_actuals(keywords, actuals):
+        if key in sources:
+            yield value
+
+
 def _find_rank_argument(
     actuals: Sequence[Base], dummies: Sequence[str], wanted: str
 ) -> Base | None:
@@ -2281,22 +2310,12 @@ class OperandRanks(NamedTuple):
         if name in _LOGICAL_ELEMENTALS:
             return _Category.LOGICAL
         if name in {"merge", "transfer", "dot_product"}:
-            if name == "merge":
-                keywords = INTRINSICS[name].keywords
-                sources = _MERGE_SOURCES
-            elif name == "transfer":
-                keywords = _TRANSFER_KEYWORDS
-                sources = ("mold",)
-            else:
-                keywords = ("vector_a", "vector_b")
-                sources = keywords
-            for value, key in pair_actuals(keywords, actuals):
-                if key in sources:
-                    category = self._find_reduction_argument_category(
-                        unwrap_parentheses(value)
-                    )
-                    if category is not None:
-                        return category
+            for value in _list_type_sources(name, actuals):
+                category = self._find_reduction_argument_category(
+                    unwrap_parentheses(value)
+                )
+                if category is not None:
+                    return category
             return None
         if (
             name in _SCALAR_REDUCTIONS
@@ -2565,7 +2584,8 @@ def _read_reference_type(
             component = owner.select_component(declared.dtype, path[place])
             if component is None:
                 return None
-            declared, owner = component
+            declared = component.declaration
+            owner = component.owner
         axes = _read_rank(declared)
         if kind_of(part) == "Part_Ref":
             axes = _read_selected_rank(part, axes, scopes)
@@ -2778,6 +2798,16 @@ def _read_intrinsic_actual(
             )
         return _ActualType(result.rank, _IntrinsicType(base, kind))
 
+    if name in _TRANSFORM_SOURCES or name in {"merge", "transfer"}:
+        rank = OperandRanks(scopes).infer_rank(value)
+        if not rank.exact:
+            return None
+        for item in _list_type_sources(name, list_actual_arguments(value)):
+            actual = _read_actual_type(item, at, scopes)
+            if actual is not None and actual.intrinsic is not None:
+                return actual._replace(rank=rank.minimum)
+        return None
+
     if name not in {"int", "real", "logical"}:
         return None
 
@@ -2879,6 +2909,22 @@ def _read_known_type(
     base = _LITERAL_TYPES.get(kind_of(value).removeprefix("Signed_"))
     if base is None:
         reference = _read_reference_type(value, at, scopes)
+        if (
+            reference is None
+            and kind_of(value) == "Name"
+            and is_implied_do_index(value)
+        ):
+            lookup = scopes.names.look_at(value)
+            name = str(value).lower()
+            kind = None
+            if lookup.find_meaning(name) is None:
+                dtype = find_implicit_types(lookup.innermost).get(name[0])
+                implicit = (
+                    _read_intrinsic_type(dtype, lookup) if dtype else None
+                )
+                if implicit is not None and implicit.base == "integer":
+                    kind = implicit.kind
+            return _ActualType(0, _IntrinsicType("integer", kind))
         if reference is None:
             return None
         return _ActualType(

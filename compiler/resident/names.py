@@ -1288,6 +1288,13 @@ def list_kind_names(selector: Base) -> list[str]:
     ]
 
 
+class Component[Owner](NamedTuple):
+    """A component declaration and the type or scope that gives it meaning."""
+
+    declaration: Declaration
+    owner: Owner
+
+
 @dataclass(eq=False)
 class VisibleNames:
     """Names visible in a unit or routine and any enclosing BLOCKs."""
@@ -1449,7 +1456,7 @@ class VisibleNames:
 
     def _find_component(
         self, module: str | None, type_name: str | None, name: str
-    ) -> tuple[Meaning[DerivedType], Declaration] | None:
+    ) -> Component[Meaning[DerivedType]] | None:
         """
         Find the type that declares the component ``name``.
 
@@ -1461,23 +1468,22 @@ class VisibleNames:
         for owner in self._list_type_chain(module, type_name):
             component = owner.value.find_component(name)
             if component is not None:
-                return owner, component
+                return Component(component, owner)
         return None
 
     def select_component(
         self, type_spec: str, name: str
-    ) -> tuple[Declaration, VisibleNames] | None:
+    ) -> Component[VisibleNames] | None:
         """Read a component and enter the scope that defines its type."""
         found = self._find_component(
             None, read_derived_type_name(type_spec), name
         )
         if found is None:
             return None
-        owner, component = found
-        scope = owner.value.scope
+        scope = found.owner.value.scope
         if scope is None:
             return None
-        return component, self.enter(scope)
+        return Component(found.declaration, self.enter(scope))
 
     def find_visible_module_variable(self, name: str) -> Entity | None:
         """Find a visible module variable, including names brought by BLOCKs."""
@@ -2169,8 +2175,7 @@ class Names(VisibleNames):
             )
             if selected is None:
                 return None
-            owner, component = selected
-            found = Located(owner.module, component)
+            found = Located(selected.owner.module, selected.declaration)
         return found
 
     def has_trivial_finalization(self, declared: Declaration) -> bool:

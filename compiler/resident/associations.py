@@ -961,10 +961,10 @@ class Scopes:
             component = lookup.select_component(type_spec, name)
             if component is None:
                 return False
-            declared, lookup = component
-            if "pointer" in declared.attributes:
+            if "pointer" in component.declaration.attributes:
                 return True
-            type_spec = declared.dtype
+            type_spec = component.declaration.dtype
+            lookup = component.owner
         return False
 
     def may_go_through_pointer(self, path: Sequence[str], at: Base) -> bool:
