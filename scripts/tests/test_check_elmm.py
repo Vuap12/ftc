@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+from itertools import combinations, product, starmap
 from pathlib import Path
 from textwrap import dedent
 from typing import NamedTuple
@@ -972,9 +973,6 @@ class Written(NamedTuple):
     cuda: str
     routine: str = "m::step"
 
-    # Its nests as the source has them, if not as `nests` does.
-    text: str | None = None
-
 
 def write_entries(folder, *entries, files=None, source=None):
     """
@@ -989,7 +987,7 @@ def write_entries(folder, *entries, files=None, source=None):
     for entry in entries:
         directory = f"resident/entries/{entry.digits}0000"
         keys[directory] = EntryKey(entry.routine, ((entry.line, entry.line),))
-        lines[entry.line] = (entry.text or entry.nests).strip()
+        lines[entry.line] = entry.nests.strip()
         texts |= {
             f"{directory}/shared_entry.cu": entry.cuda,
             f"{directory}/runtime.hpp": "#pragma once\n",
@@ -1029,6 +1027,112 @@ def write_same_source(folder, *entries):
     """
     source = f'{FIRST * 30}print *, "{folder}/export/step.f90"\n'
     return write_entries(folder, *entries, source=source)
+
+
+class PairedCase(NamedTuple):
+    """An **Entry** of both sides beside another one."""
+
+    # How the source of the head differs. It is the "same", or both "moved" so
+    # that one takes the lines of the other, or they are "reordered" as well.
+    source: str
+
+    # What differs between the two.
+    apart: frozenset[str]
+
+    # What changed in the **Entry**. The text is that of its nests.
+    change: str
+
+    # Which sides have the other one.
+    other: str
+
+    # Whether the **Entry** comes before the other one in the base.
+    first: bool
+
+    def has_answer(self):
+        """Say whether the files tell which **Entry** is the same."""
+        if self.source == "same":
+            return self.change != "text"
+        if "routine" in self.apart:
+            return True
+        if self.other == "both" or self.change == "nothing":
+            return bool(self.apart)
+        if self.change == "cuda":
+            return "text" in self.apart
+
+        # If only the head has the other one, it can have the old text.
+        return "cuda" in self.apart and (
+            "text" in self.apart or self.other == "base"
+        )
+
+    def write(self, folder, side):
+        """Write the preparation of the base or the head."""
+        digit = {"base": "a", "head": "b"}[side]
+        change = self.change if side == "head" else "nothing"
+        source = self.source if side == "head" else "same"
+        lines = [10, 20] if source == "same" else [20, 30]
+        if self.first == (source == "reordered"):
+            lines.reverse()
+
+        text = THIRD if change == "text" else FIRST
+        other_text = SECOND if "text" in self.apart else FIRST
+        entry = Written(
+            digit * 11 + "1",
+            lines[0],
+            FIRST,
+            "x = 3;\n" if change == "cuda" else ONE,
+        )
+        other = Written(
+            digit * 11 + "2",
+            lines[1],
+            FIRST,
+            TWO if "cuda" in self.apart else ONE,
+            routine="m::other" if "routine" in self.apart else "m::step",
+        )
+        texts = {lines[0]: text, lines[1]: other_text}
+        return write_entries(
+            folder / side,
+            entry,
+            *([other] if self.other in ("both", side) else []),
+            source="".join(texts.get(line, "\n") for line in range(1, 31)),
+        )
+
+
+PAIRED_CASES = [
+    case
+    for case in starmap(
+        PairedCase,
+        product(
+            ("same", "moved", "reordered"),
+            [
+                frozenset(properties)
+                for count in range(4)
+                for properties in combinations(
+                    ("routine", "text", "cuda"), count
+                )
+            ],
+            ("nothing", "cuda", "text"),
+            ("both", "base", "head"),
+            (False, True),
+        ),
+    )
+    if case.has_answer()
+]
+
+
+@pytest.mark.parametrize("case", PAIRED_CASES)
+def test_entry_pairs_with_itself_beside_other(tmp_path, capsys, case):
+    compare_files(case.write(tmp_path, "base"), case.write(tmp_path, "head"))
+
+    out = capsys.readouterr().out
+    changed = int(case.change == "cuda")
+    alone = {side: 3 if case.other == side else 0 for side in ("base", "head")}
+    assert (
+        f"{6 if case.other == 'both' else 3} compared, {changed} changed, "
+        f"{alone['base']} only in base, {alone['head']} only in head" in out
+    )
+    assert out.count("aaaaaaaaaaa1") == out.count("bbbbbbbbbbb1") == changed
+    assert out.count("aaaaaaaaaaa2") == alone["base"]
+    assert out.count("bbbbbbbbbbb2") == alone["head"]
 
 
 def test_change_with_other_folder_hashes_names_right_entry(tmp_path, capsys):
@@ -1172,25 +1276,6 @@ def test_missing_copy_of_repeated_nests_is_listed(
     assert out.count(kept) == len(changed)
 
 
-@CHANGES
-def test_missing_copy_is_that_of_other_routine(
-    tmp_path, capsys, nests, cuda, changed
-):
-    base = write_entries(
-        tmp_path / "base",
-        Written("aaaaaaaaaaa1", 1, FIRST, ONE, routine="m::inner"),
-        Written("aaaaaaaaaaa2", 2, FIRST, ONE),
-    )
-    head = write_entries(
-        tmp_path / "head", Written("bbbbbbbbbbb2", 9, nests, cuda)
-    )
-
-    compare_files(base, head)
-    out = capsys.readouterr().out
-    assert f"3 compared, {len(changed)} changed, 3 only in base" in out
-    assert out.count("aaaaaaaaaaa1") == 3
-
-
 def test_entry_of_other_routine_is_not_paired(tmp_path, capsys):
     base = write_entries(
         tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
@@ -1227,50 +1312,6 @@ def test_repeated_nests_outside_entries_pair_in_order(tmp_path, capsys):
         "Generated files only in head (1):\n"
         "  resident/extracted/fort_inline_bbbbbbbbbbb2.f90\n"
     )
-
-
-def test_moved_entries_of_same_nests_pair_by_their_code(tmp_path, capsys):
-    # A helper that differs gives the same nests other code.
-    base = write_entries(
-        tmp_path / "base",
-        Written("aaaaaaaaaaa1", 1, FIRST, ONE),
-        Written("aaaaaaaaaaa2", 2, FIRST, TWO),
-    )
-    head = write_entries(
-        tmp_path / "head",
-        Written("bbbbbbbbbbb2", 3, FIRST, TWO),
-        Written("bbbbbbbbbbb1", 4, FIRST, ONE),
-    )
-
-    compare_files(base, head)
-    assert "6 compared, 0 changed, 0 only in base" in capsys.readouterr().out
-
-
-@CHANGES
-@pytest.mark.parametrize(
-    ("first", "second"), [("base", "head"), ("head", "base")]
-)
-def test_entry_of_same_source_pairs_beside_new_copy(
-    tmp_path, capsys, nests, cuda, changed, first, second
-):
-    # Only the second side also has an **Entry** for the copy at line 20.
-    sides = {
-        first: write_same_source(
-            tmp_path / first,
-            Written("aaaaaaaaaaa1", 10, FIRST, ONE),
-        ),
-        second: write_same_source(
-            tmp_path / second,
-            Written("bbbbbbbbbbb1", 10, nests, cuda),
-            Written("bbbbbbbbbbb2", 20, FIRST, ONE),
-        ),
-    }
-
-    compare_files(sides["base"], sides["head"])
-    out = capsys.readouterr().out
-    assert f"3 compared, {len(changed)} changed, " in out
-    assert f"3 only in {second}" in out
-    assert out.count("bbbbbbbbbbb2") == out.count("lines 20-20") == 3
 
 
 def test_lost_entry_is_not_paired_with_new_copy_in_same_source(
@@ -1313,46 +1354,6 @@ def test_entries_that_take_lines_of_others_pair_by_their_nests(
     out = capsys.readouterr().out
     assert "6 compared, 0 changed, 3 only in base, 0 only in head" in out
     assert out.count("aaaaaaaaaaa1") == 3
-
-
-def test_moved_entries_of_same_code_pair_by_their_nests(tmp_path, capsys):
-    # The base has the same code for the second and third of three **Nests**.
-    # The head also has an **Entry** for the first, with that code too.
-    # The code of the second changed.
-    base = write_entries(
-        tmp_path / "base",
-        Written("aaaaaaaaaaa2", 20, FIRST, ONE, text=SECOND),
-        Written("aaaaaaaaaaa3", 30, FIRST, ONE, text=THIRD),
-    )
-    head = write_entries(
-        tmp_path / "head",
-        Written("bbbbbbbbbbb1", 11, FIRST, ONE),
-        Written("bbbbbbbbbbb2", 21, FIRST, TWO, text=SECOND),
-        Written("bbbbbbbbbbb3", 31, FIRST, ONE, text=THIRD),
-    )
-
-    compare_files(base, head)
-    out = capsys.readouterr().out
-    assert "6 compared, 1 changed, 0 only in base, 3 only in head" in out
-    assert "(m::step, lines 20-20) -> " in out
-    assert out.count("bbbbbbbbbbb1") == 3
-
-
-def test_moved_entry_with_edited_nests_pairs_by_its_code(tmp_path, capsys):
-    # A new **Entry** takes its lines.
-    base = write_entries(
-        tmp_path / "base", Written("aaaaaaaaaaa1", 1, FIRST, ONE)
-    )
-    head = write_entries(
-        tmp_path / "head",
-        Written("bbbbbbbbbbb2", 1, SECOND, TWO),
-        Written("bbbbbbbbbbb1", 2, FIRST, ONE, text=f"{FIRST.strip()} ! x"),
-    )
-
-    compare_files(base, head)
-    out = capsys.readouterr().out
-    assert "3 compared, 0 changed, 0 only in base, 3 only in head" in out
-    assert out.count("bbbbbbbbbbb2") == 3
 
 
 def test_entry_with_other_nests_in_source_pairs_by_lines(tmp_path, capsys):
