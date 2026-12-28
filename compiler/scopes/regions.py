@@ -1425,6 +1425,10 @@ def _collect_effects(
     Raises an error where an entry cannot take all of it.
     """
     helpers = collect_helper_closure(analysis, routine, loops)
+    for helper in helpers.values():
+        if helper.execution is not None:
+            _check_assumed_rank(analysis, helper, (helper.execution,))
+
     bodies = [(routine, loop) for loop in loops] + [
         (helper, helper.execution) for helper in helpers.values()
     ]
@@ -2112,6 +2116,8 @@ def _declare_interface(
     """
     parameters: list[DummyArgument] = []
     declarations = list(interface.constants.declarations)
+    if routine.scope.requires_external:
+        declarations.insert(0, "implicit none (external)")
     evaluated = dict(interface.constants.evaluated)
     for binding in sorted(
         interface.captures.values(), key=lambda item: item.root

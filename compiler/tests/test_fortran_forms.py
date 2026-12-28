@@ -19,6 +19,7 @@ from compiler.tests.frontend_support import write_module
 from compiler.tests.resident_application_support import (
     list_prepared_fortran,
     prepare_sources,
+    read_entry_source,
     require_fortran,
 )
 
@@ -124,6 +125,8 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
     assert rejected["reason"].endswith(array)
     assert f"select rank ({selector})" in texts["m.f90"].lower()
     assert "implicit none (type, external)" in texts["m.f90"].lower()
+    entry = read_entry_source(prepared["entries"][0])
+    assert "implicit none (external)" in entry.lower()
 
     subprocess.run(
         [
@@ -142,6 +145,12 @@ def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
     [
         "real :: x(..)",
         "real, dimension(..) :: x",
+        dedent("""\
+            target x
+            real :: x(..)"""),
+        dedent("""\
+            real :: x(..)
+            target x"""),
         dedent("""\
             real :: x
             dimension x(..)"""),

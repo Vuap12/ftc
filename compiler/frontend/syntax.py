@@ -1409,6 +1409,14 @@ def list_cray_pointees(statement: Base) -> list[str]:
     ]
 
 
+def requires_explicit_external(spec: Base | None) -> bool:
+    """Tell whether this specification part requires explicit EXTERNAL."""
+    return any(
+        isinstance(item, Implicit_Stmt) and "EXTERNAL" in item.items[0]
+        for item in list_children(find_part(spec, "Implicit_Part"))
+    )
+
+
 def read_implicit_types(statement: Base) -> dict[str, str] | None:
     """
     Read the type that an IMPLICIT statement gives each lower-case letter.
@@ -1775,15 +1783,28 @@ def get_array_specs(statement: Base) -> dict[str, Base | None]:
     return specs
 
 
-def read_assumed_rank_specs(spec: Base | None) -> dict[str, Base]:
-    """Read assumed-rank specs from DIMENSION or TARGET statements."""
-    return {
-        name: shape
-        for statement in list_children(spec)
-        if kind_of(statement) in {"Dimension_Stmt", "Target_Stmt"}
-        for name, shape in get_array_specs(statement).items()
-        if isinstance(shape, Assumed_Rank_Spec)
-    }
+@dataclass
+class ArrayStatements:
+    """The names and assumed ranks given by DIMENSION and TARGET statements."""
+
+    names_by_kind: dict[str, set[str]] = field(default_factory=dict)
+    assumed_rank: dict[str, Base] = field(default_factory=dict)
+
+
+def read_array_statements(spec: Base | None) -> ArrayStatements:
+    """Collect array specifications given separately from the type."""
+    arrays = ArrayStatements()
+    for statement in list_children(spec):
+        kind = kind_of(statement)
+        if kind in {"Dimension_Stmt", "Target_Stmt"}:
+            specs = get_array_specs(statement)
+            arrays.names_by_kind.setdefault(kind, set()).update(specs)
+            arrays.assumed_rank.update(
+                (name, shape)
+                for name, shape in specs.items()
+                if isinstance(shape, Assumed_Rank_Spec)
+            )
+    return arrays
 
 
 def _inherit_declarations(header: Base) -> Iterator[Base]:

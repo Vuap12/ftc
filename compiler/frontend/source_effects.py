@@ -56,7 +56,6 @@ from compiler.frontend.syntax import (
     find_kind_selector,
     find_part,
     find_result_type_spec,
-    get_array_specs,
     get_intrinsic_type_spec,
     get_module_name,
     get_result_name,
@@ -65,7 +64,7 @@ from compiler.frontend.syntax import (
     list_children,
     list_dummy_argument_names,
     list_written_in,
-    read_assumed_rank_specs,
+    read_array_statements,
     read_entity_name,
     require_header,
     require_part,
@@ -275,10 +274,10 @@ def _can_resolve_call(origins: Origins) -> bool:
 
 def _names_no_variable(scope: Scope, name: str) -> bool:
     """
-    Tell whether a scope gives a name a meaning that is no variable.
+    Stop lookup where a name cannot resolve to a fixed-rank variable.
 
-    Such a meaning is an alias that is not followed, or a routine of an
-    intrinsic module.
+    The name may denote an assumed-rank dummy, an alias that is not
+    followed or a routine of an intrinsic module.
     """
     return (
         name in scope.hidden
@@ -765,8 +764,8 @@ class SourceEffects:
         scope.kinds = KindScope(
             spec, scope.parent.kinds if scope.parent else None
         )
-        separate = read_assumed_rank_specs(spec)
-        scope.assumed_rank = set(separate)
+        arrays = read_array_statements(spec)
+        scope.assumed_rank = set(arrays.assumed_rank)
         issues: list[str] = []
         for node in list_children(spec):
             name = kind_of(node)
@@ -784,12 +783,9 @@ class SourceEffects:
                 scope.externals.update(
                     str(item).lower() for item in list_children(node.items[-1])
                 )
-            elif name in {"Dimension_Stmt", "Target_Stmt"}:
-                if get_array_specs(node).keys() - separate.keys():
-                    issues.append(f"specification effect unavailable: {name}")
             elif name == "Type_Declaration_Stmt":
                 self._declare(scope, node, arguments, qualified)
-            elif name not in {
+            elif name not in arrays.names_by_kind and name not in {
                 "Access_Stmt",
                 "Contiguous_Stmt",
                 "Implicit_Part",
@@ -797,6 +793,11 @@ class SourceEffects:
                 "Derived_Type_Def",
             }:
                 issues.append(f"specification effect unavailable: {name}")
+
+        # A TARGET statement can precede the assumed-rank declaration.
+        for kind, names in arrays.names_by_kind.items():
+            if not scope.assumed_rank.issuperset(names):
+                issues.append(f"specification effect unavailable: {kind}")
 
         for name in collect_contiguous_names(spec):
             if name in scope.bindings:

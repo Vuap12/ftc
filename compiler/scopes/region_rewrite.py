@@ -553,6 +553,8 @@ class Rewriter:
         line = get_first_line(statement) or 1
         written = WrittenLines()
         written.add(str(header), FileLine(path, line))
+        if helper.scope.requires_external:
+            written.add("implicit none (external)", FileLine(path, line))
         for declaration in list_children(
             find_part(helper.scope.node, "Specification_Part")
         ):

@@ -433,8 +433,8 @@ class _Scope(NamedTuple):
     # name that ``variables`` tells nothing of.
     type_specs: dict[str, str]
 
-    # The names that a statement other than a type declaration or a DIMENSION
-    # statement gives an attribute, a value or storage (see
+    # The names that a statement other than a type declaration, DIMENSION or
+    # CONTIGUOUS gives an attribute, a value or storage (see
     # ``resolver.ScopeNames``).
     attributed: frozenset[str]
 

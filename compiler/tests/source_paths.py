@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
 SOURCES = Path(__file__).resolve().parent / "sources"
 
 LANGUAGE = SOURCES / "language"

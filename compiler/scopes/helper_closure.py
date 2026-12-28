@@ -320,6 +320,10 @@ def resolve_helper_actuals(
         ) from error
 
     for name in helper.arguments:
+        if name in helper.scope.assumed_rank:
+            raise CompilationError(
+                f"assumed-rank dummy requires host execution: {helper.qualified}::{name}"
+            )
         if name in actuals:
             continue
         binding = helper.scope.bindings.get(name)

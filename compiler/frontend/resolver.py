@@ -120,7 +120,7 @@ _NO_VARIABLES = frozenset(
     }
 )
 
-# The statements that give names more than a type and a shape.
+# Statements that give names more than a type, shape and contiguity.
 _ATTRIBUTING = frozenset(
     {
         "Data_Stmt",

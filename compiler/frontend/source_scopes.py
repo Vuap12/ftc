@@ -2,7 +2,7 @@
 The scopes of the analysed sources: what their names are declared as, and what a
 name means in a scope.
 
-A scope is a module, a routine, or a BLOCK or ASSOCIATE construct.
+A scope is a module, a routine or a BLOCK, ASSOCIATE or SELECT RANK construct.
 Which scope gives a name its meaning is what ``resolver.Resolver`` says.
 """
 
@@ -24,8 +24,10 @@ from compiler.frontend.resolver import (
 from compiler.frontend.syntax import (
     find_dimension,
     find_entity_shape,
+    find_part,
     kind_of,
     list_children,
+    requires_explicit_external,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 
@@ -197,7 +199,7 @@ class Scope:
     intrinsic_routines: dict[str, str] = field(default_factory=lambda: {})
     intrinsic_wildcards: set[str] = field(default_factory=lambda: set())
 
-    # The routine, BLOCK or ASSOCIATE a scope is, as ``module::routine...``; a
+    # The routine or construct a scope is, as ``module::routine...``; a
     # module's scope has none.
     qualified: str = field(init=False, repr=False, compare=False)
 
@@ -206,6 +208,13 @@ class Scope:
     component_types: dict[str, ComponentSchema] = field(
         default_factory=lambda: {}, repr=False, compare=False
     )
+
+    @cached_property
+    def requires_external(self) -> bool:
+        """Tell whether this scope or a host requires explicit EXTERNAL."""
+        return requires_explicit_external(
+            find_part(self.node, "Specification_Part")
+        ) or (self.parent is not None and self.parent.requires_external)
 
     def has_assumed_rank(self) -> bool:
         """Tell whether this scope or a host names assumed-rank data."""

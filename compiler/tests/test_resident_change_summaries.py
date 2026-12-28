@@ -4739,3 +4739,20 @@ def test_contiguous_statement_preserves_intent_in_across_calls():
     summary = summarize_changes([source])["m::step"]
     assert summary.is_known()
     assert not summary.variables
+
+
+def test_contiguous_statement_in_block_has_no_writes():
+    source = dedent("""\
+        module m
+        contains
+          subroutine step()
+            block
+              real, pointer :: p(:)
+              contiguous :: p
+            end block
+          end subroutine
+        end module
+        """)
+    summary = summarize_changes([source])["m::step"]
+    assert summary.is_known()
+    assert not summary.variables

@@ -198,6 +198,7 @@ _KNOWN_STATEMENTS = frozenset(
         "Type_Guard_Stmt",
         "Where_Construct_Stmt",
         # The specifications of a BLOCK construct, whose variables are its own.
+        "Contiguous_Stmt",
         "Type_Declaration_Stmt",
         "Use_Stmt",
     }

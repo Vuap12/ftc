@@ -90,6 +90,7 @@ def test_embedded_helper_keeps_contiguous_statement(tmp_path):
         implicit none
         contains
         pure real function get_value(x, i)
+          implicit none (external)
           real, intent(in) :: x(:)
           contiguous :: x
           integer, intent(in) :: i
@@ -107,4 +108,31 @@ def test_embedded_helper_keeps_contiguous_statement(tmp_path):
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     (entry,) = prepared["entries"]
-    assert "CONTIGUOUS :: x" in read_entry_source(entry)
+    written = read_entry_source(entry)
+    assert "CONTIGUOUS :: x" in written
+    assert "implicit none (external)" in written.lower()
+
+
+def test_assumed_rank_helper_keeps_calling_nest_on_host(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        pure integer function length_of(x)
+          real, intent(in) :: x(..)
+          length_of = size(x)
+        end function
+        subroutine fill(a, b)
+          real, intent(in) :: a(:)
+          real, intent(out) :: b(:)
+          integer :: i
+          do i = 1, 10
+            b(i) = length_of(a)
+          end do
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert not prepared["entries"]
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]

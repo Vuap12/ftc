@@ -44,8 +44,8 @@ selected ones call get the same rewrite of every construct, in a loop or not
 In the body of an inner ASSOCIATE construct, its associate names hide the
 outer ones of the same name: such a name there stands for the inner
 construct's variable and stays. A construct stays as it is where another
-scope inside it hides one of its associate names: a SELECT TYPE or BLOCK
-construct, or an index of a DO CONCURRENT, a FORALL or an implied DO in an
+scope inside it hides one of its associate names: a SELECT TYPE, SELECT RANK or
+BLOCK construct, or an index of a DO CONCURRENT, FORALL or implied DO in an
 array constructor. It stays too where an inner scope hides a name that a
 selector reads, and uses that selector's associate name.
 
@@ -535,8 +535,8 @@ class _InnerScope(NamedTuple):
     # The names it gives, in lower case.
     names: set[str]
 
-    # Where they hide the outer ones: the body of an ASSOCIATE or SELECT TYPE
-    # construct, else all of ``node``.
+    # Where they hide the outer ones: the body of a construct that gives
+    # associate names, else all of ``node``.
     region: Sequence[Base]
 
 
@@ -547,7 +547,7 @@ def _list_inner_scopes(
     List the scopes inside a construct's body that give names anew.
 
     They are:
-    - the ASSOCIATE and SELECT TYPE constructs, which give associate names;
+    - ASSOCIATE, SELECT TYPE and SELECT RANK, which give associate names;
     - the BLOCK constructs, which declare names of their own or bring them by
       USE statements;
     - each DO CONCURRENT, FORALL and implied DO of an array constructor, whose
@@ -686,8 +686,8 @@ class Scopes:
     """
     The scopes that the names in a routine's statements come from.
 
-    From the statement outward, they are the ASSOCIATE, SELECT TYPE and BLOCK
-    constructs around it, then the routine that holds it, its hosts and the
+    From the statement outward, they are the ASSOCIATE, SELECT TYPE, SELECT
+    RANK and BLOCK constructs around it, then its routine, its hosts and the
     modules that these use. The innermost scope that names a name decides
     what it is (see ``Names.find_named``).
     """
@@ -1039,7 +1039,7 @@ class Scopes:
         return _Start(found, components)
 
     def is_associate_name(self, name: str, at: Base) -> bool:
-        """Does ASSOCIATE or SELECT TYPE give ``name`` its meaning here?"""
+        """Does an enclosing construct give ``name`` its meaning here?"""
         return isinstance(self._find_construct_naming(name, at), _Associated)
 
     def find(self, name: str, at: Base) -> _Associated | Named | None:
@@ -1084,7 +1084,8 @@ class Scopes:
         Find the declaration of a whole variable at a statement.
 
         Follow an associate name in the scope of its selector. An element,
-        expression or SELECT TYPE needs its own type or rank analysis.
+        expression, SELECT TYPE or SELECT RANK needs its own type or rank
+        analysis.
         Never fall through to a hidden declaration in those cases.
         """
         while isinstance(
@@ -1206,8 +1207,8 @@ class Scopes:
 
     def _find_around(self, name: str, at: Base) -> _Associated | Named | None:
         """
-        Find what the innermost ASSOCIATE, SELECT TYPE or BLOCK construct
-        around ``at`` that names ``name`` makes it, as ``find`` finds it.
+        Find the meaning of the name in the innermost enclosing construct
+        that gives it a meaning.
 
         Returns None where none of them names the name.
         """
@@ -1223,9 +1224,8 @@ class Scopes:
         self, name: str, at: Base
     ) -> _Associated | Base | None:
         """
-        Find the innermost ASSOCIATE, SELECT TYPE or BLOCK construct around
-        ``at`` that names ``name``: the associate name it gives, or the BLOCK
-        construct.
+        Find the innermost construct around ``at`` that names ``name``.
+        Return the associate name it gives or the BLOCK construct.
 
         Returns None where none of them names the name.
         """
@@ -1496,7 +1496,7 @@ def _read_body_span(construct: Base) -> tuple[int, int]:
 def _list_body(construct: Base) -> list[Base]:
     """
     List the statements, constructs and comments of a construct's body: those
-    between its ASSOCIATE or SELECT TYPE statement and its END statement.
+    between its ASSOCIATE, SELECT TYPE or SELECT RANK and its END statement.
     """
     return construct.content[
         find_index_of(construct.content, get_association_header(construct))

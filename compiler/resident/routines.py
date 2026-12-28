@@ -41,7 +41,7 @@ from compiler.frontend.syntax import (
     list_dummy_argument_names,
     list_written_in,
     parse_fortran,
-    read_assumed_rank_specs,
+    read_array_statements,
     require_part,
     walk_ancestors,
     walk_nodes,
@@ -1063,30 +1063,30 @@ def read_declarations(node: Base) -> dict[str, Declaration]:
     """
     spec = find_part(node, "Specification_Part")
     contiguous = collect_contiguous_names(spec)
-    assumed_rank = read_assumed_rank_specs(spec)
+    assumed_rank = read_array_statements(spec).assumed_rank
     found: dict[str, Declaration] = {}
     for declaration in (
         *list_type_declarations(node),
         *_list_component_definitions(node),
     ):
         dimension = declaration.dimension
-        stripped = ", ".join(declaration.attributes).lower()
-        if dimension is not None:
-            stripped = stripped.replace(str(dimension).lower(), "", 1)
+        common = [
+            attr.lower()
+            for attr in declaration.attributes
+            if attr != str(dimension)
+        ]
 
         for entity in declaration.entities:
             name = read_entity_name(entity)
             bounds = assumed_rank.get(name) or find_entity_shape(
                 entity, dimension
             )
-            attributes = stripped
+            attributes = common.copy()
             if name in contiguous:
-                attributes = (
-                    f"{attributes}, contiguous" if attributes else "contiguous"
-                )
+                attributes.append("contiguous")
             found[name] = Declaration(
                 declaration.dtype,
-                attributes,
+                ", ".join(attributes),
                 None if bounds is None else normalize(bounds),
                 find_entity_initializer(entity) is not None,
             )

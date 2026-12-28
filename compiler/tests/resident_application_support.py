@@ -23,7 +23,7 @@ from compiler.resident.project import (
     prepare,
 )
 from compiler.tests.native_support import detect_compute_capability
-from compiler.tests.source_paths import resolve_source
+from compiler.tests.source_paths import RUNTIME, resolve_source
 
 BOX = Path(__file__).resolve().parent / "apps/box"
 UNITS = (
@@ -59,9 +59,6 @@ BOX_SELECTION = Selection(
     ),
     minimum_nests=16,
 )
-
-
-RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
 
 
 def list_prepared_fortran(prepared: PreparedProject) -> list[Path]:
