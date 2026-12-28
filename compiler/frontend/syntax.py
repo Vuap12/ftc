@@ -374,8 +374,13 @@ class Implicit_Stmt(StmtBase):
             return None
         return (tuple(specs),)
 
+    def get_specifiers(self) -> tuple[str, ...]:
+        """Read the specifiers in source order, in upper case."""
+        (specifiers,) = self.items
+        return specifiers
+
     def tostr(self) -> str:
-        return f"IMPLICIT NONE ({', '.join(self.items[0])})"
+        return f"IMPLICIT NONE ({', '.join(self.get_specifiers())})"
 
 
 class Contiguous_Stmt(StmtBase):
@@ -1489,7 +1494,7 @@ def list_implicit_statements(spec: Base | None) -> Iterator[Base]:
 def requires_explicit_external(spec: Base | None) -> bool:
     """Tell whether this specification part requires explicit EXTERNAL."""
     return any(
-        isinstance(item, Implicit_Stmt) and "EXTERNAL" in item.items[0]
+        isinstance(item, Implicit_Stmt) and "EXTERNAL" in item.get_specifiers()
         for item in list_implicit_statements(spec)
     )
 
@@ -1502,9 +1507,10 @@ def read_implicit_types(statement: Base) -> dict[str, str] | None:
     ``implicit real (a-b), integer (i)``. None when implicit typing is
     forbidden, an empty mapping when only EXTERNAL is required.
     """
-    specs = statement.items[0]
     if isinstance(statement, Implicit_Stmt):
-        return {} if specs == ("EXTERNAL",) else None
+        return {} if statement.get_specifiers() == ("EXTERNAL",) else None
+
+    (specs,) = statement.items
     if isinstance(specs, str):
         return None
 

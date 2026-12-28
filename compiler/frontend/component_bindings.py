@@ -62,6 +62,7 @@ __all__ = [
     "find_member",
     "find_references",
     "find_source_scope",
+    "is_assumed_rank_name",
     "holds_unlisted_array",
     "list_array_components",
     "register_associates",
@@ -1113,6 +1114,14 @@ def find_source_scope(
     """
     registered = analysis._source_scopes.get(id(node))
     return registered if registered is not None else default
+
+
+def is_assumed_rank_name(
+    analysis: SourceEffects, scope: Scope, name: Base
+) -> bool:
+    """Tell whether a reference names assumed-rank data in its own scope."""
+    local = find_source_scope(analysis, name, scope)
+    return analysis.assumed_rank.resolve(local, str(name).lower()) is True
 
 
 class _ConstructScopes:

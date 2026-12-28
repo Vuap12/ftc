@@ -580,3 +580,30 @@ def test_inner_alias_hides_assumed_rank_dummy(
     routine = analysis.routines["example::fill"]
     assert routine.execution is not None
     check_assumed_rank(analysis, routine, (routine.execution,))
+
+
+def test_rank_associate_recovers_values_written_by_entry(tmp_path):
+    prepared, _ = prepare_sources(
+        tmp_path,
+        (ASSUMED_RANK / "forward.f90",),
+        ("forwarding::update", "forwarding::triple"),
+    )
+    assert prepared["selection"]["entries"] == 1
+    (rejected,) = prepared["selection"]["rejected"]
+    assert rejected["publish"]
+
+
+@pytest.mark.cuda
+def test_forwarded_rank_associate_sees_device_values(
+    tmp_path, resident_builder
+):
+    device, native = build_and_run(
+        tmp_path,
+        resident_builder,
+        ASSUMED_RANK / "forward.f90",
+        ASSUMED_RANK / "caller.f90",
+        "forwarding::update",
+        "forwarding::triple",
+    )
+    assert device.output == native.output
+    assert count_launches(device.trace) == 1

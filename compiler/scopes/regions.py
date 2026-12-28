@@ -28,6 +28,7 @@ from compiler.frontend.component_bindings import (
     find_component_access,
     find_references,
     find_source_scope,
+    is_assumed_rank_name,
 )
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
@@ -839,8 +840,7 @@ def check_assumed_rank(
             if id(name) in non_variable_ids:
                 continue
 
-            local = find_source_scope(analysis, name, scope)
-            if analysis.assumed_rank.resolve(local, str(name).lower()):
+            if is_assumed_rank_name(analysis, scope, name):
                 raise CompilationError(
                     f"assumed-rank data requires host execution: {name}"
                 )

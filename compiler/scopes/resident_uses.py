@@ -36,6 +36,7 @@ from compiler.frontend.component_bindings import (
     find_member,
     find_source_scope,
     holds_unlisted_array,
+    is_assumed_rank_name,
     list_array_components,
 )
 from compiler.frontend.resolver import Unknown
@@ -323,6 +324,9 @@ class ArrayUses(NamedTuple):
     # ``is_askable_pointer``).
     pointers: set[str]
 
+    # Whether the host touches data for which it has no fixed-rank Binding.
+    assumed_rank: bool = False
+
 
 class _ArrayUses:
     """
@@ -338,6 +342,7 @@ class _ArrayUses:
         self.written: set[str] = set()
         self.released: set[str] = set()
         self.changed: set[int] = set()
+        self.assumed_rank = False
 
         # The names that are whole arrays handed to a routine, by identity.
         self.passed: set[int] = set()
@@ -1019,7 +1024,22 @@ class _ArrayUses:
         ``inquired`` is as in ``note_components_in``.
         """
         skipped = {*inquired, *self.moved}
+        scope = find_source_scope(self.analysis, node, self.routine.scope)
+
+        # SELECT RANK itself only inspects the descriptor.
+        has_assumed_rank = (
+            kind_of(node) != "Select_Rank_Stmt" and scope.has_assumed_rank()
+        )
         for name in walk(node, Name):
+            if (
+                has_assumed_rank
+                and id(name) not in self.others
+                and id(name) not in skipped
+                and is_assumed_rank_name(self.analysis, scope, name)
+            ):
+                self.assumed_rank = True
+                continue
+
             binding = (
                 self.find_binding(name) if id(name) not in self.others else None
             )
@@ -1089,6 +1109,7 @@ class _ArrayUses:
         )
         return ArrayUses(
             arrays=self.arrays,
+            assumed_rank=self.assumed_rank,
             calls=self.calls | ({OPAQUE} if unknown else set()),
             elsewhere=self.elsewhere,
             written=self.written & named,

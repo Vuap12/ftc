@@ -585,8 +585,12 @@ class _RoutineScan:
             record["reentrant"] for record in records
         ):
             found["reentrant"] = True
+        # A rank associate can return from a fixed-rank Entry.
+        # Publish before host access here, where the array cannot be
+        # requested by rank, even if the caller took it before the call.
         if (
-            OPAQUE in uses.calls
+            uses.assumed_rank
+            or OPAQUE in uses.calls
             or through.changed
             or any(record["opaque"] for record in records)
         ):
