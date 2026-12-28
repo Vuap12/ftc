@@ -112,7 +112,9 @@ and invalidate the corresponding device values.
 and then read its result. An object can finalize only when its type, its parent or a
 nonpointer component has a `FINAL` binding. An unrelated INTEGER assignment needs no handover.
 
-- **Deallocation.** Release precedes deallocation. `MOVE_ALLOC(from,to)` retires the old target
+- **Deallocation.** FTC releases an array before deallocation only when the host cannot read the
+  old values first or keep using the allocation. If one object in a multi-object `DEALLOCATE` with
+  `STAT=` fails, another can stay allocated. `MOVE_ALLOC(from,to)` retires the old target
   and keeps the source allocation's registration under the new name. If the old target may
   run a finalizer, FTC ends the epoch before the call. Fortran runs the finalizer only
   when the old target was allocated.

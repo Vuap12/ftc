@@ -24,7 +24,6 @@ from compiler.frontend.component_bindings import (
     _read_classname,
     _read_typename,
     find_declaring_schema,
-    find_parent_component,
     find_source_scope,
 )
 from compiler.frontend.kinds import PLAIN_TYPES, is_double_literal
@@ -522,12 +521,11 @@ class _OriginalTypes:
                 part.items[0] if kind_of(part) == "Part_Ref" else part
             ).lower()
             found = find_declaring_schema(schema, name, self.resolve)
-            if found is None:
-                ancestor = find_parent_component(schema, name, self.resolve)
-                if ancestor is not None and kind_of(part) == "Name":
-                    schema = ancestor
-                    dtype, width = f"type({schema.name})", None
-                    continue
+            if isinstance(found, ComponentSchema) and kind_of(part) == "Name":
+                schema = found
+                dtype, width = f"type({schema.name})", None
+                continue
+            if found is None or isinstance(found, ComponentSchema):
                 raise CompilationError(
                     "original call component declaration unavailable: " + name
                 )

@@ -42,6 +42,7 @@ from compiler.frontend.component_bindings import (
     find_source_scope,
     holds_unlisted_array,
     list_array_components,
+    may_call_component_assignment,
 )
 from compiler.frontend.resolver import Unknown
 from compiler.frontend.source_effects import (
@@ -747,31 +748,46 @@ class _ArrayUses:
             item: matches_assignment(self.analysis, routine, (left, right))
             for item, routine in routines.items()
         }
-        if True not in matches.values():
-            if None not in matches.values():
-                if not found.reason and not found.outside:
-                    return None
-                self.before_release.append(target)
-                return site
 
+        defined = True in matches.values()
+        uncertain = None in matches.values()
+        if uncertain and not defined:
             # Intrinsic assignment to a scalar object needs a scalar of
             # the same type.
             # If an overload takes that pair too, only defined assignment
             # is possible even for an unknown result.
             value = unwrap_parentheses(get_assignment_value(site.node))
             scopes = self.facts.get_call_model().scopes[self.routine.qualified]
-            if not (
+            defined = (
                 kind_of(value) == "Array_Constructor"
                 or has_intrinsic_type(value, scopes)
                 or any(
                     matches_assignment(self.analysis, routine, (left, left))
                     for routine in routines.values()
                 )
+            )
+
+        if not defined:
+            # Intrinsic assignment of an enclosing object can still call
+            # a component's type-bound assignment.
+            if (
+                uncertain
+                or found.reason
+                or found.outside
+                or (
+                    left is not None
+                    and left.schema is not None
+                    and may_call_component_assignment(
+                        self.analysis, left.schema
+                    )
+                )
             ):
                 self.before_release.append(target)
                 return site
+            return None
 
         self.defined_assignment_targets.add(id(target))
+
         # Both operands are explicit even for a type-bound assignment
         # with PASS.
         found = found._replace(
@@ -946,6 +962,7 @@ class _ArrayUses:
                 option = find_parent_of_kind(reference, "Dealloc_Opt")
                 if option is not None:
                     self.before_release.append(reference)
+
                     # With STAT, failure on another object can leave this
                     # allocation in use after the statement.
                     if get_specifier(option).keyword == "STAT":
@@ -977,8 +994,11 @@ class _ArrayUses:
         self.written.update(
             self.find_component_array(reference)
             | self.collect_named_arrays(name)
-            | {binding.root for binding in self.list_held_arrays(reference)}
         )
+        if kind_of(reference) == "Data_Ref":
+            self.written.update(
+                binding.root for binding in self.list_held_arrays(reference)
+            )
         self._note_pointers_in(name)
 
     def _note_deallocation(self, reference: Base) -> None:
@@ -1409,6 +1429,14 @@ def find_replacement_reads(
             lambda: scan_body(owner),
         )
 
+    # A TARGET dummy and the module object passed to it can name the
+    # same storage even when the function reads only the module name.
+    targets = {
+        root
+        for root in uses.released
+        if "target" in uses.arrays[root].attributes
+    }
+    dummy_targets = {root for root in targets if root.startswith("argument::")}
     needed: set[str] = set()
     seen: set[str] = set()
     pending = [
@@ -1423,6 +1451,14 @@ def find_replacement_reads(
         ):
             return uses.released
         needed.update(reads.arrays)
+        if targets:
+            for root, binding in reads.arrays.items():
+                if "target" in binding.attributes:
+                    needed.update(
+                        targets
+                        if root.startswith("argument::")
+                        else dummy_targets
+                    )
         for name in reads.calls - seen:
             seen.add(name)
             callee = find_routine(facts.analysis, name)

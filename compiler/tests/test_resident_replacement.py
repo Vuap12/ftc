@@ -1,6 +1,7 @@
 """Host access before an allocation is discarded or replaced."""
 
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
@@ -413,29 +414,49 @@ def write_assignment_interface(name):
         end interface""")
 
 
+def write_assignment_bindings(arrow=" => ", passed=None):
+    """Expose add_to through a type-bound generic assignment."""
+    attribute = f", pass({passed})" if passed else ""
+    return dedent(f"""\
+        contains
+        procedure{attribute} :: add_to
+        generic :: assignment(=){arrow}add_to""")
+
+
+class Assignment(NamedTuple):
+    """The right operand, its dummy, the term added and the callee access."""
+
+    rhs: str
+    dtype: str
+    value: str
+    access: str
+
+
 @pytest.mark.parametrize(
-    ("rhs", "dtype", "value", "access"),
+    "case",
     [
-        ("other", "type(holder)", "r%c", take("l%c")),
-        ("other", "class(holder)", "r%c", take("l%c")),
-        ("other", "class(*)", "1", take("l%c")),
-        ("merge(other, other, n > 0)", "type(holder)", "r%c", take("l%c")),
-        ("ext", "class(holder)", "r%c", take("l%c")),
-        (
+        Assignment("other", "type(holder)", "r%c", take("l%c")),
+        Assignment("other", "class(holder)", "r%c", take("l%c")),
+        Assignment("other", "class(*)", "1", take("l%c")),
+        Assignment(
+            "merge(other, other, n > 0)", "type(holder)", "r%c", take("l%c")
+        ),
+        Assignment("ext", "class(holder)", "r%c", take("l%c")),
+        Assignment(
             "[other]",
             "type(holder), dimension(:)",
             "r(1)%c",
             "resident%publish()",
         ),
-        (
+        Assignment(
             "make([1, 2])",
             "type(holder), dimension(:)",
             "r(1)%c",
             "resident%publish()",
         ),
-        ("3", "integer", "r", take("l%c")),
-        ("int(b(1))", "integer", "r", take("l%c")),
-        ("size(b)", "integer", "r", take("l%c")),
+        Assignment("3", "integer", "r", take("l%c")),
+        Assignment("int(b(1))", "integer", "r", take("l%c")),
+        Assignment("size(b)", "integer", "r", take("l%c")),
     ],
 )
 @pytest.mark.parametrize("explicit_call", [False, True])
@@ -448,26 +469,20 @@ def write_assignment_interface(name):
     ],
 )
 def test_defined_assignment_leaves_access_to_callee(
-    tmp_path, rhs, dtype, value, access, explicit_call, target, arrow
+    tmp_path, case, explicit_call, target, arrow
 ):
     statement = (
-        f"call add_to({target}, {rhs})"
+        f"call add_to({target}, {case.rhs})"
         if explicit_call
-        else f"{target} = {rhs}"
+        else f"{target} = {case.rhs}"
     )
-    interface = write_assignment_interface("add_to")
-    bindings = ""
-    if arrow:
-        interface = ""
-        bindings = dedent(f"""\
-            contains
-            procedure :: add_to
-            generic :: assignment(=){arrow}add_to""")
+    interface = "" if arrow else write_assignment_interface("add_to")
+    bindings = write_assignment_bindings(arrow) if arrow else ""
     add_to = dedent(f"""\
         subroutine add_to(l, r)
           {"class" if arrow else "type"}(holder), intent(inout) :: l
-          {dtype}, intent(in) :: r
-          l%c = l%c + {value}
+          {case.dtype}, intent(in) :: r
+          l%c = l%c + {case.value}
         end subroutine
         elemental function make(k) result(res)
           integer, intent(in) :: k
@@ -486,7 +501,7 @@ def test_defined_assignment_leaves_access_to_callee(
     )
     caller, callee = host.split("subroutineadd_to(l,r)")
     assert "resident%" not in caller
-    assert callee.index(access) < callee.index(f"l%c=l%c+{value}")
+    assert callee.index(case.access) < callee.index(f"l%c=l%c+{case.value}")
 
 
 @pytest.mark.parametrize(
@@ -747,3 +762,53 @@ def test_failed_deallocation_can_leave_another_array_allocated(
     host = extract_host_code(prepare_step(tmp_path, statement))
     assert host.index(take("a")) < host.index(statement.replace(" ", ""))
     assert release("a") not in host
+
+
+@pytest.mark.parametrize(
+    ("statement", "array"),
+    [
+        ("x = made()", "x%c"),
+        ("x = obj", "x%c"),
+        ("obj = x", "obj%c"),
+    ],
+)
+def test_dummy_target_can_alias_module_object(tmp_path, statement, array):
+    routine = dedent(f"""\
+        subroutine repl(x)
+          type(holder), target, intent(inout) :: x
+          {statement}
+        end subroutine""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            "call repl(obj)",
+            array="obj%c",
+            routines=MADE + "\n" + routine,
+        )
+    )
+    _, body = host.split("subroutinerepl(x)")
+    assert release(array) not in body
+    assert body.index(take(array)) < body.index(statement.replace(" ", ""))
+
+
+@pytest.mark.parametrize("passed", ["l", "r"])
+def test_outer_assignment_calls_component_assignment(tmp_path, passed):
+    routine = dedent(f"""\
+        subroutine add_to(l, r)
+          {"class" if passed == "l" else "type"}(holder), intent(inout) :: l
+          {"class" if passed == "r" else "type"}(holder), intent(in) :: r
+          l%c = l%c + r%c
+        end subroutine""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            "out = other_out",
+            array="out%in%c",
+            extra="type(outer_t) :: other_out",
+            bindings=write_assignment_bindings(passed=passed),
+            routines=routine,
+        )
+    )
+    assert release("out%in%c") not in host
+    assert host.index(take("out%in%c")) < host.index("out=other_out")
+    assert host.index(take("l%c")) < host.index("l%c=l%c+r%c")

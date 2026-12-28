@@ -744,6 +744,7 @@ def list_call_sites(
 ) -> Iterator[CallSite]:
     """Yield each call of this routine or part, in statement order."""
     name = routine.qualified
+
     # The cached sites cover executable statements only.
     if part is not None and kind_of(part) in SPECIFICATION_EXPRESSIONS:
         for node in walk(part):

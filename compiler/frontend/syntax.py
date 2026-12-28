@@ -248,6 +248,7 @@ class _KeepingIncludeLines(FortranReaderBase):
             ignore_comments = self._ignore_comments
         try:
             item = self._next(ignore_comments)
+
             # fparser skips one character after => in a generic binding.
             # Supply a space so it keeps the first letter of the name.
             if (
