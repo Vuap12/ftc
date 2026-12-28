@@ -12,18 +12,24 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from hashlib import sha256
+from itertools import groupby
 from textwrap import dedent
 from typing import NamedTuple
 
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
+from compiler.frontend.resolver import SHAPING
 from compiler.frontend.syntax import (
     find_part,
+    get_array_specs,
     get_item_span,
     get_parent,
     get_routine_name,
     kind_of,
+    list_children,
+    list_constant_names,
+    list_entity_names,
     list_prefix_specs,
     list_written_in,
     parse_fortran,
@@ -556,13 +562,27 @@ _LENDERS: dict[
 }
 
 
+# The types of the arrays that a residency domain can bind.
+_BINDABLE_TYPE = re.compile(r"(?i)(real|integer|logical|type\s*\()")
+
 _ROUTINES = {"Subroutine_Subprogram", "Function_Subprogram"}
 
 # The description of a routine in an interface block.
 _BODIES = {"Subroutine_Body", "Function_Body"}
 
-# What a declaration's entities belong to.
-_OWNERS = {"Module", "Derived_Type_Def", "Main_Program", *_ROUTINES, *_BODIES}
+# What the variables of a specification part belong to.
+# Those of a BLOCK construct belong to what holds the construct.
+_OWNERS = {"Module", "Main_Program", *_ROUTINES, *_BODIES}
+
+# The attribute that each kind of separate statement gives the names it lists.
+_ATTRIBUTE_STATEMENTS = {
+    "Allocatable_Stmt": "allocatable",
+    "Dimension_Stmt": "dimension",
+    "Intent_Stmt": "intent",
+    "Parameter_Stmt": "parameter",
+    "Pointer_Stmt": "pointer",
+    "Target_Stmt": "target",
+}
 
 
 def _describes_external(body: Base) -> bool:
@@ -592,6 +612,135 @@ def _describes_external(body: Base) -> bool:
     )
 
 
+def _read_separate_attributes(specification: Base) -> dict[str, set[str]]:
+    """
+    Read the attributes that statements other than type declarations give each
+    lower-case name.
+
+    An array spec gives ``dimension``, in a COMMON statement too.
+    For ``allocatable :: w(:)`` and ``intent(in) :: a``::
+
+        {"w": {"allocatable", "dimension"}, "a": {"intent"}}
+    """
+    found: dict[str, set[str]] = {}
+    for part in list_children(specification):
+        # fparser groups PARAMETER statements with IMPLICIT statements.
+        statements = (
+            list_children(part) if kind_of(part) == "Implicit_Part" else [part]
+        )
+        for statement in statements:
+            kind = kind_of(statement)
+            given: Mapping[str, Base | None]
+            if kind == "Parameter_Stmt":
+                given = dict.fromkeys(list_constant_names(statement))
+            elif kind == "Intent_Stmt":
+                given = dict.fromkeys(list_entity_names(statement))
+            elif kind in SHAPING:
+                given = get_array_specs(statement)
+            else:
+                continue
+
+            for name, spec in given.items():
+                attributes = found.setdefault(name, set())
+                if kind in _ATTRIBUTE_STATEMENTS:
+                    attributes.add(_ATTRIBUTE_STATEMENTS[kind])
+                if spec is not None:
+                    attributes.add("dimension")
+    return found
+
+
+def _collect_bindable_names(specification: Base, own: bool) -> set[str]:
+    """
+    Collect the lower-case names of the variables declared in a specification
+    part that need TARGET (see ``make_arrays_addressable``).
+    """
+    scope = get_parent(specification)
+    owner = next(
+        (
+            node
+            for node in (scope, *walk_ancestors(scope))
+            if kind_of(node) in _OWNERS
+        ),
+        None,
+    )
+    if owner is None:
+        return set()
+
+    dummies: Collection[str] = ()
+    external = described = False
+    if kind_of(scope) in _ROUTINES | _BODIES:
+        dummies = list_dummy_names(scope)
+        external = kind_of(get_parent(scope)) == "Program"
+        described = kind_of(scope) in _BODIES and _describes_external(scope)
+
+    found: set[str] = set()
+    separate = _read_separate_attributes(specification)
+    for statement in list_children(specification):
+        if kind_of(statement) != "Type_Declaration_Stmt":
+            continue
+
+        declaration = TypeDeclaration.read(statement)
+        if not _BINDABLE_TYPE.match(declaration.dtype):
+            continue
+
+        # ``INTENT(IN)`` gives ``intent``.
+        inline = {
+            item.split("(")[0].strip().lower()
+            for item in declaration.attributes
+        }
+        for entity in declaration.entities:
+            name = read_entity_name(entity)
+            attributes = inline | separate.get(name, set())
+            is_array = (
+                "dimension" in attributes
+                or find_entity_bounds(entity) is not None
+            )
+            if not is_array or attributes & {"target", "parameter", "pointer"}:
+                continue
+
+            allocatable = "allocatable" in attributes
+            if name in dummies:
+                # With TARGET on a dummy argument of an external routine, every
+                # call would need an explicit interface.
+                # An ALLOCATABLE one needs it anyway.
+                needed = not described and (
+                    allocatable or ("intent" in attributes and not external)
+                )
+            else:
+                needed = own and (
+                    allocatable or kind_of(owner) in {"Module", "Main_Program"}
+                )
+            if needed:
+                found.add(name)
+    return found
+
+
+def _write_targets(
+    declaration: TypeDeclaration, names: Collection[str]
+) -> list[str]:
+    """
+    Write a declaration with TARGET for the variables among ``names`` only.
+
+    For ``integer, intent(in) :: n, a(n)`` and ``a``::
+
+        INTEGER, INTENT(IN) :: n
+        INTEGER, INTENT(IN), TARGET :: a(n)
+    """
+    # A bound or an initial value may read a variable declared before it in
+    # the statement, so the order stays.
+    return [
+        declaration.write_line(
+            "",
+            entities,
+            [*declaration.attributes, *(["TARGET"] if chosen else [])],
+        )
+        for chosen, entities in groupby(
+            declaration.entities,
+            lambda entity: read_entity_name(entity) in names,
+        )
+    ]
+
+
 def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     """
     Add TARGET to the arrays a residency domain can bind, so their C addresses
@@ -607,61 +756,31 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     left alone, and so are the dummy arguments of an external routine, which its
     callers know without an interface or from a body that describes it.
 
+    Each variable is judged alone, by its type declaration and the other
+    statements of its scope: ``pointer :: p`` leaves ``p`` alone, and
+    ``intent(in) :: a`` says what an inline INTENT(IN) does.
+
     A changed declaration is written anew, without its indentation:
     ``real, intent(inout) :: u(n)`` becomes
-    ``REAL, INTENT(INOUT), TARGET :: u(n)``. Returns the new text.
+    ``REAL, INTENT(INOUT), TARGET :: u(n)``. One that also declares variables
+    left alone is split, in source order. Returns the new text.
     """
     tree = parse_fortran(text)
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
-    for node in walk(tree, Fortran2003.Type_Declaration_Stmt):
-        dtype, attributes, entities = node.items
-        attrs = str(attributes).lower()
-        if not re.match(
-            r"(?i)^(real|integer|logical|type\s*\()", str(dtype)
-        ) or re.search(r"\b(target|parameter|pointer)\b", attrs):
-            continue
-
-        is_array = "dimension" in attrs or any(
-            entity.items[1] is not None for entity in entities.items
-        )
-        parent = next(
-            (item for item in walk_ancestors(node) if kind_of(item) in _OWNERS),
-            None,
-        )
-        if (
-            not is_array
-            or parent is None
-            or kind_of(parent) == "Derived_Type_Def"
-        ):
-            continue
-
-        if kind_of(parent) in {"Module", "Main_Program"}:
-            if not own:
-                continue
-        elif set(list_dummy_names(parent)) & {
-            str(entity.items[0]).lower() for entity in entities.items
-        }:
-            if "intent" not in attrs and "allocatable" not in attrs:
+    for specification in walk(tree, Fortran2003.Specification_Part):
+        bindable = _collect_bindable_names(specification, own)
+        for statement in list_children(specification):
+            if kind_of(statement) != "Type_Declaration_Stmt":
                 continue
 
-            if kind_of(parent) in _BODIES and _describes_external(parent):
+            declaration = TypeDeclaration.read(statement)
+            if bindable.isdisjoint(map(read_entity_name, declaration.entities)):
                 continue
 
-            if (
-                "allocatable" not in attrs
-                and kind_of(getattr(parent, "parent", None)) == "Program"
-            ):
-                # A dummy argument of an external routine: with TARGET, every
-                # call would need an explicit interface.
-                continue
-        elif "allocatable" not in attrs or not own:
-            continue
-
-        first, last = get_item_span(node)
-        before, after = str(node).split("::", 1)
-        changes.append(
-            Edit(first, last, [before.rstrip() + ", TARGET ::" + after + "\n"])
-        )
+            first, last = get_item_span(statement)
+            changes.append(
+                Edit(first, last, _write_targets(declaration, bindable))
+            )
 
     return "".join(apply_edits(lines, changes, ties_by_text=True))

@@ -398,6 +398,21 @@ CONFORMING = dedent("""\
     """)
 
 
+def check_syntax(directory, texts):
+    """Compile named source texts in order, for their diagnostics only."""
+    fortran = require_fortran()
+    for name, text in texts.items():
+        (directory / name).write_text(text)
+        result = subprocess.run(
+            [fortran, "-fsyntax-only", name],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+
 def test_dummy_array_gets_target_from_its_declaration_in_whichever_source(
     tmp_path,
 ):
@@ -417,17 +432,182 @@ def test_dummy_array_gets_target_from_its_declaration_in_whichever_source(
     assert walls.count("REAL(KIND = 8), INTENT(INOUT), TARGET :: a(:)") == 3
     assert "  real(8), allocatable :: heights(:)\n" in walls
 
-    fortran = require_fortran()
-    for name, text in (("solver.f90", solver), ("walls.f90", walls)):
-        (tmp_path / name).write_text(text)
-        result = subprocess.run(
-            [fortran, "-fsyntax-only", name],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            check=False,
+    check_syntax(tmp_path, {"solver.f90": solver, "walls.f90": walls})
+
+
+def write_declaring_module(declarations="", dummies=""):
+    """Write a module and a routine whose dummy arguments are p, q and n."""
+    return dedent("""\
+        module m
+        implicit none
+        {declarations}
+        contains
+        subroutine show(p, q, n)
+        {dummies}
+        end subroutine
+        end module
+        """).format(
+        declarations=declarations,
+        dummies=dummies or "integer :: p, q, n",
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        write_declaring_module(dummies=declared)
+        for declared in (
+            "integer, intent(in) :: p(:), q, n\npointer :: p",
+            "integer, intent(in) :: p(:), q, n\ntarget :: p",
         )
-        assert result.returncode == 0, result.stderr
+    ]
+    + [
+        write_declaring_module(declared)
+        for declared in (
+            "integer :: w(:)\npointer :: w",
+            "integer :: w(3)\ntarget :: w",
+            "integer :: w(3)\nparameter (w = [1, 2, 3])",
+        )
+    ],
+    ids=[
+        "dummy pointer",
+        "dummy target",
+        "module pointer",
+        "module target",
+        "named constant",
+    ],
+)
+def test_separate_statement_can_rule_target_out(tmp_path, text):
+    assert make_arrays_addressable(text) == text
+    check_syntax(tmp_path, {"m.f90": text})
+
+
+def test_only_variables_that_need_target_gain_it_in_each_scope(tmp_path):
+    text = dedent("""\
+        module m
+        implicit none
+        integer :: w(3), size_w = size(w), v
+        dimension :: v(2)
+        contains
+        subroutine show(p, q, n)
+        integer, intent(in) :: p(:), q(:), n
+        pointer :: p
+        end subroutine
+        subroutine count(p)
+        integer, intent(in) :: p(:)
+        block
+        integer :: p
+        pointer :: p(:)
+        nullify(p)
+        end block
+        end subroutine
+        end module
+        """)
+    changed = make_arrays_addressable(text)
+    assert changed == dedent("""\
+        module m
+        implicit none
+        INTEGER, TARGET :: w(3)
+        INTEGER :: size_w = SIZE(w)
+        INTEGER, TARGET :: v
+        dimension :: v(2)
+        contains
+        subroutine show(p, q, n)
+        INTEGER, INTENT(IN) :: p(:)
+        INTEGER, INTENT(IN), TARGET :: q(:)
+        INTEGER, INTENT(IN) :: n
+        pointer :: p
+        end subroutine
+        subroutine count(p)
+        INTEGER, INTENT(IN), TARGET :: p(:)
+        block
+        integer :: p
+        pointer :: p(:)
+        nullify(p)
+        end block
+        end subroutine
+        end module
+        """)
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+def test_allocatable_dummy_gets_target_beside_local_of_unbound_source(
+    tmp_path,
+):
+    text = write_declaring_module(
+        dummies="integer, allocatable :: p(:), local(:)\ninteger :: q, n"
+    )
+    changed = make_arrays_addressable(text, own=False)
+    assert changed == text.replace(
+        "integer, allocatable :: p(:), local(:)\n",
+        "INTEGER, ALLOCATABLE, TARGET :: p(:)\n"
+        "INTEGER, ALLOCATABLE :: local(:)\n",
+    )
+    assert make_arrays_addressable(changed, own=False) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
+
+
+# Declarations of the same dummy arguments ``a``, an array, and ``n``, a scalar.
+INTENT_FORMS = {
+    "inline": "integer, intent(in) :: a(:)\ninteger, intent(in) :: n",
+    "grouped with scalar": "integer, intent(in) :: n, a(:)",
+    "INTENT statement": "integer :: a(:), n\nintent(in) :: a, n",
+    "DIMENSION statement": "integer, intent(in) :: a, n\ndimension :: a(:)",
+    "statements before type": ("intent(in) a, n\ndimension a(:)\ninteger a, n"),
+}
+ALLOCATABLE_FORMS = {
+    "inline": "integer, allocatable :: a(:)\ninteger :: n",
+    "ALLOCATABLE statement": "integer :: a(:), n\nallocatable :: a",
+    "ALLOCATABLE statement with shape": (
+        "integer :: a, n\nallocatable :: a(:)"
+    ),
+}
+
+
+@pytest.mark.parametrize("swapped", [False, True], ids=["routine", "interface"])
+@pytest.mark.parametrize(
+    ("inline", "form"),
+    [
+        pytest.param(forms["inline"], form, id=f"{attribute}-{name}")
+        for attribute, forms in (
+            ("INTENT", INTENT_FORMS),
+            ("ALLOCATABLE", ALLOCATABLE_FORMS),
+        )
+        for name, form in forms.items()
+    ],
+)
+def test_callback_agrees_with_interface_that_declares_it_differently(
+    tmp_path, inline, form, swapped
+):
+    described, defined = (form, inline) if swapped else (inline, form)
+    text = dedent("""\
+        module m
+        implicit none
+        abstract interface
+        subroutine work_i(a, n)
+        {described}
+        end subroutine
+        end interface
+        contains
+        subroutine apply(work)
+        procedure(work_i) :: work
+        end subroutine
+        subroutine work(a, n)
+        {defined}
+        end subroutine
+        subroutine run()
+        call apply(work)
+        end subroutine
+        end module
+        """).format(described=described, defined=defined)
+    changed = make_arrays_addressable(text)
+
+    targets = [line for line in changed.splitlines() if "TARGET" in line]
+    names = [line.split(" :: ")[1].removesuffix("(:)") for line in targets]
+    assert names == ["a", "a"]
+    assert make_arrays_addressable(changed) == changed
+    check_syntax(tmp_path, {"m.f90": changed})
 
 
 @pytest.mark.parametrize(
