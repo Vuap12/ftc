@@ -596,6 +596,26 @@ def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
     check_syntax(tmp_path, texts)
 
 
+def test_openmp_target_keeps_module_array_addressable(tmp_path):
+    module = dedent("""\
+        module m
+        implicit none
+        type :: point
+          real :: value
+        end type
+        type(point) :: x(3), y(3)
+        !$ target :: x
+        contains
+        subroutine work()
+        !$fort observe(x(:)%value)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    check_syntax(tmp_path, texts)
+    check_syntax(tmp_path / "openmp", texts, flags=["-fopenmp"])
+
+
 @pytest.mark.parametrize(
     "attribute",
     [
@@ -1067,6 +1087,18 @@ OVERLOADS = (
     OverloadCase("1+2.0", "flag", "integer :: flag", "real"),
     OverloadCase("size(v)", "flag", "real :: flag"),
     OverloadCase("1**2_8", "flag", "integer(4) :: flag", "integer(8)"),
+    OverloadCase("len(ch,kind=4)", "flag", "integer(8) :: flag"),
+    OverloadCase("kind(v)", "flag", "integer(8) :: flag"),
+    OverloadCase(
+        "storage_size(v,8)", "flag", "integer(4) :: flag", "integer(8)"
+    ),
+    OverloadCase("1==2", "flag", "logical(8) :: flag", "logical(4)"),
+    OverloadCase(
+        "is_contiguous(v)", "flag", "logical(8) :: flag", "logical(4)"
+    ),
+    OverloadCase("all(v==1)", "flag", "logical(8) :: flag", "logical(4)"),
+    OverloadCase("any(mask)", "flag", "logical(4) :: flag", "logical(8)"),
+    OverloadCase("count(v==1,kind=4)", "flag", "integer(8) :: flag"),
     OverloadCase("1+2", "flag", "real :: flag"),
     OverloadCase("int(1.)", "flag", "real :: flag"),
     OverloadCase(
@@ -1187,6 +1219,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         type(alpha) :: item,items(1)
         type(wrapper) :: box
         complex(8) :: c
+        logical(8) :: mask(1)
         character(kind=1) :: ch
         integer :: n, v(1)
         procedure(quiet_i),pointer :: p
@@ -1547,6 +1580,32 @@ def test_guarded_receiver_matches_pointer_component(tmp_path, selector, guard):
         selector=selector,
         guard=guard,
     )
+    check_client(tmp_path, module)
+
+
+@pytest.mark.parametrize("selector", ["box(work)", "factory()", "obj"])
+def test_associated_object_matches_pointer_component(tmp_path, selector):
+    module = dedent("""\
+        module client
+        use api
+        type :: box
+        procedure(work),pointer,nopass :: cb
+        end type
+        contains
+        {work}
+        function factory() result(obj)
+        type(box) :: obj
+        obj%cb => work
+        end function
+        subroutine choose()
+        type(box) :: obj
+        procedure(work_i), pointer :: p
+        associate(holder => {selector})
+        p => holder%cb
+        end associate
+        end subroutine
+        end module
+        """).format(work=WORK, selector=selector)
     check_client(tmp_path, module)
 
 

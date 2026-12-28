@@ -1062,7 +1062,9 @@ class Scopes:
 
         return self._follow(self.find(path[0], at), path[1:])
 
-    def locate_receiver(self, path: Sequence[str], at: Base) -> Receiver | None:
+    def locate_receiver(
+        self, path: Sequence[str], at: Base
+    ) -> Receiver | ReceiverExpression | None:
         """Find the type of the receiver where its name gets its meaning."""
         name, *components = path
         while isinstance(found := self.find(name, at), _Associated):
@@ -1070,6 +1072,17 @@ class Scopes:
             if guard is not None:
                 return Receiver(
                     f"type({guard})",
+                    self.names.look_at(found.construct),
+                    components,
+                )
+
+            if kind_of(found.selector) in {
+                "Part_Ref",
+                "Function_Reference",
+                "Structure_Constructor",
+            } and calls_function(found.selector, found.construct, self):
+                return ReceiverExpression(
+                    found.selector,
                     self.names.look_at(found.construct),
                     components,
                 )
@@ -1358,6 +1371,14 @@ class Receiver(NamedTuple):
     """The type spec at the start of a path, its scope and remaining parts."""
 
     type_spec: str
+    lookup: VisibleNames
+    components: Sequence[str]
+
+
+class ReceiverExpression(NamedTuple):
+    """The constructor or function result selected by an associate name."""
+
+    selector: Base
     lookup: VisibleNames
     components: Sequence[str]
 

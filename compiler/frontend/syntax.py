@@ -2063,6 +2063,13 @@ def read_intrinsic_selector(spec: Base) -> IntrinsicSelector:
     if base in _DOUBLE:
         return IntrinsicSelector(_DOUBLE[base], DOUBLE_KIND)
     kind = find_kind_selector(spec)
+    # The legacy star form gives the size of both parts of a complex.
+    if (
+        base == "complex"
+        and str(spec.items[1]).startswith("*")
+        and str(kind).isdigit()
+    ):
+        return IntrinsicSelector(base, int(str(kind)) // 2)
     if kind is None:
         kind = CHARACTER_KIND if base == "character" else DEFAULT_KIND
     return IntrinsicSelector(base, kind)

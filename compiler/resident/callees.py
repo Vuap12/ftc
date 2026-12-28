@@ -22,6 +22,7 @@ from fparser.two.utils import Base, NoMatchError, walk
 
 from compiler.frontend.arguments import (
     Actual,
+    find_sole_actual,
     list_explicit_dummies,
     map_actual_arguments,
     pair_actuals,
@@ -238,6 +239,14 @@ _SCALAR_RESULTS = {
     "same_type_as": _Category.LOGICAL,
     "size": _Category.NUMERIC,
     "storage_size": _Category.NUMERIC,
+}
+
+# Scalar inquiries and reductions with an optional KIND argument.
+_INQUIRY_ARGUMENTS = {
+    "count": ("mask", "dim", "kind"),
+    "len": ("string", "kind"),
+    "size": ("array", "dim", "kind"),
+    "storage_size": ("a", "kind"),
 }
 
 # Those whose result is a scalar where only their mask is given, no DIM:
@@ -2074,8 +2083,13 @@ def _read_intrinsic_result(
     """
     name = str(get_designator(reference)).lower()
     category = _SCALAR_RESULTS.get(name)
-    if category is None and len(list_actual_arguments(reference)) == 1:
-        category = _REDUCED_RESULTS.get(name)
+    if name in _REDUCED_RESULTS:
+        dummies = _INQUIRY_ARGUMENTS.get(name, ("mask", "dim"))
+        arguments = map_actual_arguments(
+            dummies, list_actual_arguments(reference)
+        )
+        if arguments and "dim" not in arguments:
+            category = _REDUCED_RESULTS[name]
     if category is None or not means_intrinsic(name, at, scopes):
         return None
     return _OperandType(category, 0)
@@ -2189,9 +2203,6 @@ def _parse_type_selector(dtype: str) -> _TypeSelector | None:
     if isinstance(selector, int):
         return _TypeSelector(base, selector)
 
-    # The legacy star form gives the size of both parts of a complex.
-    if normalize(dtype).startswith("complex*") and str(selector).isdigit():
-        return _TypeSelector(base, int(str(selector)) // 2)
     return _TypeSelector(base, str(selector))
 
 
@@ -2261,27 +2272,44 @@ def _read_actual_type(
         if operator == "//":
             return _ActualType(result.rank, known[0])
         if result.category == _Category.LOGICAL:
-            return _ActualType(result.rank, _IntrinsicType("logical", None))
+            kind = DEFAULT_KIND
+            if operator.lower() in _LOGICAL_OPERATORS:
+                kind = _read_arithmetic_type(known).kind
+            return _ActualType(result.rank, _IntrinsicType("logical", kind))
         return None
-    if kind_of(value) == "Intrinsic_Function_Reference":
+    if kind_of(value) == "Intrinsic_Function_Reference" or (
+        kind_of(value) == "Part_Ref"
+        and str(get_designator(value)).lower() in _SCALAR_RESULTS
+        and means_intrinsic(str(get_designator(value)).lower(), at, scopes)
+    ):
         conversion = str(get_designator(value)).lower()
         result = _read_intrinsic_result(value, at, scopes)
         if result is not None:
             base = (
                 "logical" if result.category == _Category.LOGICAL else "integer"
             )
-            kind = None
-            if conversion == "size":
-                arguments = map_actual_arguments(
-                    ("array", "dim", "kind"), list_actual_arguments(value)
+            kind = DEFAULT_KIND
+            if conversion in {"all", "any"}:
+                mask = find_sole_actual(get_argument_list(value), "mask")
+                argument = (
+                    _read_actual_type(mask, at, scopes)
+                    if mask is not None
+                    else None
                 )
-                if arguments:
-                    kind = (
-                        _evaluate_selector(
-                            str(arguments["kind"]), scopes.names.look_at(at)
-                        )
-                        if "kind" in arguments
-                        else DEFAULT_KIND
+                kind = (
+                    argument.intrinsic.kind
+                    if argument and argument.intrinsic
+                    else None
+                )
+            elif dummies := _INQUIRY_ARGUMENTS.get(conversion):
+                arguments = map_actual_arguments(
+                    dummies, list_actual_arguments(value)
+                )
+                if not arguments:
+                    kind = None
+                elif "kind" in arguments:
+                    kind = _evaluate_selector(
+                        str(arguments["kind"]), scopes.names.look_at(at)
                     )
             return _ActualType(result.rank, _IntrinsicType(base, kind))
 

@@ -1027,6 +1027,14 @@ def _promote_targets(
         yield Edit(first, last, replacement)
 
 
+def read_scope_span(scope: Base) -> tuple[int, int]:
+    """Match the same declaration scope in both OpenMP modes."""
+    header = find_header(scope)
+    return (
+        get_item_span(header) if header is not None else read_line_span(scope)
+    )
+
+
 def write_targets(
     text: str,
     tree: Base,
@@ -1044,11 +1052,13 @@ def write_targets(
     # Match the two declarations by header lines.
     unconditional: list[Edit] = []
     ordinary_scopes = {}
-    if ordinary is not None and required:
+    if ordinary is not None:
         ordinary_scopes = {
-            get_item_span(read_header(body)): body
-            for body in walk(ordinary)
-            if id(body) in required and kind_of(body) in _WITH_DUMMIES
+            read_scope_span(body): body
+            for body in map(
+                get_parent, walk(ordinary, Fortran2003.Specification_Part)
+            )
+            if kind_of(body) in _OWNERS
         }
 
     # A scope can have several specification parts (see ``_list_statements``).
@@ -1066,10 +1076,17 @@ def write_targets(
         )
         common = set()
         plain = None
-        if ordinary_scopes and required and kind_of(scope) in _WITH_DUMMIES:
-            plain = ordinary_scopes.get(get_item_span(read_header(scope)))
+        if ordinary_scopes and kind_of(scope) in _OWNERS:
+            plain = ordinary_scopes.get(read_scope_span(scope))
             if plain is not None:
-                common = collect_dummy_targets(plain) & required[id(plain)]
+                common = _collect_bindable_names(
+                    plain,
+                    own=own,
+                    dummies=collect_dummy_names(plain),
+                    required=None
+                    if required is None
+                    else required.get(id(plain), set()),
+                )
                 if common:
                     unconditional.extend(_promote_targets(lines, scope, common))
 

@@ -16,6 +16,7 @@ from compiler.frontend.syntax import (
     HeaderBinding,
     declares_routine_pointers,
     find_part,
+    find_result_type_spec,
     find_statement_of,
     get_actual_value,
     get_argument_list,
@@ -42,7 +43,7 @@ from compiler.frontend.syntax import (
     read_base_name,
     walk_ancestors,
 )
-from compiler.resident.associations import Change, Scopes
+from compiler.resident.associations import Change, ReceiverExpression, Scopes
 from compiler.resident.callees import (
     INTRINSIC,
     Call,
@@ -88,6 +89,7 @@ from compiler.resident.routines import (
 from compiler.resident.storage import (
     collect_dummy_names,
     collect_dummy_targets,
+    read_scope_span,
 )
 from compiler.scopes.resident_splice import ARRAY_BINDINGS
 
@@ -599,10 +601,14 @@ class _Targets:
         )
         if start is None:
             return None
-        name = read_derived_type_name(start.type_spec)
-        if name is None:
-            return None
-        key = self.resolve(start.lookup, name, type_name=True)
+        if isinstance(start, ReceiverExpression):
+            key = self.find_expression_type(start, scopes)
+        else:
+            name = read_derived_type_name(start.type_spec)
+            if name is None:
+                return None
+            key = self.resolve(start.lookup, name, type_name=True)
+
         for part in start.components:
             for owner in self.iter_type_chain(key):
                 if selected := self.components.get(owner, {}).get(part):
@@ -611,6 +617,38 @@ class _Targets:
             else:
                 return None
         return key
+
+    def find_expression_type(
+        self, start: ReceiverExpression, scopes: Scopes
+    ) -> ScopedName | None:
+        """Find the declared result type or the type being constructed."""
+        selector = start.selector
+        results = set()
+        for call in list_calls(selector, scopes, self.model.routines):
+            for target, _ in self.match_implementations(
+                scopes, selector, call
+            ).matches:
+                callee = self.model.scopes.get(target.routine)
+                if callee is None:
+                    continue
+                header = read_header(callee.routine.node)
+                if kind_of(header) != "Function_Stmt":
+                    continue
+                declared = callee.names.own.get(get_result_name(header))
+                dtype = (
+                    declared.dtype
+                    if declared
+                    else str(find_result_type_spec(header))
+                )
+                if name := read_derived_type_name(dtype):
+                    results.add(
+                        self.resolve(callee.names, name, type_name=True)
+                    )
+        if results:
+            return results.pop() if len(results) == 1 else None
+        return self.resolve(
+            start.lookup, str(get_designator(selector)).lower(), type_name=True
+        )
 
     def find_result(self, body: Base) -> _Interface | None:
         """Find the interface of a function's procedure pointer result."""
@@ -1224,7 +1262,7 @@ class _Targets:
     def index_headers(self, tree: Base) -> dict[tuple[int, int], int]:
         """Index scopes with dummy arguments by their header lines."""
         return {
-            get_item_span(read_header(body)): id(body)
+            read_scope_span(body): id(body)
             for body in walk(tree)
             if self.dummies.get(id(body))
         }
