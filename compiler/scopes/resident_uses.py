@@ -53,6 +53,7 @@ from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_parent_of_kind,
     find_part,
+    get_actual_value,
     get_assignment_target,
     get_assignment_value,
     get_namelist_group,
@@ -62,6 +63,7 @@ from compiler.frontend.syntax import (
     list_actual_arguments,
     list_names_given_values,
     list_operands,
+    list_prefix_specs,
     list_reference_parts,
     require_header,
     unwrap_parentheses,
@@ -102,6 +104,7 @@ from compiler.scopes.resident_syntax import (
     LEAVING,
     OPAQUE,
     REENTRANT,
+    SPECIFICATION_EXPRESSIONS,
     SUBSCRIPTS,
     UNRESOLVED,
     collect_allocation_shapes,
@@ -391,7 +394,7 @@ class _ArrayUses:
         self.moved: set[int] = set()
 
         # Targets of defined assignments handled as calls.
-        self.defined: set[int] = set()
+        self.defined_assignment_targets: set[int] = set()
 
     def find_binding(self, name: Base) -> Binding | None:
         """
@@ -695,11 +698,23 @@ class _ArrayUses:
                 or kind_of(function.scope.node) != "Function_Subprogram"
             ):
                 return None
-            result = get_result_name(require_header(function.scope.node))
-            binding = function.scope.bindings.get(result)
+            header = require_header(function.scope.node)
+            binding = function.scope.bindings.get(get_result_name(header))
             if binding is None:
                 return None
-            return find_operand_type(self.analysis, function.scope, binding)
+            result = find_operand_type(self.analysis, function.scope, binding)
+            if result is None or "elemental" not in list_prefix_specs(header):
+                return result
+
+            # An elemental function declares a scalar result even for a
+            # call on an array.
+            for argument in site.call.actuals:
+                actual = self._find_operand_type(get_actual_value(argument))
+                if actual is None:
+                    return None
+                if actual.rank:
+                    return replace(result, rank=actual.rank)
+            return result
 
         scope = find_source_scope(self.analysis, value, self.routine.scope)
         return find_operand_type(self.analysis, scope, value)
@@ -726,7 +741,7 @@ class _ArrayUses:
                 return False
             if actual.schema is not None and expected.schema is not None:
                 if actual.schema.node is not expected.schema.node:
-                    return False
+                    return None if dummy.dtype.startswith("class") else False
             elif actual.dtype != expected.dtype:
                 return False
             elif actual.kind is None or expected.kind is None:
@@ -744,13 +759,23 @@ class _ArrayUses:
             if self.list_held_arrays(target):
                 operands = list_operands(site.node)
                 matches = {
-                    self._matches_assignment(item.routine, operands)
+                    item: self._matches_assignment(item.routine, operands)
                     for item in found.routines
                 }
-                if True in matches:
-                    self.defined.add(id(target))
-                    call = call._replace(actuals=operands)
-                elif None in matches or found.reason or found.outside:
+                if True in matches.values():
+                    self.defined_assignment_targets.add(id(target))
+                    # Both operands are explicit even for a type-bound
+                    # assignment with PASS.
+                    found = found._replace(
+                        routines=tuple(
+                            item._replace(passed=None)
+                            for item, match in matches.items()
+                            if match is not False
+                        )
+                    )
+                    call = call._replace(actuals=operands, callees=found)
+                    site = CallSite(site.node, call)
+                elif None in matches.values() or found.reason or found.outside:
                     # Either the routine or intrinsic assignment can run.
                     self.before_release.append(target)
                 else:
@@ -896,7 +921,9 @@ class _ArrayUses:
             if kind is ChangeKind.STORE:
                 # The unit of a WRITE is a number, which is read, or an
                 # internal file: no entry keeps characters.
-                if id(reference) not in self.defined and not _is_unit(
+                if id(
+                    reference
+                ) not in self.defined_assignment_targets and not _is_unit(
                     reference
                 ):
                     self._note_store(unwrap_substring(reference))
@@ -1163,7 +1190,7 @@ class _ArrayUses:
 
         for statement in walk(node, Assignment_Stmt):
             target = get_assignment_target(statement)
-            if id(target) in self.defined:
+            if id(target) in self.defined_assignment_targets:
                 continue
             held = self.list_held_arrays(target)
             if held:
@@ -1341,13 +1368,7 @@ def find_replacement_reads(
             [
                 item
                 for item in walk(spec)
-                if kind_of(item)
-                in {
-                    "Explicit_Shape_Spec",
-                    "Assumed_Shape_Spec",
-                    "Length_Selector",
-                    "Char_Length",
-                }
+                if kind_of(item) in SPECIFICATION_EXPRESSIONS
             ]
             if spec is not None
             else []

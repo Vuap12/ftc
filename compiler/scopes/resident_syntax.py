@@ -46,6 +46,18 @@ DO_CONSTRUCT = "Block_Nonlabel_Do_Construct"
 DO_STATEMENT = "Nonlabel_Do_Stmt"
 SUBSCRIPTS = "Section_Subscript_List"
 
+# Bounds and character lengths that can read module data on routine entry.
+SPECIFICATION_EXPRESSIONS = frozenset(
+    {
+        "Explicit_Shape_Spec",
+        "Assumed_Shape_Spec",
+        "Assumed_Size_Spec",
+        "Length_Selector",
+        "Char_Length",
+        "Char_Selector",
+    }
+)
+
 # The intrinsic functions that ask about an array without reading a value of it.
 _INQUIRY_ARGUMENT = {
     "lbound": "array",

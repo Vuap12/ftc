@@ -67,7 +67,10 @@ from compiler.resident.routines import list_dummy_names, normalize
 from compiler.scopes.reach import compute_closure
 from compiler.scopes.resident_facts import CallSite, ExportFacts
 from compiler.scopes.resident_records import CallbackTest
-from compiler.scopes.resident_syntax import DERIVED_TYPE
+from compiler.scopes.resident_syntax import (
+    DERIVED_TYPE,
+    SPECIFICATION_EXPRESSIONS,
+)
 
 
 def list_scope_nodes(scope: Scope) -> Iterator[Base]:
@@ -741,6 +744,13 @@ def list_call_sites(
 ) -> Iterator[CallSite]:
     """Yield each call of this routine or part, in statement order."""
     name = routine.qualified
+    # The cached sites cover executable statements only.
+    if part is not None and kind_of(part) in SPECIFICATION_EXPRESSIONS:
+        for node in walk(part):
+            for site in _list_calls(facts, name, node):
+                yield _resolve_site_arguments(facts, routine, site)
+        return
+
     if name not in facts.resolved_sites:
         facts.resolved_sites[name] = [
             _resolve_site_arguments(facts, routine, site)

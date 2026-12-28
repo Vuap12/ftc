@@ -397,10 +397,20 @@ def test_called_replacement_ends_stay_before_loop(tmp_path, array, action):
     assert host.index("resident%end_epoch") < host.index("doi=1,n")
 
 
+def write_assignment_interface(name):
+    """Expose one module routine as defined assignment."""
+    return dedent(f"""\
+        interface assignment(=)
+          module procedure {name}
+        end interface""")
+
+
 @pytest.mark.parametrize(
     ("rhs", "dtype", "value"),
     [
         ("other", "type(holder)", "r%c"),
+        ("other", "class(holder)", "r%c"),
+        ("make([1, 2])", "type(holder), dimension(:)", "r(1)%c"),
         ("3", "integer", "r"),
     ],
 )
@@ -409,16 +419,18 @@ def test_defined_assignment_leaves_access_to_callee(
     tmp_path, rhs, dtype, value, explicit_call
 ):
     statement = f"call add_to(obj, {rhs})" if explicit_call else f"obj = {rhs}"
-    interface = dedent("""\
-        interface assignment(=)
-          module procedure add_to
-        end interface""")
+    interface = write_assignment_interface("add_to")
     add_to = dedent(f"""\
         subroutine add_to(l, r)
           type(holder), intent(inout) :: l
           {dtype}, intent(in) :: r
           l%c = l%c + {value}
-        end subroutine""")
+        end subroutine
+        elemental function make(k) result(res)
+          integer, intent(in) :: k
+          type(holder) :: res
+          res%c = [real(k, 8)]
+        end function""")
     host = extract_host_code(
         prepare_step(
             tmp_path, statement, array="obj%c", extra=interface, routines=add_to
@@ -426,7 +438,9 @@ def test_defined_assignment_leaves_access_to_callee(
     )
     caller, callee = host.split("subroutineadd_to(l,r)")
     assert "resident%" not in caller
-    assert callee.index(take("l%c")) < callee.index(f"l%c=l%c+{value}")
+    # Reading an array of holders in add_to publishes all kept values.
+    access = "resident%publish()" if "dimension" in dtype else take("l%c")
+    assert callee.index(access) < callee.index(f"l%c=l%c+{value}")
 
 
 @pytest.mark.parametrize(
@@ -441,10 +455,7 @@ def test_defined_assignment_leaves_access_to_callee(
 def test_unrelated_defined_assignment_keeps_intrinsic_replacement(
     tmp_path, rhs, access
 ):
-    interface = dedent("""\
-        interface assignment(=)
-          module procedure assign_number
-        end interface""")
+    interface = write_assignment_interface("assign_number")
     assign = dedent("""\
         subroutine assign_number(l, r)
           type(holder), intent(out) :: l
@@ -509,14 +520,19 @@ def test_status_subscript_reads_old_values(tmp_path, statement):
     assert host.index(take("a")) < host.index(statement.replace(" ", ""))
 
 
-@pytest.mark.parametrize("shape", ["r(:)", "r\n  dimension :: r(:)"])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "r(:)",
+        dedent("""\
+            r
+            dimension :: r(:)"""),
+    ],
+)
 def test_assignment_from_array_overload_leaves_scalar_replacement(
     tmp_path, shape
 ):
-    interface = dedent("""\
-        interface assignment(=)
-          module procedure assign_list
-        end interface""")
+    interface = write_assignment_interface("assign_list")
     assign = dedent(f"""\
         subroutine assign_list(l, r)
           type(holder), intent(inout) :: l
@@ -535,15 +551,31 @@ def test_assignment_from_array_overload_leaves_scalar_replacement(
     assert host.index(release("obj%c")) < host.index("obj=other")
 
 
-def test_function_reads_module_component_in_bound(tmp_path):
-    made = dedent("""\
-        function made() result(to)
+@pytest.mark.parametrize(
+    ("declaration", "inquiry"),
+    [
+        ("real(8) :: work(int(obj%c(1)))", "size(work)"),
+        ("real(8) :: work(getsize())", "size(work)"),
+        ("character(len=int(obj%c(1)),kind=1) :: work", "len(work)"),
+        ("real(8) :: x(int(obj%c(1)):*)", "lbound(x,1)"),
+    ],
+)
+def test_function_reads_module_component_in_bound(
+    tmp_path, declaration, inquiry
+):
+    argument = "x" if inquiry.startswith("lbound") else ""
+    made = dedent(f"""\
+        pure integer function getsize()
+          getsize = int(obj%c(1))
+        end function
+        function made({argument}) result(to)
           type(holder) :: to
-          real(8) :: work(int(obj%c(1)))
-          to%c = [real(size(work), 8)]
+          {declaration}
+          to%c = [real({inquiry}, 8)]
         end function""")
+    statement = "obj = made(b)" if argument else "obj = made()"
     host = extract_host_code(
-        prepare_step(tmp_path, "obj = made()", array="obj%c", routines=made)
+        prepare_step(tmp_path, statement, array="obj%c", routines=made)
     )
     assert release("obj%c") not in host
-    assert host.index(take("obj%c")) < host.index("obj=made()")
+    assert host.index(take("obj%c")) < host.index("obj=made(")

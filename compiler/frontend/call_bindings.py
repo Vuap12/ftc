@@ -704,7 +704,7 @@ def find_operand_type(
     types = _OriginalTypes(analysis, scope)
     try:
         if isinstance(operand, Binding):
-            return types.read_declared_type(operand)
+            return types.read_declared_type(operand, components=True)
         if kind_of(operand) in {"Part_Ref", "Structure_Constructor"}:
             name = get_reference_name(operand)
             if analysis._find_binding(scope, name) is None:
