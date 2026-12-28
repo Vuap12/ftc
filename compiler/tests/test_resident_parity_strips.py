@@ -272,7 +272,14 @@ def test_exit_stops_only_current_strip(tmp_path, sweep):
 
 
 @pytest.mark.parametrize(
-    "action", ["cycle", "do\n                exit\n              end do"]
+    "action",
+    [
+        "cycle",
+        dedent("""\
+            do
+              exit
+            end do"""),
+    ],
 )
 def test_keep_join_when_control_stays_in_current_point(action):
     source = SWEEP.replace("if (t(", f"{action}\n              if (t(")
@@ -324,17 +331,25 @@ def test_keep_branch_to_end_of_points_or_strip_loop(sweep, counter):
     assert join_strips(text, ROUTINES) == (text, [])
 
 
+@pytest.fixture
+def private_index_sweep(sweep):
+    return sweep.replace("bi, bj, bk", "bi, bj, bk, li").replace(
+        "private(i,", "private(li,i,"
+    )
+
+
 @pytest.mark.parametrize(
     "target", ["100 li = i - bi", "li = i - bi; 100 continue"]
 )
-def test_keep_branch_target_on_unread_assignment_line(sweep, target):
-    source = (
-        sweep.replace("bi, bj, bk", "bi, bj, bk, li")
-        .replace("private(i,", "private(li,i,")
-        .replace(
-            "if (t(",
-            f"if (i == 1) go to 100\n              {target}\n              if (t(",
-        )
+def test_keep_branch_target_on_unread_assignment_line(
+    private_index_sweep, target
+):
+    source = private_index_sweep.replace(
+        "if (t(",
+        dedent(f"""\
+            if (i == 1) go to 100
+            {target}
+            if (t("""),
     )
     text = serialize(source)
     assert join_strips(text, ROUTINES) == (text, [])
@@ -367,13 +382,10 @@ def test_keep_function_calls_that_cancel_in_strip_bound(sweep, call):
     assert join_strips(text, ROUTINES) == (text, [])
 
 
-def test_keep_function_call_in_unread_assignment(sweep):
-    source = (
-        sweep.replace("integer :: n", "integer, external :: f\n  integer :: n")
-        .replace("bi, bj, bk", "bi, bj, bk, li")
-        .replace("private(i,", "private(li,i,")
-        .replace("if (t(", "li = bi + f()\n              if (t(")
-    )
+def test_keep_function_call_in_unread_assignment(private_index_sweep):
+    source = private_index_sweep.replace(
+        "integer :: n", "integer, external :: f\n  integer :: n"
+    ).replace("if (t(", "li = bi + f()\n              if (t(")
     text = serialize(source)
     assert join_strips(text, ROUTINES) == (text, [])
 
