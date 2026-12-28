@@ -338,6 +338,10 @@ def test_where_statement_asks_its_mask_of_each_element():
             "where (a(1:n-1, 1) > 0) a(2:n, 1) = 0",
             "it reads other elements of a than it assigns",
         ),
+        (
+            "if (n > 1) where (a(1:n-1, 1) > 0) a(2:n, 1) = 0",
+            "it reads other elements of a than it assigns",
+        ),
     ],
 )
 def test_statement_that_nest_would_not_repeat_exactly_stays(statement, reason):
@@ -748,23 +752,31 @@ def test_preparation_records_assignments_that_where_and_forall_keep(tmp_path):
     assert CONSTRUCTS_SOURCE.read_text() == CONSTRUCTS
 
 
-def test_kept_construct_leaves_lowering_around_it_unchanged(tmp_path):
-    source = dedent("""\
+def write_integer_source(statement):
+    """Write the module `work` with `statement` from line 7 on."""
+    return dedent("""\
         module work
           implicit none
         contains
           subroutine step(a, b, n)
             integer, intent(in) :: n, b(n, n)
             integer, intent(inout) :: a(n, n)
+        @STATEMENT@
+          end subroutine step
+        end module work
+        """).replace("@STATEMENT@", statement)
+
+
+def test_kept_construct_leaves_lowering_around_it_unchanged(tmp_path):
+    source = write_integer_source(
+        dedent("""\
             a(1, 1) = sum(b)
             a = a - b
             where (b > 0)
               a = b
             end where
-            where (b < 0) a = 2 * b
-          end subroutine step
-        end module work
-        """)
+            where (b < 0) a = 2 * b""")
+    )
     prepared, _ = prepare_sources(
         tmp_path, {"work.f90": source}, ("work::step",)
     )
@@ -816,3 +828,83 @@ def test_unselected_routine_keeps_constructs_without_record():
         CONSTRUCTS,
         [],
     )
+
+
+@pytest.mark.parametrize(
+    ("statement", "line"),
+    [
+        ("if (n > 1) where (b > 0) a = b", 7),
+        (
+            dedent("""\
+                if (n > 1) &
+                  where (b > 0) &
+                  a = b"""),
+            7,
+        ),
+        ("if (n > 1) where (b(:,1) > 0) a(:,1) = b(:,1)", 7),
+        (
+            dedent("""\
+                if (n > 1) then
+                  where (b > 0) a = b
+                end if"""),
+            8,
+        ),
+        ("if (n > 1) a = b", 7),
+        ("where (b > 0) a = b", 7),
+    ],
+    ids=["whole", "continued", "section", "block", "assignment", "where"],
+)
+def test_one_line_statement_becomes_entry_with_record(
+    tmp_path, statement, line
+):
+    prepared, _ = prepare_sources(
+        tmp_path, {"work.f90": write_integer_source(statement)}, ("work::step",)
+    )
+    row = prepared["selection"]
+    assert (row["entries"], row["nests"], row["rejected"]) == (1, 1, [])
+    (record,) = prepared["array_statements"]
+    assert (record["line"], record["lowered"]) == (line, True)
+    assert prepared["section_operations"] == []
+
+
+@pytest.mark.parametrize("condition", ["", "if (n > 1) "])
+def test_where_statement_that_reads_what_it_assigns_stays_with_one_reason(
+    tmp_path, condition
+):
+    statement = f"{condition}where (a(1:n-1,1) > 0) a(2:n,1) = 0"
+    prepared, _ = prepare_sources(
+        tmp_path, {"work.f90": write_integer_source(statement)}, ("work::step",)
+    )
+    assert prepared["selection"]["entries"] == 0
+    (record,) = prepared["array_statements"]
+    assert (record["line"], record["reason"]) == (
+        7,
+        "it reads other elements of a than it assigns",
+    )
+    assert prepared["section_operations"] == []
+
+
+# Assigning any element changes the second condition.
+@pytest.mark.parametrize("condition", ["n > 1", "all(a == 9) .and. n > 1"])
+def test_condition_is_evaluated_once_around_nest_of_where_statement(
+    tmp_path, condition
+):
+    source = write_integer_source(f"if ({condition}) where (b > 0) a = b")
+    rewritten, (record,) = lower_array_statements(source, ["work::step"])
+    assert record.get("lowered")
+
+    main = dedent("""\
+        program main
+          use work
+          implicit none
+          integer :: a(2, 2), single(1, 1)
+          a = 9
+          call step(a, reshape([2, 0, -1, 4], [2, 2]), 2)
+          print *, a
+          single = 9
+          call step(single, reshape([5], [1, 1]), 1)
+          print *, single
+        end program
+        """)
+    before, after = run_before_and_after(tmp_path, source, main, rewritten)
+    assert before == after == ["2", "9", "9", "4", "9"]
