@@ -553,6 +553,7 @@ class GeneratedFile(NamedTuple):
 
     # The hashes of the names in the text, by pattern and then in order.
     # For a module of an **Entry**, the first is that of its own name.
+    # The hash of a copy is not one of them: the text has its source instead.
     hashes: tuple[str, ...]
 
 
@@ -570,10 +571,10 @@ class GroupKey(NamedTuple):
 
 class FileGroup(NamedTuple):
     """
-    Generated files that share the hash in their paths, or one file on its own.
+    Generated files that belong together, or one file on its own.
 
     An **Entry**'s files and the module of its **Entry nests** form a group,
-    and so do the copies of one source.
+    and so do the copies of one source, with or without a hash in their names.
     """
 
     identity: str
@@ -581,7 +582,8 @@ class FileGroup(NamedTuple):
     # None for files of no **Entry**.
     entry: EntryKey | None
 
-    # By path, with the hash masked.
+    # By path, with the hash masked. The path of a copy whose name has no hash
+    # is written as if it had one.
     files: dict[str, GeneratedFile]
 
     def describe(self, file: GeneratedFile) -> str:
@@ -814,8 +816,8 @@ def read_hashed_paths(records: Sequence[Mapping[str, str]]) -> dict[str, str]:
     """
     Read the path with a hash for each source that the compiler rewrote.
 
-    Its path has none if it was the first of its name, and which source is the
-    first can differ between the sides.
+    The first rewritten source of a name has none in its own path, and which
+    one is the first can differ between the sides.
     """
     from compiler.resident.files import make_distinct_name
 
@@ -835,6 +837,7 @@ def read_group_key(
     """
     Read which group the file at `path` belongs to.
 
+    The path of a copy has a hash here, even if its name has none.
     `entry_hashes` gives the hash of an **Entry** by its first digits, and
     `sources` the source by the hash of its copies.
     """
@@ -902,9 +905,9 @@ def read_file_groups(side: Side) -> dict[str, list[FileGroup]]:
 
     try:
         entries = read_entry_keys(preparation)
-        records = json.loads((preparation / "prepared.json").read_text())
-        sources = read_copied_sources(records["sources"], side_root)
-        hashed_paths = read_hashed_paths(records["sources"])
+        prepared = json.loads((preparation / "prepared.json").read_text())
+        sources = read_copied_sources(prepared["sources"], side_root)
+        hashed_paths = read_hashed_paths(prepared["sources"])
     except (
         AttributeError,
         KeyError,
