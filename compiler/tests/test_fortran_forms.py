@@ -2,6 +2,7 @@
 
 import subprocess
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 from fparser.two.utils import FortranSyntaxError
@@ -414,20 +415,18 @@ def test_lowering_checks_contiguous_shape(
         lower_file(write_module(tmp_path, routine), "fill")
 
 
-@pytest.mark.parametrize(
-    ("selector", "alias", "rank", "indices"),
-    [
-        (None, "abs", 1, "i"),
-        (None, "abs", 2, "i, 1"),
-        ("v(:)", "w", 1, "i"),
-        ("(v)", "w", 1, "i"),
-        ("v(:)", "abs", 1, "i"),
-        ("v(:, :)", "abs", 2, "i, 1"),
-    ],
-)
+@pytest.mark.parametrize("alias", ["w", "abs"])
+@pytest.mark.parametrize("rank", [1, 2])
+@pytest.mark.parametrize("form", ["direct", "section", "expression"])
 def test_direct_and_nested_rank_associates_keep_nest_on_host(
-    tmp_path, selector, alias, rank, indices
+    tmp_path, form, rank, alias
 ):
+    indices = "i" if rank == 1 else "i, 1"
+    selector = {
+        "direct": None,
+        "section": "v(:)" if rank == 1 else "v(:, :)",
+        "expression": "(v)",
+    }[form]
     rank_name = "v" if selector else alias
     opening = f"associate ({alias} => {selector})" if selector else ""
     closing = "end associate" if selector else ""
@@ -470,33 +469,40 @@ def test_separate_attribute_on_mixed_ranks_keeps_fixed_rank_check(tmp_path):
     assert "specification effect unavailable: Intent_Stmt" in fill.issues
 
 
+class TypeGuardCase(NamedTuple):
+    """What SELECT TYPE names and whether the loop uses the rank associate."""
+
+    dtype: str
+    association: str
+    array: str
+    depends: bool
+
+
 @pytest.mark.parametrize(
-    ("dtype", "association", "array", "depends"),
+    "case",
     [
-        ("real", "w => obj", "v", True),
-        ("class(*)", "w => v", "w", True),
-        ("class(*)", "abs => v", "abs", True),
-        ("real", "v => obj", "v", False),
+        TypeGuardCase("real", "w => obj", "v", depends=True),
+        TypeGuardCase("class(*)", "w => v", "w", depends=True),
+        TypeGuardCase("class(*)", "abs => v", "abs", depends=True),
+        TypeGuardCase("real", "v => obj", "v", depends=False),
     ],
 )
-def test_select_type_keeps_rank_rejection(
-    tmp_path, dtype, association, array, depends
-):
+def test_select_type_keeps_rank_rejection(tmp_path, case):
     source = dedent(f"""\
         module m
         implicit none
         contains
         subroutine fill(x, a, obj)
-          {dtype} :: x(..)
+          {case.dtype} :: x(..)
           real, intent(out) :: a(:)
           class(*) :: obj(:)
           integer :: i
           select rank (v => x)
           rank (1)
-            select type ({association})
+            select type ({case.association})
             type is(real)
-              do i = 1, size({array})
-                a(i) = {array}(i)
+              do i = 1, size({case.array})
+                a(i) = {case.array}(i)
               end do
             end select
           end select
@@ -505,7 +511,7 @@ def test_select_type_keeps_rank_rejection(
         """)
     prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
     assert prepared["selection"]["entries"] == 0
-    if depends:
+    if case.depends:
         (rejected,) = prepared["selection"]["rejected"]
         assert "assumed-rank" in rejected["reason"]
     else:

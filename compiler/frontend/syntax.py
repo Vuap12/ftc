@@ -37,7 +37,7 @@ from fparser.common.readfortran import (
     Line,
 )
 from fparser.common.splitline import splitquote
-from fparser.two import Fortran2003 as F
+from fparser.two import Fortran2003 as fortran2003
 from fparser.two.Fortran2003 import (
     Dummy_Arg_Name_List,  # pyright: ignore[reportAttributeAccessIssue]
     End_Select_Stmt,
@@ -219,11 +219,11 @@ class _AssociationScope(ScopingRegionMixin):
         return f"associate:{id(self)}"
 
 
-class Associate_Stmt(F.Associate_Stmt, _AssociationScope):
+class Associate_Stmt(fortran2003.Associate_Stmt, _AssociationScope):
     """Open the scope of the aliases after reading their selectors."""
 
 
-class Select_Type_Stmt(F.Select_Type_Stmt, _AssociationScope):
+class Select_Type_Stmt(fortran2003.Select_Type_Stmt, _AssociationScope):
     """Open the scope of the type associate."""
 
 
@@ -790,14 +790,23 @@ def _declare_in_scopes(
 
     # fparser looks up both opening statements in the module directly.
     # Its own rules do not open scopes for these associate names.
-    associate, select_type = F.Associate_Stmt, F.Select_Type_Stmt
-    F.Associate_Stmt, F.Select_Type_Stmt = Associate_Stmt, Select_Type_Stmt
+    associate, select_type = (
+        fortran2003.Associate_Stmt,
+        fortran2003.Select_Type_Stmt,
+    )
+    fortran2003.Associate_Stmt, fortran2003.Select_Type_Stmt = (
+        Associate_Stmt,
+        Select_Type_Stmt,
+    )
     SYMBOL_TABLES.enter_scope = enter_declaring
     try:
         yield
     finally:
         del SYMBOL_TABLES.enter_scope
-        F.Associate_Stmt, F.Select_Type_Stmt = associate, select_type
+        fortran2003.Associate_Stmt, fortran2003.Select_Type_Stmt = (
+            associate,
+            select_type,
+        )
 
 
 def _read_scope_names(scope: SymbolTable) -> _ScopeNames:
@@ -1869,24 +1878,28 @@ class AttributeStatements:
         return self.names_by_kind.get("Contiguous_Stmt", set())
 
 
+def _read_attribute_specs(statement: Base) -> dict[str, Base | None]:
+    """Read each Dummy name in order and any shape its statement gives."""
+    kind = kind_of(statement)
+    if kind in ARRAY_ATTRIBUTES:
+        return get_array_specs(statement)
+    if kind in _DUMMY_ATTRIBUTES:
+        return dict.fromkeys(list_entity_names(statement))
+    return {}
+
+
 def read_attribute_statements(spec: Base | None) -> AttributeStatements:
     """Collect names and assumed ranks given by separate Dummy attributes."""
     attributes = AttributeStatements()
     for statement in list_children(spec):
-        kind = kind_of(statement)
-        if kind in ARRAY_ATTRIBUTES:
-            specs = get_array_specs(statement)
-            names = list(specs)
+        if specs := _read_attribute_specs(statement):
+            kind = kind_of(statement)
+            attributes.names_by_kind.setdefault(kind, set()).update(specs)
             attributes.assumed_rank.update(
                 (name, shape)
                 for name, shape in specs.items()
                 if isinstance(shape, Assumed_Rank_Spec)
             )
-        elif kind in _DUMMY_ATTRIBUTES:
-            names = list_entity_names(statement)
-        else:
-            continue
-        attributes.names_by_kind.setdefault(kind, set()).update(names)
     return attributes
 
 
@@ -1910,12 +1923,8 @@ def _inherit_declarations(header: Base) -> Iterator[Base]:
             "External_Stmt",
         }:
             declared = list_declared_names(statement)
-        elif kind in _DUMMY_ATTRIBUTES:
-            declared = list_entity_names(statement)
-        elif kind in ARRAY_ATTRIBUTES:
-            declared = list(get_array_specs(statement))
         else:
-            continue
+            declared = list(_read_attribute_specs(statement))
 
         if names.isdisjoint(declared):
             continue
