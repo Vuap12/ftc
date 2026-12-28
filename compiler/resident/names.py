@@ -45,6 +45,7 @@ from compiler.frontend.syntax import (
     find_part,
     find_result_type_spec,
     get_array_specs,
+    get_assignment_target,
     get_extended_type,
     get_keyword_argument,
     get_literal_kind,
@@ -1376,6 +1377,23 @@ class VisibleNames:
         return self.look_in_unit((node,), self.modules)
 
 
+def list_statement_functions(routine: Routine) -> set[str]:
+    """
+    List the lower-case names that the statements of a routine or its hosts
+    may define as statement functions: ``{"f"}`` for ``f(x) = 2 * x``.
+
+    The parser reads such a statement as an assignment to an element.
+    """
+    return {
+        get_reference_name(target)
+        for node in routine.chain
+        if kind_of(node) != "Module"
+        for statement in list_children(find_part(node, "Execution_Part"))
+        if kind_of(statement) == "Assignment_Stmt"
+        and kind_of(target := get_assignment_target(statement)) == "Part_Ref"
+    }
+
+
 class Names(VisibleNames):
     """
     What the scopes of one routine declare, and what reaches them from
@@ -1395,6 +1413,11 @@ class Names(VisibleNames):
         self.scope = scope
         self.dummies = set(list_dummy_names(scope.node))
         self.node = scope.node
+
+    @cached_property
+    def statement_functions(self) -> set[str]:
+        """Names that may refer to statement functions in this routine."""
+        return list_statement_functions(self.scope)
 
     def look_at(self, at: Base) -> VisibleNames:
         """Look up names from enclosing BLOCKs out to the routine and hosts."""
