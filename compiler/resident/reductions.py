@@ -190,6 +190,7 @@ from compiler.resident.routines import (
     read_line_span,
 )
 from compiler.resident.switches import write_switch, write_switch_test
+from compiler.scopes.line_maps import GivenLines
 from compiler.scopes.resident_syntax import (
     DO_CONSTRUCT,
     DO_STATEMENT,
@@ -5263,7 +5264,11 @@ def lower_reductions(
     routines = Selected.make(routines)
     if split_sources is None:
         split_sources = SplitSources([text, *sources])
+
+    # The records of the nests that a split left name lines of the split text.
+    given = GivenLines(text)
     text, split = _split_accumulations(text, routines, sources, split_sources)
+    given.follow(text)
     rewrite = Rewrite.begin(text, routines)
     if rewrite is None:
         return text, list(split)
@@ -5290,7 +5295,7 @@ def lower_reductions(
             kept_values[scope.qualified] = cells
 
         reductions.rewrite(cells, numbers)
-        records += reductions.records
+        records += map(given.write_given_line, reductions.records)
 
     # A stated order is used or not; either way the line has done its work.
     # A marker line inside a replaced nest cannot occur: nests with directives
