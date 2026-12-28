@@ -261,7 +261,7 @@ def test_malformed_statements_fail_parsing(statement):
 
 
 def check_rank_rejection(tmp_path, prepared):
-    """Check that the only Nest stays on the host with a reason."""
+    """The only Nest stays on the host with a recorded reason."""
     assert prepared["selection"]["entries"] == 0
     (rejected,) = prepared["selection"]["rejected"]
     assert "assumed-rank" in rejected["reason"]
@@ -324,7 +324,7 @@ def test_branch_calling_helper_that_reads_assumed_rank(tmp_path, function):
 
 
 @pytest.mark.parametrize("target", ["v(i)", "a(i)"])
-def test_pure_routine_keeps_rank_access_at_caller(tmp_path, target):
+def test_pure_rank_access_avoids_runtime_calls(tmp_path, target):
     source = dedent(f"""\
         module m
         implicit none
@@ -712,10 +712,23 @@ FORWARD = RankCall(
 )
 
 
-@pytest.mark.parametrize("selection", [("m::fill",), BETWEEN_ENTRIES.routines])
-def test_caller_takes_array_before_assumed_rank_call(tmp_path, selection):
+@pytest.mark.parametrize(
+    ("selection", "prefix"),
+    [
+        (("m::fill",), ""),
+        (BETWEEN_ENTRIES.routines, ""),
+        (BETWEEN_ENTRIES.routines, "pure "),
+    ],
+)
+def test_caller_takes_array_before_assumed_rank_call(
+    tmp_path, selection, prefix
+):
+    source = (ASSUMED_RANK / BETWEEN_ENTRIES.module).read_text()
+    header = "subroutine update(values)"
     prepared, texts = prepare_sources(
-        tmp_path, (ASSUMED_RANK / BETWEEN_ENTRIES.module,), selection
+        tmp_path,
+        {BETWEEN_ENTRIES.module: source.replace(header, prefix + header)},
+        selection,
     )
     assert prepared["selection"]["entries"] == 2
     before, _ = texts[BETWEEN_ENTRIES.module].lower().split("call update(")
@@ -798,7 +811,8 @@ def test_rank_associate_published_before_control_expression(
         FORWARD.routines,
     )
     _, after = texts[FORWARD.module].lower().split("call triple(v)")
-    before, _ = after.split("call resident%publish()", 1)
+    before, published = after.split("call resident%publish()", 1)
+    assert replacement.splitlines()[0] in published
     assert "v(1)" not in before
     assert "maxval(v)" not in before
 
