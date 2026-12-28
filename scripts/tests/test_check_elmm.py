@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
-from itertools import combinations, product, starmap
+from itertools import combinations, product
 from pathlib import Path
 from textwrap import dedent
 from typing import NamedTuple
@@ -1029,27 +1029,46 @@ def write_same_source(folder, *entries):
     return write_entries(folder, *entries, source=source)
 
 
-class PairedCase(NamedTuple):
-    """An **Entry** of both sides beside another one."""
+# The lines of two **Entries** in the head, by what happened to its source.
+# In the base, they are at lines 10 and 20.
+HEAD_LINES = {
+    "same": (10, 20),
+    # The first takes the line of the second.
+    "moved": (20, 30),
+    # Each takes the line of the other.
+    "reordered": (20, 10),
+}
 
-    # How the source of the head differs. It is the "same", or both "moved" so
-    # that one takes the lines of the other, or they are "reordered" as well.
+
+class PairedCase(NamedTuple):
+    """An **Entry** of both sides and another one beside it."""
+
+    # A key of `HEAD_LINES`.
     source: str
 
-    # What differs between the two.
-    apart: frozenset[str]
+    # Which of "routine", "text" and "cuda" differ between the two.
+    # The text is that of their nests in the source.
+    apart: tuple[str, ...]
 
-    # What changed in the **Entry**. The text is that of its nests.
+    # What changed in the **Entry**: "nothing", "cuda" or "text".
     change: str
 
-    # Which sides have the other one.
+    # Which sides have the other one: "both", "base" or "head".
     other: str
 
-    # Whether the **Entry** comes before the other one in the base.
-    first: bool
+    # Which of the two the **Entry** is in the base: "first" or "second".
+    position: str
 
-    def has_answer(self):
+    def format(self) -> str:
+        """Write the choices as a test ID."""
+        apart = "+".join(self.apart) or "alike"
+        return "-".join(
+            (self.source, apart, self.change, self.other, self.position)
+        )
+
+    def has_answer(self) -> bool:
         """Say whether the files tell which **Entry** is the same."""
+        # The text cannot change in a source that is the same.
         if self.source == "same":
             return self.change != "text"
         if "routine" in self.apart:
@@ -1064,62 +1083,63 @@ class PairedCase(NamedTuple):
             "text" in self.apart or self.other == "base"
         )
 
-    def write(self, folder, side):
+    def write(self, folder: Path, side: str) -> Side:
         """Write the preparation of the base or the head."""
-        digit = {"base": "a", "head": "b"}[side]
-        change = self.change if side == "head" else "nothing"
-        source = self.source if side == "head" else "same"
-        lines = [10, 20] if source == "same" else [20, 30]
-        if self.first == (source == "reordered"):
-            lines.reverse()
+        digit, lines, change, last = "a", (10, 20), "nothing", "\n"
+        if side == "head":
+            digit, lines, change = "b", HEAD_LINES[self.source], self.change
 
-        text = THIRD if change == "text" else FIRST
-        other_text = SECOND if "text" in self.apart else FIRST
+            # Two **Entries** with the same text can exchange their lines.
+            if self.source != "same":
+                last = "! changed\n"
+
+        line, other_line = lines if self.position == "first" else lines[::-1]
         entry = Written(
             digit * 11 + "1",
-            lines[0],
+            line,
             FIRST,
             "x = 3;\n" if change == "cuda" else ONE,
         )
         other = Written(
             digit * 11 + "2",
-            lines[1],
+            other_line,
             FIRST,
             TWO if "cuda" in self.apart else ONE,
             routine="m::other" if "routine" in self.apart else "m::step",
         )
-        texts = {lines[0]: text, lines[1]: other_text}
+        texts = {
+            line: THIRD if change == "text" else FIRST,
+            other_line: SECOND if "text" in self.apart else FIRST,
+            40: last,
+        }
         return write_entries(
             folder / side,
             entry,
             *([other] if self.other in ("both", side) else []),
-            source="".join(texts.get(line, "\n") for line in range(1, 31)),
+            source="".join(texts.get(index, "\n") for index in range(1, 41)),
         )
 
 
+# Every choice of properties, from none to all three.
+APART = [
+    properties
+    for count in range(4)
+    for properties in combinations(("routine", "text", "cuda"), count)
+]
 PAIRED_CASES = [
     case
-    for case in starmap(
-        PairedCase,
-        product(
-            ("same", "moved", "reordered"),
-            [
-                frozenset(properties)
-                for count in range(4)
-                for properties in combinations(
-                    ("routine", "text", "cuda"), count
-                )
-            ],
-            ("nothing", "cuda", "text"),
-            ("both", "base", "head"),
-            (False, True),
-        ),
+    for values in product(
+        HEAD_LINES,
+        APART,
+        ("nothing", "cuda", "text"),
+        ("both", "base", "head"),
+        ("first", "second"),
     )
-    if case.has_answer()
+    if (case := PairedCase(*values)).has_answer()
 ]
 
 
-@pytest.mark.parametrize("case", PAIRED_CASES)
+@pytest.mark.parametrize("case", PAIRED_CASES, ids=PairedCase.format)
 def test_entry_pairs_with_itself_beside_other(tmp_path, capsys, case):
     compare_files(case.write(tmp_path, "base"), case.write(tmp_path, "head"))
 
