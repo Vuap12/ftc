@@ -753,8 +753,18 @@ class _ArrayUses:
 
             # An elemental function declares a scalar result even for a
             # call on an array.
-            for argument in site.call.actuals:
-                actual = self._find_operand_type(get_actual_value(argument))
+            arguments = (
+                list_operands(site.node)
+                if site.call.implicit_binding
+                else [get_actual_value(arg) for arg in site.call.actuals]
+            )
+            if site.call.receiver is not None and any(
+                target.passed is not None
+                for target in site.call.callees.routines
+            ):
+                arguments.append(site.call.receiver)
+            for argument in arguments:
+                actual = self._find_operand_type(argument)
                 if actual is None:
                     return None
                 if actual.rank:

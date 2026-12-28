@@ -99,6 +99,10 @@ def observe(array):
 
 def check_access_before(host, statement, array, access):
     """Check the access and rule out a conflicting release or download."""
+    if access is None:
+        assert "resident%" not in host
+        return
+
     assert host.index(access(array)) < host.index(statement.replace(" ", ""))
     if access == release:
         assert take(array) not in host
@@ -1062,10 +1066,7 @@ def test_assignment_uses_visible_interfaces(
         routines=routines,
         modules=modules,
     )
-    if caller_access is None:
-        assert "resident%" not in host
-    else:
-        check_access_before(host, statement, "obj%c", caller_access)
+    check_access_before(host, statement, "obj%c", caller_access)
 
 
 @pytest.mark.parametrize(
@@ -1108,10 +1109,8 @@ def test_assignment_uses_accessible_bindings(
             )
         )
         caller = host.split("subroutineadd_to(l,r)")[0]
-    if public or not imports:
-        assert "resident%" not in caller
-    else:
-        check_access_before(caller, statement, "obj%c", release)
+    caller_access = None if public or not imports else release
+    check_access_before(caller, statement, "obj%c", caller_access)
 
 
 @pytest.mark.parametrize(
@@ -1167,10 +1166,7 @@ def test_assignment_generic_belongs_to_extension(
         routines=routines,
         modules=modules,
     )
-    if caller_access is None:
-        assert "resident%" not in host
-    else:
-        check_access_before(host, statement, array, caller_access)
+    check_access_before(host, statement, array, caller_access)
 
 
 @pytest.mark.parametrize("explicit_call", [False, True])
@@ -1198,3 +1194,47 @@ def test_inherited_assignment_uses_overriding_binding(tmp_path, explicit_call):
     caller, _, child = host.partition("subroutineadd_child(l,r)")
     assert "resident%" not in caller.split("endsubroutine")[0]
     check_access_before(child, "l%c = l%c + r%c", "l%c", take)
+
+
+@pytest.mark.parametrize(
+    ("binding", "rhs"),
+    [
+        ("", "values%make()"),
+        (", pass(self)", "values%make()"),
+        (", nopass", "single%make(values)"),
+        ("", "make(values)"),
+        ("", "+values"),
+        ("", ".build. values"),
+    ],
+)
+def test_elemental_binding_sets_assignment_rank(tmp_path, binding, rhs):
+    extra = dedent(f"""\
+        type factory
+        contains
+          procedure{binding} :: make
+        end type
+        type(factory) :: values(2), single
+        interface operator(+)
+          module procedure make
+        end interface
+        interface operator(.build.)
+          module procedure make
+        end interface
+        {write_assignment_interface("add_to")}""")
+    routines = dedent(f"""\
+        {write_add_to("type(holder)", "integer, dimension(:)", "r(1)")}
+        elemental function make(self) result(v)
+          class(factory), intent(in) :: self
+          integer :: v
+          v = 1
+        end function""")
+    host = extract_host_code(
+        prepare_step(
+            tmp_path,
+            f"obj = {rhs}",
+            array="obj%c",
+            extra=extra,
+            routines=routines,
+        )
+    )
+    check_access_in_add_to(host, take("l%c"), "r(1)")
