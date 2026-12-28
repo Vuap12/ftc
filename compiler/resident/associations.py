@@ -257,17 +257,13 @@ def expand_associations(
             return text, records
 
         first, last = read_line_span(written)
+        replacement = _write_out(written, lines)
         text = "".join(
-            apply_edits(lines, [Edit(first, last, _write_out(written, lines))])
+            apply_edits(lines, [Edit(first, last, list(replacement.values()))])
         )
 
-        # The lines that are left of the construct are those of its body.
-        body_first, body_last = _read_body_span(written)
-        given = [
-            *given[: first - 1],
-            *given[body_first - 1 : body_last],
-            *given[last:],
-        ]
+        # Keep the original line of each body statement and branch target.
+        given[first - 1 : last] = [given[number - 1] for number in replacement]
 
 
 def _walk_constructs(
@@ -340,7 +336,10 @@ def write_out_association(
     return (
         None
         if construct is None
-        else Edit(*read_line_span(construct), _write_out(construct, lines))
+        else Edit(
+            *read_line_span(construct),
+            list(_write_out(construct, lines).values()),
+        )
     )
 
 
@@ -376,15 +375,10 @@ def _find_reason_to_keep(
     ``lines`` those of its source. Returns None where the construct's
     associate names may be written out.
     """
-    # Writing out the body would remove either branch target.
-    if get_label(get_association_header(construct)) is not None or (
-        get_label(construct.content[-1]) is not None
-    ):
-        return "a label names the ASSOCIATE or END ASSOCIATE statement"
-
+    associations = _list_construct_associations(construct)
     subscripted: set[str] = set()
     bases: set[str] = set()
-    for name, selector in _list_construct_associations(construct):
+    for name, selector in associations:
         if _may_call_function(selector, construct, scopes):
             return f"the selector of {name} may call a function: {collapse_blanks(selector)}"
 
@@ -449,7 +443,7 @@ def _find_reason_to_keep(
     reach = {name: scopes.find_reach(name, construct) for name in subscripted}
     through_pointers = sorted(
         str(name).lower()
-        for name, selector in _list_construct_associations(construct)
+        for name, selector in associations
         if scopes.may_go_through_pointer(read_path(selector) or [], construct)
     )
     calls = (Reach.CALLS in reach.values() or bool(through_pointers)) and (
@@ -472,7 +466,7 @@ def _find_reason_to_keep(
     # Written where an inner scope gives names anew, a selector would read the
     # names that the scope hides.
     # A use of an associate name that it hides is a use of the inner one.
-    aliases = set(list_associate_names(construct))
+    aliases = {str(item.name).lower() for item in associations}
     for inner in _list_inner_scopes(construct, scopes):
         # Text substitution cannot distinguish an alias from a keyword
         # or construct name in SELECT RANK and its guards.
@@ -487,7 +481,7 @@ def _find_reason_to_keep(
                 return "an associate name occurs in the SELECT RANK syntax"
 
         used = set(list_names_in(inner.region))
-        for name, selector in _list_construct_associations(construct):
+        for name, selector in associations:
             hidden = inner.names & set(list_names_in(selector))
             if hidden and str(name).lower() in used - inner.names:
                 return f"the selector of {name} reads {', '.join(sorted(hidden))}, which an inner scope hides"
@@ -1472,12 +1466,14 @@ def list_changed_names(statement: Base, scopes: Scopes) -> Changes:
     )
 
 
-def _write_out(construct: Base, lines: Sequence[str]) -> list[str]:
+def _write_out(construct: Base, lines: Sequence[str]) -> dict[int, str]:
     """
     Write the lines of a construct's body with each associate name replaced by
     its selector.
 
-    The lines of the ASSOCIATE and the END ASSOCIATE statement are left out.
+    Return each replacement line under its source line number, in order.
+    ASSOCIATE and END ASSOCIATE disappear except for any labels, which
+    stay on CONTINUE statements.
     The selectors of an inner construct are written out too:
 
         associate(p => points(j))
@@ -1540,7 +1536,18 @@ def _write_out(construct: Base, lines: Sequence[str]) -> list[str]:
             lines[number - 1], lambda code: pattern.sub(replace, code)
         )
 
-    return [write_line(number) for number in range(body_first, body_last + 1)]
+    written: dict[int, str] = {}
+
+    def keep_label(statement: Base) -> None:
+        """Leave a branch target where the original statement stood."""
+        if (label := get_label(statement)) is not None:
+            written[read_line_span(statement)[0]] = f"{label} continue\n"
+
+    keep_label(get_association_header(construct))
+    for number in range(body_first, body_last + 1):
+        written[number] = write_line(number)
+    keep_label(construct.content[-1])
+    return written
 
 
 def _read_body_span(construct: Base) -> tuple[int, int]:

@@ -38,6 +38,7 @@ def prepare_fill(tmp_path, source):
     return prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
 
 
+@pytest.mark.parametrize("before", [False, True])
 @pytest.mark.parametrize(
     ("statement", "b_is_contiguous"),
     [
@@ -47,14 +48,15 @@ def prepare_fill(tmp_path, source):
     ],
 )
 def test_contiguous_applies_only_to_listed_names(
-    tmp_path, statement, b_is_contiguous
+    tmp_path, statement, b_is_contiguous, before
 ):
     path = write_module(
         tmp_path,
         dedent(f"""\
         subroutine fill(a, b)
+        {statement if before else ""}
         real, intent(inout) :: a(:), b(:)
-        {statement}
+        {"" if before else statement}
         integer :: i
         do i = 1, 10
           a(i) = b(i)
@@ -360,8 +362,9 @@ def test_outer_associate_keeps_rank_keywords(tmp_path, alias):
     check_rank_source(tmp_path, source)
 
 
-def test_branch_to_associate_inside_rank_guard(tmp_path):
-    source = dedent("""\
+@pytest.mark.parametrize("opening", [True, False])
+def test_branch_to_associate_inside_rank_guard(tmp_path, opening):
+    source = dedent(f"""\
         module m
         implicit none
         contains
@@ -370,18 +373,39 @@ def test_branch_to_associate_inside_rank_guard(tmp_path):
           integer :: i
           select rank (x)
           rank (1)
-            go to 10
-        10  associate (b => x)
+            {"go to 10" if opening else ""}
+        {"10" if opening else ""}  associate (b => x)
               do i = 1, 10
                 b(i) = b(i) + a(i)
               end do
-              go to 20
-        20  end associate
+              {"" if opening else "go to 20"}
+        {"" if opening else "20"}  end associate
           end select
         end subroutine
         end module
         """)
     check_rank_source(tmp_path, source)
+
+
+def test_unused_associate_labels_keep_fixed_rank_entry(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(a)
+          real :: a(:)
+          integer :: i
+        10 associate (v => a)
+          do i = 1, 10
+            v(i) = v(i) + 1
+          end do
+        20 end associate
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_fill(tmp_path, source)
+    assert prepared["selection"]["entries"] == 1
+    check_prepared_fortran(tmp_path, prepared)
 
 
 @pytest.mark.parametrize("alias", ["v", "resident"])
