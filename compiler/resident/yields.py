@@ -617,7 +617,8 @@ def _collect_access_statements(
         if gather != (owner is not None):
             continue
 
-        key = owner if owner is not None else routine
+        # Keep the module on the owner until we know which entries it gained.
+        key = finding["routine"].rsplit("::", 1)[0] if gather else routine
         statements.setdefault(key, []).append(" ".join(finding["text"].split()))
 
     return statements
@@ -633,7 +634,7 @@ def collect_statements(
 def collect_gather_statements(
     audit: Iterable[Mapping[str, Any]],
 ) -> dict[str, list[str]]:
-    """Collect host statements in gathers by the routine that owns them."""
+    """Collect gather statements by their owner's full **Routine key**."""
     return _collect_access_statements(audit, gather=True)
 
 
@@ -727,13 +728,13 @@ def compare(
     # A loop that no longer runs its iterations at once costs time and nothing
     # else: no nest is lost.
     now_sequential = Counter(found["sequential"])
-    routines_with_added_entry: set[str] = set()
+    added_owners: set[str] = set()
     if entries is not None:
         # Without a partner for every earlier entry, compare routine totals.
         removed = {_drop_module(key.routine) for key in entries.removed}
         for entry in entries.added:
             routine = _drop_module(entry.key.routine)
-            routines_with_added_entry.add(routine)
+            added_owners.add(entry.key.routine)
             if entry.sequential_loops and routine not in removed:
                 now_sequential[routine] -= entry.sequential_loops
                 added_sequential.append(entry.format())
@@ -751,12 +752,22 @@ def compare(
         lambda routine: format_statements(statements, routine),
     )
 
+    # Yields combine same-named routines.
+    # A gather in one module cannot claim an addition in another as its cost.
+    gather_cost_in = {_drop_module(owner) for owner in added_owners}
+    gathers: dict[str, list[str]] = {}
+    for owner, lines in gather_statements.items():
+        routine = _drop_module(owner)
+        gathers.setdefault(routine, []).extend(lines)
+        if owner not in added_owners:
+            gather_cost_in.discard(routine)
+
     compare_counts(
         found["gather_accesses"],
         before["gather_accesses"],
         "gather runs {now} host statements taking arrays from the device, {earlier} before",
-        lambda routine: format_statements(gather_statements, routine),
-        gather_cost_in=routines_with_added_entry,
+        lambda routine: format_statements(gathers, routine),
+        gather_cost_in=gather_cost_in,
     )
 
     for key, effect in _EFFECTS.items():
@@ -897,37 +908,40 @@ class EntryText(NamedTuple):
     nests: tuple[str, ...]
 
 
-def _group_by_text(
-    entries: Mapping[EntryKey, Sequence[int]],
-    text: Mapping[EntryKey, EntryText],
-    incomplete: set[str],
-) -> dict[EntryText, list[EntryKey]]:
-    """List each copy in source order, independent of package order."""
-    groups: dict[EntryText, list[EntryKey]] = {}
-    for key in sorted(text):
-        if key.routine not in incomplete:
-            groups.setdefault(text[key], []).extend([key] * len(entries[key]))
-    return groups
+class EntryRecords(NamedTuple):
+    """Loop counts and available **Entry nests** of one preparation."""
+
+    sequential: Mapping[EntryKey, Sequence[int]]
+    text: Mapping[EntryKey, EntryText] = MappingProxyType({})
+
+    def find_incomplete_routines(self) -> set[str]:
+        """Missing text could hide another copy anywhere in this routine."""
+        return {key.routine for key in self.sequential if key not in self.text}
+
+    def group_by_text(
+        self, incomplete: set[str]
+    ) -> dict[EntryText, list[EntryKey]]:
+        """List each copy in source order, independent of package order."""
+        groups: dict[EntryText, list[EntryKey]] = {}
+        for key in sorted(self.text):
+            if key.routine not in incomplete:
+                groups.setdefault(self.text[key], []).extend(
+                    [key] * len(self.sequential[key])
+                )
+        return groups
 
 
-def compare_entries(
-    before: Mapping[EntryKey, Sequence[int]],
-    found: Mapping[EntryKey, Sequence[int]],
-    before_text: Mapping[EntryKey, EntryText] = MappingProxyType({}),
-    found_text: Mapping[EntryKey, EntryText] = MappingProxyType({}),
-) -> EntryChanges:
+def compare_entries(before: EntryRecords, found: EntryRecords) -> EntryChanges:
     """Match **Entries** by their **Nests** before comparing line ranges."""
-    earlier = dict(before)
-    now = dict(found)
+    earlier = dict(before.sequential)
+    now = dict(found.sequential)
     moved: list[MovedEntry] = []
-    # Missing text could hide another copy anywhere in the same routine.
-    incomplete = {
-        key.routine
-        for key in (before.keys() - before_text.keys())
-        | (found.keys() - found_text.keys())
-    }
-    old_groups = _group_by_text(before, before_text, incomplete)
-    new_groups = _group_by_text(found, found_text, incomplete)
+
+    incomplete = (
+        before.find_incomplete_routines() | found.find_incomplete_routines()
+    )
+    old_groups = before.group_by_text(incomplete)
+    new_groups = found.group_by_text(incomplete)
     for text, keys in old_groups.items():
         copies = new_groups.get(text, [])
         if len(keys) != len(copies):
@@ -946,14 +960,19 @@ def compare_entries(
         old_counts = earlier.get(key, ())
         counts = now.get(key, ())
 
-        # With complete text, all remaining copies are unresolved.
-        if key.routine not in incomplete:
+        # Even partial evidence can rule out a match at a reused range.
+        if key.routine not in incomplete or (
+            key in before.text
+            and key in found.text
+            and before.text[key] != found.text[key]
+        ):
             removed.extend([key] * len(old_counts))
             added.extend(AddedEntry(key, loops) for loops in sorted(counts))
             continue
 
         # For older reports, pair identical spans by unchanged counts first,
-        # then smallest to smallest. Only surplus copies count as additions.
+        # then smallest to smallest.
+        # Only surplus copies count as additions.
         extra = len(counts) - len(old_counts)
         if extra > 0:
             unmatched = Counter(counts) - Counter(old_counts)

@@ -204,8 +204,8 @@ def test_added_loop_is_separate_from_moved_entry_at_reused_range(
 def test_moves_pair_repeated_nests_in_source_order_when_directory_is_reused(
     tmp_path, capsys
 ):
-    # The second copy takes the first copy's lines. Packages arrive in
-    # reverse order in the head preparation.
+    # The second copy takes the first copy's lines.
+    # Packages arrive in reverse order in the head preparation.
     pair = FIRST + SECOND
     base = write_preparation(
         tmp_path,
@@ -278,11 +278,61 @@ def test_unresolved_removal_charges_added_loop_to_routine(
     assert "Entries moved" not in out
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_spans_require_consistent_sources(
+    tmp_path, capsys, conflict, reverse
+):
+    base = write_preparation(
+        tmp_path / "base", [make_entry("m::step", (1, 1))] * 2, source=FIRST
+    )
+    source = tmp_path / "configured/step.f90"
+    source.parent.mkdir()
+    source.write_text(SECOND + FIRST)
+    if conflict:
+        other = tmp_path / "other/configured/step.f90"
+        other.parent.mkdir(parents=True)
+        other.write_text(FIRST + SECOND)
+
+    entries = [
+        make_entry("m::step", (2, 2), directory=tmp_path),
+        make_entry("m::step", (2, 2), directory=tmp_path / "other"),
+    ]
+    if reverse:
+        entries.reverse()
+
+    head = write_preparation(tmp_path / "head", entries)
+    assert compare_sides(base, head) == OTHER_ENTRIES
+    out = capsys.readouterr().out
+    assert "Entries removed (2)" in out
+    assert "Entries moved" not in out
+
+
+def test_partial_evidence_rules_out_pairing_different_nests_at_same_lines(
+    tmp_path, capsys
+):
+    base = write_preparation(
+        tmp_path / "base", [make_entry("m::step", (1, 1))], source=FIRST
+    )
+    head = write_preparation(
+        tmp_path / "head",
+        [
+            make_entry("m::step", (1, 1)),
+            make_entry("m::step", (2, 2), sequential=1),
+            make_entry("m::step", (3, 3)),
+        ],
+        source=SECOND + FIRST,
+    )
+
+    assert compare_sides(base, head) == WORSE
+    assert "Entries removed (1)" in capsys.readouterr().out
+
+
 def test_missing_copy_cannot_prove_move(tmp_path, capsys):
     base = write_preparation(
         tmp_path / "base", [make_entry("m::step", (1, 1))], source=FIRST
     )
-    # The source stops before line 3. That nest could be another copy.
+    # The source stops before line 3, which could hold another copy.
     head = write_preparation(
         tmp_path / "head",
         [
@@ -479,6 +529,31 @@ def test_gather_increase_without_added_entry_exits_1_with_statements(
         "0 before\n"
         "      c(n) = p(e)%c\n" in capsys.readouterr().out
     )
+
+
+def test_added_entry_in_other_module_cannot_exempt_moved_entry_gather(
+    tmp_path, capsys
+):
+    base = write_preparation(
+        tmp_path / "base", [make_entry("m::ib", (1, 1))], source=FIRST
+    )
+    head = write_preparation(
+        tmp_path / "head",
+        [make_entry("m::ib", (2, 2)), make_entry("other::ib", (1, 1))],
+        source=SECOND + FIRST,
+        audit=[
+            {
+                "routine": "m::ib::fort_gath1",
+                "text": "c(n) = p(e)%c",
+                "access": "arrays",
+            }
+        ],
+    )
+
+    assert compare_sides(base, head) == WORSE
+    out = capsys.readouterr().out
+    assert "ib: gather runs 1 host statements" in out
+    assert "Gather cost" not in out
 
 
 def test_gather_decrease_reports_as_better(tmp_path, capsys):
@@ -993,7 +1068,7 @@ def test_next_head_reuses_only_base_in_place(repository, tmp_path, monkeypatch):
     repository.replace(TINY_SOURCE, "\n", "\n! Move the nests.\n")
     repository.commit_all("Move the nests")
     first = tmp_path / "first"
-    check_application(repository, first, base=base, status=OTHER_ENTRIES)
+    check_application(repository, first, base=base)
     original = (first / "base/preparation").resolve()
     assert (
         Path(json.loads((original / "prepared.json").read_text())["packages"])
@@ -1007,8 +1082,9 @@ def test_next_head_reuses_only_base_in_place(repository, tmp_path, monkeypatch):
     repository.replace(TINY_SOURCE, "\n", "\n! Move again.\n")
     repository.commit_all("Move again")
     second = tmp_path / "second"
-    out = check_application(repository, second, base=base, status=OTHER_ENTRIES)
+    out = check_application(repository, second, base=base)
     assert "Reusing base" in out
+    assert "tiny::scale, lines 13-15 -> 15-17" in out
     assert "Preparing base" not in out
     assert "Preparing HEAD" in out
     assert (second / "base/preparation").resolve() == original
@@ -1016,9 +1092,7 @@ def test_next_head_reuses_only_base_in_place(repository, tmp_path, monkeypatch):
     assert (second / "base/export" / TINY_SOURCE).is_file()
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "empty"))
-    fresh = check_application(
-        repository, tmp_path / "fresh", base=base, status=OTHER_ENTRIES
-    )
+    fresh = check_application(repository, tmp_path / "fresh", base=base)
     totals = f"base {base}:"
     assert out[out.index(totals) :] == fresh[fresh.index(totals) :]
 
@@ -1198,6 +1272,18 @@ def test_cached_base_still_requires_clean_input(repository, tmp_path):
         *options,
         base=base,
         status=CANNOT_COMPARE,
+    )
+
+
+@needs_fortran
+def test_head_before_move_reporting_compares_by_span(repository, tmp_path):
+    with (repository.folder / "compiler/resident/yields.py").open("a") as file:
+        file.write("\ndel Comparison.entries_changed\n")
+    head = repository.commit_all("Return comparison without move reporting")
+    repository.run_git("revert", "--no-edit", "HEAD")
+
+    check_application(
+        repository, tmp_path / "report", "--head", head, base=head
     )
 
 

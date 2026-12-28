@@ -456,7 +456,12 @@ def compare_preparations(
         print(f"{head} yields less than {base}.")
         return WORSE
 
-    if comparison.entries_changed:
+    # Older heads compare by span and return only the yield differences.
+    changed = getattr(comparison, "entries_changed", None)
+    if changed is None:
+        changed = before.entries != found.entries
+
+    if changed:
         print(f"{head} yields no less than {base}, with other entries.")
         return OTHER_ENTRIES
 

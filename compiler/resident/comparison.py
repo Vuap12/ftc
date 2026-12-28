@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -13,6 +12,7 @@ from compiler.resident.project import PACKAGES, PREPARED
 from compiler.resident.yields import (
     Comparison,
     EntryKey,
+    EntryRecords,
     EntryText,
     Yield,
     collect_entry_sequential,
@@ -26,24 +26,14 @@ from compiler.resident.yields import (
 )
 
 
-def count_entry_keys(
-    entries: Mapping[EntryKey, Sequence[int]],
-) -> Counter[EntryKey]:
-    """Count each **Entry** once for each recorded sequential loop count."""
-    return Counter({key: len(counts) for key, counts in entries.items()})
-
-
 class Preparation(NamedTuple):
     """What a preparation contributes to a yield comparison."""
 
     yields: Yield
 
-    entries: Counter[EntryKey]
-
     # None if an earlier preparation lacks packages.json.
-    entry_sequential: dict[EntryKey, list[int]] | None
+    entries: EntryRecords | None
 
-    text: dict[EntryKey, EntryText]
     reasons: dict[str, list[str]]
     statements: dict[str, list[str]]
     gather_statements: dict[str, list[str]]
@@ -54,32 +44,44 @@ def _read_entry_text(
 ) -> dict[EntryKey, EntryText]:
     """Capture **Entry nests** before a preparation directory can be reused."""
     sources: dict[str, list[str]] = {}
-    text: dict[EntryKey, EntryText] = {}
+
+    def read_nests(source: str | None, key: EntryKey) -> EntryText | None:
+        """Read each source once, keeping only complete line ranges."""
+        if not source or not key.spans:
+            return None
+
+        if source not in sources:
+            try:
+                sources[source] = (
+                    Path(source).read_text().splitlines(keepends=True)
+                )
+            except (OSError, ValueError):
+                sources[source] = []
+
+        lines = sources[source]
+        if not all(
+            1 <= first <= last <= len(lines) for first, last in key.spans
+        ):
+            return None
+
+        return EntryText(
+            key.routine,
+            tuple(
+                "".join(lines[first - 1 : last]) for first, last in key.spans
+            ),
+        )
+
+    text: dict[EntryKey, EntryText | None] = {}
     for package in packages:
         for item in package["entries"]:
-            source = item["entry_nests"].get("source")
-            if not source:
-                continue
-
-            if source not in sources:
-                try:
-                    sources[source] = (
-                        Path(source).read_text().splitlines(keepends=True)
-                    )
-                except (OSError, ValueError):
-                    sources[source] = []
-
-            lines = sources[source]
             key = read_entry_key(item)
-            if key.spans and all(
-                1 <= a <= b <= len(lines) for a, b in key.spans
-            ):
-                text[key] = EntryText(
-                    key.routine,
-                    tuple("".join(lines[a - 1 : b]) for a, b in key.spans),
-                )
+            nests = read_nests(item["entry_nests"].get("source"), key)
 
-    return text
+            # Copies at identical spans must all supply the same evidence.
+            if text.setdefault(key, nests) != nests:
+                text[key] = None
+
+    return {key: value for key, value in text.items() if value is not None}
 
 
 def collect_preparation(
@@ -92,9 +94,9 @@ def collect_preparation(
     """Collect comparison data from the available preparation records."""
     return Preparation(
         yielded,
-        count_entry_keys(entries) if entries is not None else Counter(),
-        entries,
-        _read_entry_text(packages),
+        EntryRecords(entries, _read_entry_text(packages))
+        if entries is not None
+        else None,
         collect_reasons(selection) if selection is not None else {},
         collect_statements(audit),
         collect_gather_statements(audit),
@@ -187,10 +189,14 @@ def read_preparation(folder: Path, *, earlier: bool = False) -> Preparation:
         raise ValueError(f"a record is malformed: {error}") from None
 
 
-def _print_totals(label: str, entries: Counter[EntryKey]) -> None:
+def _print_totals(label: str, entries: EntryRecords) -> None:
     """Print the total **Entries** and **Nests** covered."""
-    nests = sum(len(key.spans) * count for key, count in entries.items())
-    print(f"{label}: {entries.total()} entries covering {nests} nests")
+    total = sum(len(counts) for counts in entries.sequential.values())
+    nests = sum(
+        len(key.spans) * len(counts)
+        for key, counts in entries.sequential.items()
+    )
+    print(f"{label}: {total} entries covering {nests} nests")
 
 
 def _print_lines(title: str, lines: Sequence[str]) -> None:
@@ -210,21 +216,14 @@ def print_comparison(
     raise_on_worse: bool = False,
 ) -> Comparison:
     """Print yield changes and differences in known **Entries**."""
-    if before.entry_sequential is not None:
+    if before.entries is not None:
         _print_totals(base, before.entries)
-    _print_totals(head, found.entries)
+    if found.entries is not None:
+        _print_totals(head, found.entries)
 
     changes = None
-    if (
-        before.entry_sequential is not None
-        and found.entry_sequential is not None
-    ):
-        changes = compare_entries(
-            before.entry_sequential,
-            found.entry_sequential,
-            before.text,
-            found.text,
-        )
+    if before.entries is not None and found.entries is not None:
+        changes = compare_entries(before.entries, found.entries)
 
     comparison = compare(
         before.yields,

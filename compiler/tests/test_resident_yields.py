@@ -13,7 +13,9 @@ from compiler.resident.application import load, prepare
 from compiler.resident.yields import (
     AddedEntry,
     Comparison,
+    EntryChanges,
     EntryKey,
+    EntryRecords,
     HostExit,
     HostNest,
     Yield,
@@ -249,6 +251,11 @@ def test_gather_accesses_filed_under_owner_and_other_gather_names_stay_regular()
             "access": "publish",
         },
         {
+            "routine": "walls::fort_gath1",
+            "text": "s = s + b",
+            "access": "arrays",
+        },
+        {
             "routine": "walls::interp_fort_gath1",
             "text": "s = s + c",
             "access": "arrays",
@@ -263,6 +270,7 @@ def test_gather_accesses_filed_under_owner_and_other_gather_names_stay_regular()
     found = compute_yield({}, {"rejected": []}, audit)
 
     assert found["accesses"] == {
+        "fort_gath1": 1,
         "fort_gath1_helper1": 1,
         "interp_fort_gath1": 1,
     }
@@ -274,11 +282,12 @@ def test_gather_accesses_filed_under_owner_and_other_gather_names_stay_regular()
         make_exit("immersed::scalar_ib::fort_gath2_count", "CALL flush_gather")
     ]
     assert collect_statements(audit) == {
+        "fort_gath1": ["s = s + b"],
         "interp_fort_gath1": ["s = s + c"],
         "fort_gath1_helper1": ["s = s + d"],
     }
     assert collect_gather_statements(audit) == {
-        "scalar_ib": [
+        "immersed::scalar_ib": [
             "fort_gath1_1_coef(n) = points(e)%ip(k)%coef",
             "t = t + size(points(e)%ip)",
         ]
@@ -345,7 +354,10 @@ def test_leave_or_publish_in_gather_routine_is_worse_even_with_added_entry():
         before,
         found,
         {},
-        entries=compare_entries({}, {EntryKey("m::ib", ((10, 12),)): [0]}),
+        entries=compare_entries(
+            EntryRecords({}),
+            EntryRecords({EntryKey("m::ib", ((10, 12),)): [0]}),
+        ),
     )
 
     assert comparison.worse == [
@@ -379,6 +391,10 @@ def make_entry(routine, *spans, directory="/out"):
     }
 
 
+def read_entries(packages):
+    return EntryRecords(collect_entry_sequential(packages))
+
+
 def test_entries_compare_by_routine_key_and_spans_without_paths():
     before = [
         {
@@ -397,9 +413,9 @@ def test_entries_compare_by_routine_key_and_spans_without_paths():
         {"entries": [make_entry("m::step", (10, 20), directory="/other")]},
     ]
     assert compare_entries(
-        collect_entry_sequential(before),
-        collect_entry_sequential(elsewhere),
-    ) == ([], [], [])
+        read_entries(before),
+        read_entries(elsewhere),
+    ) == EntryChanges(added=[], removed=[], moved=[])
 
     # As many nests in the routine as before, in other entries.
     split = [
@@ -412,15 +428,15 @@ def test_entries_compare_by_routine_key_and_spans_without_paths():
         }
     ]
     assert compare_entries(
-        collect_entry_sequential(before),
-        collect_entry_sequential(split),
-    ) == (
-        [
+        read_entries(before),
+        read_entries(split),
+    ) == EntryChanges(
+        added=[
             AddedEntry(EntryKey("m::walls", ((5, 8),)), 0),
             AddedEntry(EntryKey("m::walls", ((9, 12),)), 0),
         ],
-        [EntryKey("m::walls", ((5, 8), (9, 12)))],
-        [],
+        removed=[EntryKey("m::walls", ((5, 8), (9, 12)))],
+        moved=[],
     )
     assert (
         EntryKey("m::walls", ((5, 8), (9, 12))).format()
@@ -433,20 +449,20 @@ def test_entry_that_appears_more_often_is_added():
     twice = [{"entries": [make_entry("m::step", (10, 20))] * 2}]
 
     assert compare_entries(
-        collect_entry_sequential(once),
-        collect_entry_sequential(twice),
-    ) == (
-        [AddedEntry(EntryKey("m::step", ((10, 20),)), 0)],
-        [],
-        [],
+        read_entries(once),
+        read_entries(twice),
+    ) == EntryChanges(
+        added=[AddedEntry(EntryKey("m::step", ((10, 20),)), 0)],
+        removed=[],
+        moved=[],
     )
     assert compare_entries(
-        collect_entry_sequential(twice),
-        collect_entry_sequential(once),
-    ) == (
-        [],
-        [EntryKey("m::step", ((10, 20),))],
-        [],
+        read_entries(twice),
+        read_entries(once),
+    ) == EntryChanges(
+        added=[],
+        removed=[EntryKey("m::step", ((10, 20),))],
+        moved=[],
     )
 
 
@@ -465,14 +481,14 @@ class CountedYield(NamedTuple):
     """What one side yields and the counts it compares per **Entry**."""
 
     yields: Yield
-    entries: dict[EntryKey, list[int]]
+    entries: EntryRecords
 
 
 def read_yield(packages, audit=()):
     """Count sequential loops once for both the totals and the comparison."""
     entries = collect_entry_sequential(packages)
     return CountedYield(
-        compute_yield(entries, {"rejected": []}, audit), entries
+        compute_yield(entries, {"rejected": []}, audit), EntryRecords(entries)
     )
 
 
@@ -503,7 +519,8 @@ def test_added_entry_with_sequential_loops_and_gather_is_not_worse():
     before = read_yield(before_packages)
     found = read_yield(found_packages, found_audit)
 
-    assert compare_entries(before.entries, found.entries).added == [
+    changes = compare_entries(before.entries, found.entries)
+    assert changes.added == [
         AddedEntry(EntryKey("m::ib", ((10, 14),)), 1),
         AddedEntry(EntryKey("m::ib", ((20, 24),)), 2),
     ]
@@ -513,7 +530,7 @@ def test_added_entry_with_sequential_loops_and_gather_is_not_worse():
         found.yields,
         {},
         gather_statements=collect_gather_statements(found_audit),
-        entries=compare_entries(before.entries, found.entries),
+        entries=changes,
     )
     assert comparison.worse == []
     assert comparison.better == []
@@ -596,15 +613,14 @@ def test_duplicate_entry_key_matches_base_multiplicity_and_treats_surplus_as_add
 
     assert found.yields["compiled"] == {"ib": 2}
     assert found.yields["sequential"] == {"ib": 3}
-    assert compare_entries(before.entries, found.entries).added == [
-        AddedEntry(EntryKey("m::ib", ((1, 4),)), 3)
-    ]
+    changes = compare_entries(before.entries, found.entries)
+    assert changes.added == [AddedEntry(EntryKey("m::ib", ((1, 4),)), 3)]
 
     comparison = compare(
         before.yields,
         found.yields,
         {},
-        entries=compare_entries(before.entries, found.entries),
+        entries=changes,
     )
     assert comparison.worse == []
     assert comparison.added_sequential == [
@@ -841,10 +857,7 @@ def test_compare_allows_added_entry_sequential_loops_and_falls_back_without_pack
             """),
         "  ",
     )
-    source.write_text(
-        "! Move the first nest too.\n"
-        + source.read_text().replace(anchor, replacement, 1)
-    )
+    source.write_text("! Move the nests.\n" + source.read_text())
 
     def run_compare(earlier, output):
         main(
@@ -863,6 +876,15 @@ def test_compare_allows_added_entry_sequential_loops_and_falls_back_without_pack
         )
 
     capsys.readouterr()
+    run_compare(baseline, "moved")
+    moved = capsys.readouterr().out
+    assert "Entries moved (4):" in moved
+    assert "  momentumadvection::set, lines 21-27 -> 22-28" in moved
+    assert "Entries added" not in moved
+    assert "Entries removed" not in moved
+    assert f"yields what the one in {baseline} does" in moved
+
+    source.write_text(source.read_text().replace(anchor, replacement, 1))
     run_compare(baseline, "with_packages")
     out = capsys.readouterr().out
     assert "Entries added (1):" in out
