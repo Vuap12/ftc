@@ -657,11 +657,17 @@ def test_nest_whose_additions_depend_on_each_other_is_not_split(old, new):
 
 
 @pytest.mark.parametrize(
-    ("selector", "index", "depends"),
-    [("j => x", "j", True), ("x", "x", True), ("v => x", "j", False)],
+    ("selector", "index", "value", "depends"),
+    [
+        ("j => x", "j", "1", True),
+        ("x", "x", "1", True),
+        ("v => x", "j", "1", False),
+        ("a1 => x", "j", "max(1, 2)", False),
+        ("a1 => x", "j", "max(a1=1, a2=2)", False),
+    ],
 )
 def test_rank_associate_keeps_writes_in_scattered_sum(
-    tmp_path, selector, index, depends
+    tmp_path, selector, index, value, depends
 ):
     source = dedent(f"""\
         module m
@@ -674,7 +680,7 @@ def test_rank_associate_keeps_writes_in_scattered_sum(
         select rank ({selector})
         rank (0)
           do i = 1, 2
-            {index} = 1
+            {index} = {value}
             q({index}) = q({index}) + 1
           end do
         end select

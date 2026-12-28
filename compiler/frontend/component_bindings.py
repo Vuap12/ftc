@@ -37,6 +37,7 @@ from compiler.frontend.syntax import (
     get_association_header,
     get_extended_type,
     get_intrinsic_type_spec,
+    is_variable_name,
     kind_of,
     list_associations,
     list_children,
@@ -1124,7 +1125,7 @@ def is_assumed_rank_name(
     non_variable_ids: set[int],
 ) -> bool:
     """Tell whether a reference names assumed-rank data in its own scope."""
-    if kind_of(name) != "Name" or id(name) in non_variable_ids:
+    if not is_variable_name(name, non_variable_ids):
         return False
 
     local = find_source_scope(analysis, name, scope)

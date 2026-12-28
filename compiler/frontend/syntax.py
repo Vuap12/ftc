@@ -2464,6 +2464,11 @@ def get_label(statement: Base) -> int | None:
     return getattr(getattr(statement, "item", None), "label", None)
 
 
+def is_variable_name(node: Base, non_variable_ids: set[int]) -> bool:
+    """Can this Name refer to a variable after excluding syntax-only names?"""
+    return kind_of(node) == "Name" and id(node) not in non_variable_ids
+
+
 def collect_other_names(node: Base) -> set[int]:
     """
     Collect the ids of the names in ``node`` that are no variables of the
