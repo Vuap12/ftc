@@ -47,6 +47,7 @@ from compiler.frontend.source_effects import (
     SourceEffects,
 )
 from compiler.frontend.syntax import (
+    collect_other_names,
     find_parent_begun_by,
     find_parent_of_kind,
     find_part,
@@ -57,6 +58,7 @@ from compiler.frontend.syntax import (
     list_names_given_values,
     list_reference_parts,
     unwrap_substring,
+    walk_nodes,
 )
 from compiler.ir import CompilationError
 from compiler.resident.callees import (
@@ -97,7 +99,6 @@ from compiler.scopes.resident_syntax import (
     collect_allocation_shapes,
     collect_assigned_names,
     collect_inquired_arguments,
-    collect_other_names,
     collect_pointer_objects,
     list_subscripts_of,
     write_text_of,
@@ -1030,7 +1031,10 @@ class _ArrayUses:
         has_assumed_rank = (
             kind_of(node) != "Select_Rank_Stmt" and scope.has_assumed_rank()
         )
-        for name in walk(node, Name):
+        for name in walk_nodes(node):
+            if not isinstance(name, Name):
+                continue
+
             if (
                 has_assumed_rank
                 and id(name) not in self.others

@@ -656,8 +656,14 @@ def test_nest_whose_additions_depend_on_each_other_is_not_split(old, new):
     ) == (changed, [])
 
 
-def test_rank_associate_keeps_writes_in_scattered_sum(tmp_path):
-    source = dedent("""\
+@pytest.mark.parametrize(
+    ("selector", "index", "depends"),
+    [("j => x", "j", True), ("x", "x", True), ("v => x", "j", False)],
+)
+def test_rank_associate_keeps_writes_in_scattered_sum(
+    tmp_path, selector, index, depends
+):
+    source = dedent(f"""\
         module m
         implicit none
         contains
@@ -665,11 +671,11 @@ def test_rank_associate_keeps_writes_in_scattered_sum(tmp_path):
         real, intent(inout) :: q(:)
         integer, intent(inout) :: x(..)
         integer :: i, j
-        select rank (j => x)
+        select rank ({selector})
         rank (0)
           do i = 1, 2
-            j = 1
-            q(j) = q(j) + 1
+            {index} = 1
+            q({index}) = q({index}) + 1
           end do
         end select
         end subroutine
@@ -678,6 +684,11 @@ def test_rank_associate_keeps_writes_in_scattered_sum(tmp_path):
     prepared, _ = prepare_sources(
         tmp_path, {"m.f90": source}, ("m::step",), reorder_sums=("*",)
     )
+    if not depends:
+        (summed,) = prepared["scattered_sums"]
+        assert summed["arrays"] == ["q"]
+        return
+
     assert prepared["scattered_sums"] == []
     assert prepared["selection"]["entries"] == 0
     (rejected,) = prepared["selection"]["rejected"]

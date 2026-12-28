@@ -1504,10 +1504,16 @@ class _Routine:
         for nest in walk(
             self.execution, Fortran2003.Block_Nonlabel_Do_Construct
         ):
-            # A rank associate can hide a local scalar. Privatizing it
-            # would lose writes to the assumed-rank Dummy argument.
+            # A rank associate can hide a local scalar.
+            # Privatizing the associate would lose writes to the Dummy
+            # argument, even through a nested ASSOCIATE.
             if is_inside(nest, {"Select_Rank_Construct"}, self.execution):
-                continue
+                scopes = Scopes(self.scope, self.names)
+                if any(
+                    scopes.is_associate_name(name, nest)
+                    for name in set(list_names_in(nest))
+                ):
+                    continue
 
             candidate = self.read_candidate(
                 nest, is_inside(nest, {LOOP}, self.execution)

@@ -28,6 +28,7 @@ from compiler.frontend.call_bindings import resolve_original_call
 from compiler.frontend.component_bindings import find_source_scope
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
+    collect_other_names,
     find_do_counter,
     find_index_of,
     find_parent_begun_by,
@@ -76,7 +77,6 @@ from compiler.scopes.resident_syntax import (
     GENERATED,
     collect_assigned_names,
     collect_inquired_arguments,
-    collect_other_names,
     find_do_variable,
     list_assigned_names,
     list_subscripts_of,

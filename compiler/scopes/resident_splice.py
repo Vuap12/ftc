@@ -1280,9 +1280,7 @@ def write_entry_call_block(
 
     # Where no nest of the entry has an iteration, the original statements have
     # nothing to do either.
-    active = "resident%active" + (
-        f" .and. ({entry_nests['runs']})" if entry_nests.get("runs") else ""
-    )
+    active = _write_active_condition("resident", entry_nests.get("runs"))
 
     constants = ", ".join(
         [
@@ -1413,27 +1411,35 @@ def _write_callback_guard(
     return indent(block, margin).splitlines()
 
 
+def _write_active_condition(domain: str, runs: str | None) -> str:
+    """Require an active domain and, where known, a nonempty loop."""
+    return f"{domain}%active" + (f" .and. ({runs})" if runs else "")
+
+
 def _write_domain_block(
-    margin: str, active: str, action: str, statements: bool
+    margin: str, runs: str | None, action: str, statements: bool
 ) -> list[str]:
     """
-    Write a block that has the domain do one thing with all it holds, ahead of
-    the statements if they stand in it.
+    Run a domain action before the original statements, if any.
 
-    With a margin of four blanks, the action ``publish`` and the statements:
-
-            block
-              use fort_resident_application, only: resident
-              if (resident%active) call resident%publish()
-        @ORIGINAL@
-            end block
+    Keep the runtime import out of the original statements and avoid
+    hiding names in the loop bounds, such as SIZE(resident) where
+    resident is a rank associate.
     """
+    domain = "resident"
+    names = set(re.findall(r"\w+", runs.lower())) if runs else set()
+    index = 0
+    while domain in names:
+        index += 1
+        domain = f"{GENERATED}domain{index}"
+    imported = "resident" if domain == "resident" else f"{domain} => resident"
+    active = _write_active_condition(domain, runs)
     return [
         f"{margin}block",
-        f"{margin}  use fort_resident_application, only: resident",
-        f"{margin}  if ({active}) call resident%{action}()",
-        *([ORIGINAL] if statements else []),
+        f"{margin}  use fort_resident_application, only: {imported}",
+        f"{margin}  if ({active}) call {domain}%{action}()",
         f"{margin}end block",
+        *([ORIGINAL] if statements else []),
     ]
 
 
@@ -1442,12 +1448,7 @@ def write_published_native_block() -> str:
     Write the block of a rejected span: publish the domain's device values,
     then run the original statements.
     """
-    return (
-        "\n".join(
-            _write_domain_block("    ", "resident%active", "publish", True)
-        )
-        + "\n"
-    )
+    return "\n".join(_write_domain_block("    ", None, "publish", True)) + "\n"
 
 
 def collect_bound_resources(packages: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -1977,10 +1978,7 @@ def write_host_access_block(
     )
     margin = "      " if inner is not None else "    "
 
-    # A loop that has no iteration needs nothing.
-    active = "resident%active" + (
-        f" .and. ({code['runs']})" if code.get("runs") else ""
-    )
+    runs = code.get("runs")
 
     if code.get("leave"):
         # Entries run somewhere inside these statements, beside host code that
@@ -1991,7 +1989,7 @@ def write_host_access_block(
                 margin, code["callback"]["name"], code["targets"]
             )
             if code.get("targets")
-            else _write_domain_block(margin, active, "end_epoch", False)
+            else _write_domain_block(margin, runs, "end_epoch", False)
         )
         return (
             "\n".join(
@@ -2011,13 +2009,13 @@ def write_host_access_block(
             _group_touched(arrays),
             through,
             margin,
-            active,
+            _write_active_condition("resident", runs),
             opening,
             bound,
             gathering=code.get("gathering", False),
         )
     else:
-        body = _write_domain_block(margin, active, "publish", not opening)
+        body = _write_domain_block(margin, runs, "publish", not opening)
     return (
         "\n".join(
             _wrap_in_condition(inner, body) if inner is not None else body

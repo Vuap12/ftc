@@ -32,6 +32,7 @@ from compiler.frontend.syntax import (
     ASSOCIATION_HEADERS,
     KEYWORD_ARGUMENTS,
     NodeOrSequence,
+    collect_other_names,
     find_part,
     get_association_header,
     get_extended_type,
@@ -42,8 +43,7 @@ from compiler.frontend.syntax import (
     list_declared_names,
     list_type_parameters,
     parse_alone,
-    read_base_name,
-    unwrap_parentheses,
+    walk_nodes,
 )
 from compiler.ir import CompilationError, FileLine, SourceLocation
 from compiler.ir.integers import fits_integer
@@ -56,6 +56,7 @@ __all__ = [
     "ComponentAccess",
     "ComponentSchema",
     "Member",
+    "find_assumed_rank_reference",
     "find_component_access",
     "find_declaring_schema",
     "find_declaring_type",
@@ -1124,6 +1125,24 @@ def is_assumed_rank_name(
     return analysis.assumed_rank.resolve(local, str(name).lower()) is True
 
 
+def find_assumed_rank_reference(
+    analysis: SourceEffects, scope: Scope, node: Base
+) -> Base | None:
+    """Find the first reference to an assumed-rank Dummy or its associate."""
+    if not scope.has_assumed_rank():
+        return None
+
+    others = collect_other_names(node)
+    for item in walk_nodes(node):
+        if (
+            kind_of(item) == "Name"
+            and id(item) not in others
+            and is_assumed_rank_name(analysis, scope, item)
+        ):
+            return item
+    return None
+
+
 class _ConstructScopes:
     """
     Give each statement the scope of its enclosing construct or Routine.
@@ -1242,18 +1261,14 @@ class _ConstructScopes:
         # hide it with an unrelated name.
         child.hidden = {str(item.name).lower() for item in associations}
 
-        # A section such as w => v(:) still depends on the rank
-        # associate v, even though no fixed-rank binding follows it.
-        if scope.has_assumed_rank():
-            child.assumed_rank.update(
-                str(name).lower()
-                for name, selector in associations
-                if kind_of(base := unwrap_parentheses(selector))
-                in {"Name", "Part_Ref", "Data_Ref"}
-                and self.analysis.assumed_rank.resolve(
-                    scope, read_base_name(base)
-                )
-            )
+        # Sections and expressions such as w => +v still depend on the
+        # rank associate v even when no fixed-rank binding follows it.
+        for name, selector in associations:
+            if (
+                find_assumed_rank_reference(self.analysis, scope, selector)
+                is not None
+            ):
+                child.assumed_rank.add(str(name).lower())
         return child
 
     def resolve_selector(self, scope: Scope, selector: Base) -> Binding:

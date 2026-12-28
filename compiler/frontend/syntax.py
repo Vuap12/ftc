@@ -291,7 +291,7 @@ class Select_Rank_Case_Stmt(StmtBase):
         return "-" + key if negative and key != "0" else key
 
     def get_end_name(self) -> str | None:
-        name = get_select_name(self)
+        _, _, name = self.items
         return str(name) if name is not None else None
 
     def tostr(self) -> str:
@@ -2463,9 +2463,55 @@ def get_label(statement: Base) -> int | None:
     return getattr(getattr(statement, "item", None), "label", None)
 
 
-def get_select_name(statement: Base) -> Base | None:
-    """Read the optional construct name on a RANK guard or END SELECT."""
-    return statement.items[-1]
+def collect_other_names(node: Base) -> set[int]:
+    """
+    Collect the ids of the names in ``node`` that are no variables of the
+    scope.
+
+    They are components, such as ``x`` in ``p%x``, the names of type-bound
+    routines, keywords of arguments, explicit aliases and construct names.
+    """
+    found: set[int] = set()
+    for item in walk_nodes(node):
+        kind = kind_of(item)
+        if kind == "Data_Ref":
+            found.update(
+                id(
+                    get_designator(part)
+                    if kind_of(part) == "Part_Ref"
+                    else part
+                )
+                for part in list_reference_parts(item)[1:]
+            )
+        elif kind == "Procedure_Designator":
+            _, _, bound_name = item.items
+            found.add(id(bound_name))
+        elif isinstance(item, EndStmtBase) or kind in {
+            "Case_Stmt",
+            "Cycle_Stmt",
+            "Else_If_Stmt",
+            "Else_Stmt",
+            "Elsewhere_Stmt",
+            "Exit_Stmt",
+            "Masked_Elsewhere_Stmt",
+            "Select_Rank_Case_Stmt",
+            "Type_Guard_Stmt",
+        }:
+            # The optional trailing name refers to the construct itself.
+            *_, construct_name = item.items
+            if construct_name is not None:
+                found.add(id(construct_name))
+        elif kind in ASSOCIATION_HEADERS.values():
+            # With no explicit alias, the selector itself is still read.
+            found.update(
+                id(name)
+                for name, selector in list_associations(item)
+                if name is not selector
+            )
+        elif kind in KEYWORD_ARGUMENTS:
+            keyword, _ = item.items
+            found.add(id(keyword))
+    return found
 
 
 def get_left_construct_name(statement: Base) -> str | None:

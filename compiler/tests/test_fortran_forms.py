@@ -88,7 +88,10 @@ def test_lowering_accepts_implicit_none_lists(tmp_path, spec):
     lower_file(path, "fill")
 
 
-@pytest.mark.parametrize(("selector", "array"), [("x", "x"), ("v => x", "v")])
+@pytest.mark.parametrize(
+    ("selector", "array"),
+    [("x", "x"), ("v => x", "v"), ("resident => x", "resident")],
+)
 def test_select_rank_keeps_dependent_nest_on_host(tmp_path, selector, array):
     source = dedent(f"""\
         module m
@@ -250,6 +253,29 @@ def test_malformed_statements_fail_parsing(statement):
         """).format(statement=statement)
     with pytest.raises(FortranSyntaxError):
         parse_fortran(source)
+
+
+def test_if_construct_named_like_assumed_rank_dummy_keeps_entry(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          real :: x(..), a(:)
+          integer :: i
+          select rank (v => x)
+          rank (1)
+            do i = 1, 10
+              x: if (i > 0) then
+                a(i) = 1
+              end if x
+            end do
+          end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    assert prepared["selection"]["entries"] == 1
 
 
 def test_component_named_like_assumed_rank_dummy_still_gets_entry(tmp_path):
@@ -429,7 +455,7 @@ RANK_ASSOCIATIONS = PairwiseCases(
     valid=(
         RankAssociation(*values)
         for values in product(
-            ("direct", "section", "expression"), (1, 2), ("w", "abs")
+            ("direct", "section", "expression", "plus"), (1, 2), ("w", "abs")
         )
     ),
     defaults=(
@@ -439,6 +465,8 @@ RANK_ASSOCIATIONS = PairwiseCases(
         RankAssociation("section", 2, "abs"),
         RankAssociation("expression", 1, "abs"),
         RankAssociation("expression", 2, "w"),
+        RankAssociation("plus", 1, "w"),
+        RankAssociation("plus", 2, "abs"),
     ),
     exhaustive_env="FORT_TEST_RANK_ASSOCIATIONS_EXHAUSTIVE",
 )
@@ -458,6 +486,7 @@ def test_direct_and_nested_rank_associates_keep_nest_on_host(tmp_path, case):
         "direct": None,
         "section": "v(:)" if rank == 1 else "v(:, :)",
         "expression": "(v)",
+        "plus": "+v",
     }[form]
     rank_name = "v" if selector else alias
     opening = f"associate ({alias} => {selector})" if selector else ""
@@ -596,6 +625,26 @@ def test_inner_alias_hides_assumed_rank_dummy(
     routine = analysis.routines["example::fill"]
     assert routine.execution is not None
     check_assumed_rank(analysis, routine, (routine.execution,))
+
+
+def test_rank_associate_in_implied_do_bound_needs_publication(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, n)
+          real :: x(..)
+          integer :: j, n
+          select rank (v => x)
+          rank (1)
+            n = sum([(1, j=1, int(v(1)))])
+          end select
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
+    before, _ = texts["m.f90"].lower().split("n = sum(")
+    assert "call resident%publish()" in before
 
 
 def test_rank_associate_recovers_values_written_by_entry(tmp_path):

@@ -25,10 +25,10 @@ from fparser.two.utils import Base, walk
 
 from compiler.driver.options import IndependentLoop
 from compiler.frontend.component_bindings import (
+    find_assumed_rank_reference,
     find_component_access,
     find_references,
     find_source_scope,
-    is_assumed_rank_name,
 )
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
@@ -97,7 +97,6 @@ from compiler.scopes.region_rewrite import (
     write_type_spec,
 )
 from compiler.scopes.resident_records import EntryNestsRecord, ResourceRecord
-from compiler.scopes.resident_syntax import collect_other_names
 from compiler.scopes.segments import (
     GROUP_CONSTRUCTS,
     IF_BRANCHES,
@@ -832,18 +831,11 @@ def check_assumed_rank(
     """Reject Nests that use an assumed-rank dummy or its rank associate."""
     for node in nodes:
         scope = find_source_scope(analysis, node, routine.scope)
-        if not scope.has_assumed_rank():
-            continue
-
-        non_variable_ids = collect_other_names(node)
-        for name in _walk_variable_names(node):
-            if id(name) in non_variable_ids:
-                continue
-
-            if is_assumed_rank_name(analysis, scope, name):
-                raise CompilationError(
-                    f"assumed-rank data requires host execution: {name}"
-                )
+        name = find_assumed_rank_reference(analysis, scope, node)
+        if name is not None:
+            raise CompilationError(
+                f"assumed-rank data requires host execution: {name}"
+            )
 
 
 def _check_routine(analysis: SourceEffects, routine: Routine) -> None:

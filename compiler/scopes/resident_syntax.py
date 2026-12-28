@@ -24,7 +24,7 @@ from fparser.two.utils import Base, walk
 
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
-    ASSOCIATION_HEADERS,
+    collect_other_names,
     find_do_counter,
     find_part,
     get_allocation_object,
@@ -32,9 +32,7 @@ from compiler.frontend.syntax import (
     get_assignment_target,
     get_construct_name,
     get_left_construct_name,
-    get_select_name,
     kind_of,
-    list_associations,
     list_children,
     require_part,
     walk_ancestors,
@@ -258,40 +256,6 @@ def list_subscripts_of(reference: Base) -> tuple[Base, ...]:
     """
     listed = reference.items[1]
     return tuple(listed.items) if kind_of(listed) == SUBSCRIPTS else (listed,)
-
-
-def collect_other_names(node: Base) -> set[int]:
-    """
-    Collect the ids of the names in ``node`` that are no variables of the
-    scope.
-
-    They are components, such as ``x`` in ``p%x``, the names of type-bound
-    routines, keywords of arguments, explicit aliases and construct names.
-    """
-    found: set[int] = set()
-    for item in walk(node):
-        kind = kind_of(item)
-        if kind == "Data_Ref":
-            found.update(
-                id(part.items[0] if kind_of(part) == "Part_Ref" else part)
-                for part in item.items[1:]
-            )
-        elif kind == "Procedure_Designator":
-            found.add(id(item.items[2]))
-        elif kind in {"Select_Rank_Case_Stmt", "End_Select_Stmt"}:
-            name = get_select_name(item)
-            if name is not None:
-                found.add(id(name))
-        elif kind in ASSOCIATION_HEADERS.values():
-            # With no explicit alias, the selector itself is still read.
-            found.update(
-                id(name)
-                for name, selector in list_associations(item)
-                if name is not selector
-            )
-        elif kind in {"Actual_Arg_Spec", "Component_Spec"}:
-            found.add(id(item.items[0]))
-    return found
 
 
 class NamedArray(NamedTuple):
