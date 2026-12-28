@@ -541,6 +541,46 @@ def test_allocatable_dummy_gets_target_beside_local_of_unbound_source(
     check_syntax(tmp_path, {"m.f90": changed})
 
 
+def write_callback_module(interface, dummies, *, binding="", passed="work"):
+    """
+    Write a module that hands the routine ``passed`` to a dummy routine.
+
+    ``interface`` holds the interface ``work_i`` of the dummy routine.
+    ``dummies`` declares the arguments ``a`` and ``n`` of the module's own
+    routine, ``work``.
+    """
+    return dedent("""\
+        module m
+        implicit none
+        {interface}
+        contains
+        subroutine apply(callback)
+        procedure(work_i) :: callback
+        end subroutine
+        subroutine work(a, n){binding}
+        {dummies}
+        end subroutine
+        subroutine run()
+        call apply({passed})
+        end subroutine
+        end module
+        """).format(
+        interface=interface, dummies=dummies, binding=binding, passed=passed
+    )
+
+
+def write_interface(name, dummies, *, binding="", opening="interface"):
+    """Write an interface block for one routine with arguments a and n."""
+    return dedent("""\
+        {opening}
+        subroutine {name}(a, n){binding}
+        {dummies}
+        end subroutine
+        end interface""").format(
+        opening=opening, name=name, binding=binding, dummies=dummies
+    )
+
+
 # Declarations of the same dummy arguments ``a``, an array, and ``n``, a scalar.
 INTENT_FORMS = {
     "inline": "integer, intent(in) :: a(:)\ninteger, intent(in) :: n",
@@ -575,26 +615,10 @@ def test_callback_agrees_with_interface_that_declares_it_differently(
     tmp_path, inline, form, swapped
 ):
     described, defined = (form, inline) if swapped else (inline, form)
-    text = dedent("""\
-        module m
-        implicit none
-        abstract interface
-        subroutine work_i(a, n)
-        {described}
-        end subroutine
-        end interface
-        contains
-        subroutine apply(work)
-        procedure(work_i) :: work
-        end subroutine
-        subroutine work(a, n)
-        {defined}
-        end subroutine
-        subroutine run()
-        call apply(work)
-        end subroutine
-        end module
-        """).format(described=described, defined=defined)
+    text = write_callback_module(
+        write_interface("work_i", described, opening="abstract interface"),
+        defined,
+    )
     changed = make_arrays_addressable(text)
 
     targets = [line for line in changed.splitlines() if "TARGET" in line]
@@ -602,41 +626,6 @@ def test_callback_agrees_with_interface_that_declares_it_differently(
     assert names == ["a", "a"]
     assert make_arrays_addressable(changed) == changed
     check_syntax(tmp_path, {"m.f90": changed})
-
-
-def write_callback_module(interface, name, binding="", passed="work"):
-    """
-    Write a module that hands the routine ``passed`` to a dummy routine with
-    the interface ``name``, which ``interface`` describes.
-    """
-    return dedent("""\
-        module m
-        implicit none
-        {interface}
-        contains
-        subroutine apply(callback)
-        procedure({name}) :: callback
-        end subroutine
-        subroutine work(a){binding}
-        integer, intent(in) :: a(:)
-        end subroutine
-        subroutine run()
-        call apply({passed})
-        end subroutine
-        end module
-        """).format(
-        interface=interface, name=name, binding=binding, passed=passed
-    )
-
-
-def write_interface(name, binding="", opening="interface"):
-    """Write an interface block that describes one routine."""
-    return dedent(f"""\
-        {opening}
-        subroutine {name}(a){binding}
-        integer, intent(in) :: a(:)
-        end subroutine
-        end interface""")
 
 
 # Sources whose interface bodies must agree with another declaration of ``a``.
@@ -656,15 +645,22 @@ DESCRIBED_ROUTINES = {
         end subroutine
         end submodule
         """),
-    "callback": write_callback_module(write_interface("work_i"), "work_i"),
+    "callback": write_callback_module(
+        write_interface("work_i", INTENT_FORMS["inline"]),
+        INTENT_FORMS["inline"],
+    ),
     "BIND(C) callback": write_callback_module(
-        write_interface("work_i", " bind(C)"), "work_i", " bind(C)"
+        write_interface("work_i", INTENT_FORMS["inline"], binding=" bind(C)"),
+        INTENT_FORMS["inline"],
+        binding=" bind(C)",
     ),
     "external routine as callback": write_callback_module(
-        write_interface("work_i", opening="abstract interface")
+        write_interface(
+            "work_i", INTENT_FORMS["inline"], opening="abstract interface"
+        )
         + "\n"
-        + write_interface("outside"),
-        "work_i",
+        + write_interface("outside", INTENT_FORMS["inline"]),
+        INTENT_FORMS["inline"],
         passed="outside",
     ),
 }
@@ -682,7 +678,7 @@ def test_interface_body_agrees_with_routine_it_describes(tmp_path, text):
     check_syntax(tmp_path, {"m.f90": changed})
 
 
-def test_definition_of_external_routine_keeps_its_interface_implicit():
+def test_only_allocatable_dummy_of_external_definition_gets_target():
     text = dedent("""\
         subroutine outside(a, w)
         integer, intent(in) :: a(3)

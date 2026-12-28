@@ -731,9 +731,12 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     statements of its scope: ``intent(in) :: a`` says what an inline INTENT(IN)
     does. For a dummy argument nothing else counts, whichever source it stands
     in: an interface and the routines that conform to it must agree, and they
-    share the INTENT. An interface body does not show whether its routine is
-    external, so it follows the rule for the other routines. GNU Fortran
-    accepts TARGET there where the external routine has none.
+    share the INTENT.
+
+    An ordinary interface body may describe an external routine or only serve
+    as a template for ``procedure(work_i)``, so every body follows the rule for
+    module routines. GNU Fortran warns where the external definition stands in
+    the same source without TARGET, an error under a strict ``-std=``.
 
     A changed declaration is written anew, without its indentation:
     ``real, intent(inout) :: u(n)`` becomes
