@@ -373,7 +373,7 @@ _SCALAR_RESULTS = {
 _INQUIRY_ARGUMENTS = {
     "count": ("mask", "dim", "kind"),
     "len": ("string", "kind"),
-    "size": ("array", "dim", "kind"),
+    "size": INTRINSICS["size"].keywords,
     "storage_size": ("a", "kind"),
 }
 
@@ -1041,14 +1041,16 @@ def _bind_operation(
     """Pass the operands of an operation by position, even for PASS."""
     return callees._replace(
         routines=tuple(
-            Callee(
-                callee.routine,
+            callee._replace(
+                passed=None,
                 assignment=AssignmentReceiver(assignment_owner, callee.passed)
                 if assignment_owner is not None and callee.passed is not None
                 else None,
             )
             for callee in callees.routines
-        )
+        ),
+        outside=tuple(code._replace(passed=None) for code in callees.outside),
+        missing=tuple(body._replace(passed=None) for body in callees.missing),
     )
 
 
@@ -1332,7 +1334,7 @@ def _read_source_label(
                     constants[key] = text
             return constants[key]
         if kind_of(value) == "Intrinsic_Function_Reference":
-            function = str(get_designator(value)).lower()
+            function = get_reference_name(value)
             actuals = list_actual_arguments(value)
             if function in {"achar", "char"}:
                 arguments = map_actual_arguments(("i", "kind"), actuals)
@@ -2467,7 +2469,7 @@ class OperandRanks(NamedTuple):
         if kind_of(value) != "Intrinsic_Function_Reference":
             return False
 
-        name = str(get_designator(value)).lower()
+        name = get_reference_name(value)
         if name not in INTRINSIC_FUNCTIONS or not means_intrinsic(
             name, value, self.scopes
         ):
@@ -2555,10 +2557,8 @@ def _read_reference_type(
             if component is None or rank is None:
                 return None
             declared = component.declaration
-            if component.module:
-                module = lookup.modules.find_module(component.module)
-                if module is not None:
-                    owner = lookup.enter(module)
+            if component.component_scope is not None:
+                owner = lookup.enter(component.component_scope)
             component_rank = _read_rank(declared)
             if place == len(path) and kind_of(last) == "Part_Ref":
                 component_rank = _read_selected_rank(
@@ -2581,28 +2581,16 @@ def _read_intrinsic_result(
     Returns None for another function, and where a scope of the sources, or
     a module that no source holds, may give the name another meaning.
     """
-    name = str(get_designator(reference)).lower()
+    name = get_reference_name(reference)
     category = _SCALAR_RESULTS.get(name)
-    rank = 0
-    if name in _REDUCED_RESULTS:
-        arguments = _map_reduction(name, reference)
-        if not arguments or "mask" not in arguments:
-            return None
+    if (
+        name in _REDUCED_RESULTS
+        and find_dim_argument(list_actual_arguments(reference)) is None
+    ):
         category = _REDUCED_RESULTS[name]
-        if "dim" in arguments:
-            mask = _read_operand_type(arguments["mask"], at, scopes)
-            if mask is None or not mask.rank:
-                return None
-            rank = mask.rank - 1
     if category is None or not means_intrinsic(name, at, scopes):
         return None
-    return _OperandType(category, rank)
-
-
-def _map_reduction(name: str, reference: Base) -> dict[str, Base] | None:
-    """Map MASK and DIM, including the optional KIND of COUNT."""
-    dummies = _INQUIRY_ARGUMENTS.get(name, ("mask", "dim"))
-    return map_actual_arguments(dummies, list_actual_arguments(reference))
+    return _OperandType(category, 0)
 
 
 def means_intrinsic(name: str, at: Base, scopes: Scopes) -> bool:
@@ -2760,14 +2748,22 @@ def _read_intrinsic_actual(
     value: Base, at: Base, scopes: Scopes
 ) -> _ActualType | None:
     """Read the result of a scalar inquiry, reduction or conversion."""
-    conversion = str(get_designator(value)).lower()
-    result = _read_intrinsic_result(value, at, scopes)
-    if result is not None:
-        base = "logical" if result.category == _Category.LOGICAL else "integer"
+    conversion = get_reference_name(value)
+    # No resolved function results are available during preparation.
+    # An intrinsic can still establish rank without establishing type.
+    category = _SCALAR_RESULTS.get(conversion)
+    if category is not None:
+        rank = OperandRank(0)
+    else:
+        rank = OperandRanks(scopes, lambda _: None).infer_rank(value)
+        category = _REDUCED_RESULTS.get(conversion)
+    if category is not None and rank.exact:
+        base = "logical" if category == _Category.LOGICAL else "integer"
         kind = DEFAULT_KIND
         if _REDUCED_RESULTS.get(conversion) == _Category.LOGICAL:
-            arguments = _map_reduction(conversion, value)
-            mask = arguments.get("mask") if arguments else None
+            mask = _find_rank_argument(
+                list_actual_arguments(value), ("mask",), "mask"
+            )
             argument = (
                 _read_actual_type(mask, at, scopes)
                 if mask is not None
@@ -2787,17 +2783,18 @@ def _read_intrinsic_actual(
                 if arguments
                 else None
             )
-        return _ActualType(result.rank, _IntrinsicType(base, kind))
+        return _ActualType(rank.minimum, _IntrinsicType(base, kind))
 
-    if conversion not in {"int", "real", "logical"} or not means_intrinsic(
-        conversion, at, scopes
-    ):
-        return None
+    if conversion not in {"int", "real", "logical"}:
+        return _ActualType(rank.minimum, None) if rank.exact else None
 
-    name = "l" if conversion == "logical" else "a"
-    arguments = map_actual_arguments(
-        (name, "kind"), list_actual_arguments(value)
+    dummies = (
+        ("l", "kind")
+        if conversion == "logical"
+        else INTRINSICS[conversion].keywords
     )
+    name = dummies[0]
+    arguments = map_actual_arguments(dummies, list_actual_arguments(value))
     if not arguments or name not in arguments:
         return None
     operand = _read_actual_type(arguments[name], at, scopes)
@@ -2850,12 +2847,13 @@ def _read_actual_type(
                 kind = _read_arithmetic_type(known).kind
             return _ActualType(result.rank, _IntrinsicType("logical", kind))
         return None
-    if kind_of(value) == "Intrinsic_Function_Reference" or (
-        kind_of(value) == "Part_Ref"
-        and str(get_designator(value)).lower() in _SCALAR_RESULTS
-        and means_intrinsic(str(get_designator(value)).lower(), at, scopes)
-    ):
-        return _read_intrinsic_actual(value, at, scopes)
+    if kind_of(value) in {"Intrinsic_Function_Reference", "Part_Ref"}:
+        name = get_reference_name(value)
+        if (
+            kind_of(value) == "Intrinsic_Function_Reference"
+            or name in _SCALAR_RESULTS
+        ) and means_intrinsic(name, at, scopes):
+            return _read_intrinsic_actual(value, at, scopes)
 
     base = _LITERAL_TYPES.get(kind_of(value).removeprefix("Signed_"))
     if base is None:

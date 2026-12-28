@@ -30,6 +30,7 @@ from compiler.frontend.syntax import (
     get_item_span,
     get_keyword,
     get_pointer_target,
+    get_reference_name,
     get_result_name,
     get_routine_interface,
     get_routine_name,
@@ -584,7 +585,7 @@ class _Targets:
     ) -> SourceType | None:
         """Find the declared result type or the type being constructed."""
         selector = start.selector
-        name = str(get_designator(selector)).lower()
+        name = get_reference_name(selector)
         body = self.find_explicit_body(start.lookup, name)
         if body is not None:
             return self.find_result_type(body)
@@ -651,7 +652,7 @@ class _Targets:
         }
         if (
             called
-            and str(get_designator(value)).lower() == "null"
+            and get_reference_name(value) == "null"
             and (
                 means_intrinsic("null", node, scopes)
                 if scopes
@@ -763,7 +764,7 @@ class _Targets:
     ) -> None:
         if not actuals:
             return
-        key = self.types.find_type(str(get_designator(node)).lower(), lookup)
+        key = self.types.find_type(get_reference_name(node), lookup)
         if key is None or key not in self.constructors:
             return
 
@@ -778,7 +779,7 @@ class _Targets:
             "Part_Ref",
             "Structure_Constructor",
         }:
-            parent = str(get_designator(first)).lower()
+            parent = get_reference_name(first)
         supplied = self.types.find_type(parent, lookup) if parent else None
         if supplied is not None and supplied not in self.constructors:
             supplied = None
@@ -817,7 +818,8 @@ class _Targets:
                 return self.implicit_interfaces[key] == name
 
         # A type declaration alone gives a referenced external function
-        # its result type. An unseen USE may supply an explicit interface.
+        # its result type.
+        # An unseen USE may supply an explicit interface.
         chain = lookup.list_scopes()
         origin = self.imports.find_declared(chain, name)
         if origin is not None:
@@ -832,7 +834,7 @@ class _Targets:
         self, lookup: VisibleNames, node: Base, body: Base
     ) -> None:
         """Check a call against a known definition or an interface elsewhere."""
-        name = str(get_designator(node)).lower()
+        name = get_reference_name(node)
         if self.is_implicit(lookup, name):
             self.record_target_conflict(
                 body, node, f"{node} needs an explicit interface for {name}"
@@ -1053,7 +1055,7 @@ class _Targets:
                         "Function_Reference",
                         "Intrinsic_Function_Reference",
                     }
-                    and str(get_designator(address)).lower() == "c_loc"
+                    and get_reference_name(address) == "c_loc"
                 ):
                     value = find_sole_actual(get_argument_list(address), "x")
                     if value is not None:
@@ -1133,7 +1135,7 @@ class _Targets:
                 and method is None
                 and kind_of(node) != "Data_Ref"
             ):
-                name = str(get_designator(node)).lower()
+                name = get_reference_name(node)
                 lookup = scopes.names.look_at(node)
                 interface = self.find_explicit_body(lookup, name)
                 if interface is not None:
@@ -1148,19 +1150,7 @@ class _Targets:
                 self.require(scopes, value, node)
 
     def read_operation(self, scopes: Scopes, node: Base, call: Call) -> None:
-        # Even a type-bound operator takes every operand in written order.
-        targets = tuple(
-            target._replace(passed=None) for target in call.callees.routines
-        )
-        self.read_call(
-            scopes,
-            node,
-            Call(
-                call.callees._replace(routines=targets),
-                list_operands(node),
-                implicit_binding=True,
-            ),
-        )
+        self.read_call(scopes, node, call._replace(actuals=list_operands(node)))
 
     def read_body(self, scopes: Scopes) -> None:
         for part in list_entry_specifications(scopes.routine.node):

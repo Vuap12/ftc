@@ -44,6 +44,7 @@ from compiler.frontend.syntax import (
     find_kind_selector,
     find_parent_begun_by,
     find_parent_of_kind,
+    find_parent_past,
     find_part,
     find_result_type_spec,
     get_array_specs,
@@ -226,6 +227,9 @@ class Located(NamedTuple):
     module: str | None
 
     declaration: Declaration
+
+    # A component's kind names belong to the scope defining the type.
+    component_scope: Base | None = None
 
 
 def _read_type_name(located: Located) -> str | None:
@@ -2123,7 +2127,10 @@ class Names(VisibleNames):
         """
         for owner, derived in self._list_type_chain(module, type_name):
             if name in derived.components:
-                return Located(owner, derived.components[name])
+                scope = find_parent_past(
+                    derived.definition, {"Specification_Part"}
+                )
+                return Located(owner, derived.components[name], scope)
         return None
 
     def has_trivial_finalization(self, declared: Declaration) -> bool:

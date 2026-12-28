@@ -706,6 +706,15 @@ def test_generic_call_excludes_incompatible_overload(tmp_path, binding):
     check_syntax(tmp_path, texts)
 
 
+def test_component_kind_uses_declaring_scope(tmp_path):
+    source = RESIDENT / "target_component_kind.f90"
+    _, texts = prepare_sources(tmp_path, [source], ("m::work",))
+    text = texts[source.name]
+    assert "TARGET :: y(3)" in text
+    assert "INTENT(IN) :: z(3)" in text
+    check_syntax(tmp_path, texts)
+
+
 def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
     _, texts = prepare_sources(
         tmp_path, [RESIDENT / "target_unrelated_types.f90"], ("m::work",)
@@ -972,6 +981,35 @@ def test_forwarded_component_requires_parent_only_for_its_own_storage(
     text = texts["m.f90"]
     assert "TARGET :: x(3)" in text
     assert ("TARGET :: records(:)" in text) == ("pointer" not in member)
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("statement", ["obj = y", "call obj%assign(y)"])
+def test_assignment_forwards_to_unseen_binding(tmp_path, statement):
+    module = dedent("""\
+        module m
+        type :: t
+        contains
+        procedure :: assign
+        generic :: assignment(=)=>assign
+        end type
+        interface
+        subroutine assign(lhs,rhs)
+        import :: t
+        class(t), intent(out) :: lhs
+        integer, target, intent(in) :: rhs(3)
+        end subroutine
+        end interface
+        contains
+        subroutine choose(y)
+        integer, intent(in) :: y(3)
+        type(t) :: obj
+        {statement}
+        end subroutine
+        end module
+        """).format(statement=statement)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    assert "TARGET :: y(3)" in texts["m.f90"]
     check_syntax(tmp_path, texts)
 
 
@@ -1296,6 +1334,14 @@ OVERLOADS = (
     ),
     OverloadCase("all(v==1)", "flag", "logical(8) :: flag", "logical(4)"),
     OverloadCase("any(mask)", "flag", "logical(4) :: flag", "logical(8)"),
+    OverloadCase("sum(matrix,parity(mask))", "flag", "integer :: flag(:)"),
+    OverloadCase(
+        "count(abs(matrix)>0,dim=1,kind=8)",
+        "flag",
+        "integer(4) :: flag(:)",
+        "integer(8),dimension(:)",
+    ),
+    OverloadCase("count([.true.],dim=1)", "flag", "integer :: flag(3)"),
     OverloadCase("parity(mask)", "flag", "logical(4) :: flag", "logical(8)"),
     OverloadCase("count(v==1,kind=4)", "flag", "integer(8) :: flag"),
     OverloadCase("count(v==1,dim=1,kind=4)", "flag", "integer(8) :: flag"),
