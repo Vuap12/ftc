@@ -2001,7 +2001,7 @@ def _read_reference_type(
 
     declared = found.declaration
     lookup = scopes.names.look_at(at)
-    owner = lookup.enter_declaring(found.origin)
+    owner = lookup.enter_declaration(found.origin)
     rank = _read_rank(declared)
     if kind == "Part_Ref":
         rank = _read_selected_rank(operand, rank, at, scopes)
@@ -2426,6 +2426,7 @@ def has_type_mismatch(
     An INTEGER flag excludes a REAL overload, even when both accept a
     callback whose characteristics are unknown. Kinds can be aliases.
     """
+    callee = callee.look_at_header()
     body = callee.innermost
     declared = callee.modules.read_scope(body)
     missing = set(dummies) - arguments.keys()
@@ -2556,7 +2557,7 @@ def _read_dummy_type(dummy: str, names: Names) -> DummyType:
         return DummyType(None, optional)
 
     type_and_kind = _read_type_and_kind(
-        declared.dtype, names.find_module_variable
+        declared.dtype, names.look_at_header().find_visible_module_variable
     )
     rank = _read_rank(declared)
     if type_and_kind is None or rank is None:
@@ -2584,7 +2585,7 @@ def _read_argument_type(
         return None
 
     lookup = scopes.names.look_at(at)
-    declaring = lookup.enter_declaring(found.origin)
+    declaring = lookup.enter_declaration(found.origin)
     type_and_kind = _read_type_and_kind(
         found.declaration.dtype, declaring.find_visible_module_variable
     )
@@ -2808,10 +2809,7 @@ def _read_receiver_type(
         return None
 
     found = routines.types.read_object_type(type_spec, start.lookup)
-    for component in start.components:
-        if found is None:
-            return None
-        found = routines.types.select_component(found, component)
+    found = routines.types.follow_components(found, start.components)
     return None if found is None or found.type.extends_unknown() else found
 
 

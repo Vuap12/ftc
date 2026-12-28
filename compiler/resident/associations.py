@@ -100,6 +100,7 @@ from compiler.frontend.syntax import (
     parse_fortran,
     read_base_name,
     require_part,
+    unwrap_parentheses,
     unwrap_substring,
     walk_ancestors,
 )
@@ -1075,18 +1076,21 @@ class Scopes:
                     components,
                 )
 
-            if kind_of(found.selector) in {
+            selector = unwrap_parentheses(found.selector)
+            if kind_of(selector) in {
                 "Part_Ref",
                 "Function_Reference",
                 "Structure_Constructor",
-            } and calls_function(found.selector, found.construct, self):
+            } and calls_function(selector, found.construct, self):
                 return ReceiverExpression(
-                    found.selector,
+                    selector,
                     self.names.look_at(found.construct),
                     components,
                 )
 
-            selected = self._follow_selector(found, components)
+            selected = self._follow_selector(
+                selector, found.construct, components
+            )
             if selected is None:
                 return None
             name, *components = selected
@@ -1101,10 +1105,10 @@ class Scopes:
         return Receiver(found.type_spec, lookup, components)
 
     def _follow_selector(
-        self, found: _Associated, components: Sequence[str]
+        self, selector: Base, at: Base, components: Sequence[str]
     ) -> list[str] | None:
         """Replace an associate name by its selector path."""
-        selected = self.read_variable_path(found.selector, found.construct)
+        selected = self.read_variable_path(selector, at)
         return None if not selected else [*selected, *components]
 
     def find_start(self, path: Sequence[str], at: Base) -> DeclaredStart | None:
@@ -1140,7 +1144,9 @@ class Scopes:
         ``read_path``).
         """
         while isinstance(found := self.find(path[0], at), _Associated):
-            selected = self._follow_selector(found, path[1:])
+            selected = self._follow_selector(
+                found.selector, found.construct, path[1:]
+            )
             if selected is None:
                 return None
 

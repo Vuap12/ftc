@@ -1371,21 +1371,26 @@ class VisibleNames:
         and the body may give their type names another meaning.
         """
         declaring = self.enter_declaring(origin)
-        node = declaring.innermost
+        return declaring.look_at_header(origin.name)
+
+    def look_at_header(self, name: str | None = None) -> VisibleNames:
+        """Use a separate interface for its arguments and result only."""
+        node = self.innermost
         header = find_header(node)
-
-        # The body shares the **Header** with the interface that holds it.
+        # A separate module body shares its header with its interface.
         if header is None or (interface := get_parent(header)) is node:
-            return declaring
-
-        inherited = {*list_dummy_names(node)}
-        if kind_of(header) == "Function_Stmt":
-            inherited.add(get_result_name(header))
-        if interface is None or origin.name not in inherited:
-            return declaring
-
+            return self
+        if interface is None or (
+            name is not None
+            and name not in list_dummy_names(node)
+            and (
+                kind_of(header) != "Function_Stmt"
+                or name != get_result_name(header)
+            )
+        ):
+            return self
         unit = next(filter(is_unit, walk_ancestors(interface)))
-        host = declaring.enter(unit)
+        host = self.enter(unit)
         return VisibleNames(
             (interface, *host.chain), host.qualified, self.modules
         )

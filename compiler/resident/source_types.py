@@ -244,6 +244,16 @@ class SourceTypes:
             else ObjectType(found, polymorphic=written.startswith("class("))
         )
 
+    def follow_components(
+        self, found: ObjectType | None, components: Sequence[str]
+    ) -> ObjectType | None:
+        """Find the type selected by a path of component names."""
+        for component in components:
+            if found is None:
+                return None
+            found = self.select_component(found, component)
+        return found
+
     def select_component(
         self, object_type: ObjectType, name: str
     ) -> ObjectType | None:

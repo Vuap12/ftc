@@ -576,10 +576,7 @@ class _Targets:
             receiver = self.types.read_object_type(
                 start.type_spec, start.lookup
             )
-        for part in start.components:
-            if receiver is None:
-                return None
-            receiver = self.types.select_component(receiver, part)
+        receiver = self.types.follow_components(receiver, start.components)
         return receiver.type if receiver else None
 
     def find_expression_type(
@@ -587,44 +584,49 @@ class _Targets:
     ) -> SourceType | None:
         """Find the declared result type or the type being constructed."""
         selector = start.selector
-        results = set()
-        for call in list_calls(selector, scopes, self.model.routines):
+        name = str(get_designator(selector)).lower()
+        body = self.find_explicit_body(start.lookup, name)
+        if body is not None:
+            return self.find_result_type(body)
+
+        results = {
+            self.find_result_type(callee.routine.node)
+            for call in list_calls(selector, scopes, self.model.routines)
             for target, _ in self.match_implementations(
                 scopes, selector, call
-            ).matches:
-                callee = self.model.scopes.get(target.routine)
-                if callee is None:
-                    continue
-                header = read_header(callee.routine.node)
-                if kind_of(header) != "Function_Stmt":
-                    continue
-                declared = callee.names.own.get(get_result_name(header))
-                dtype = (
-                    declared.dtype
-                    if declared
-                    else str(find_result_type_spec(header))
-                )
-                if name := read_derived_type_name(dtype):
-                    results.add(self.types.find_type(name, callee.names))
+            ).matches
+            if (callee := self.model.scopes.get(target.routine)) is not None
+        }
         if results:
             return results.pop() if len(results) == 1 else None
-        return self.types.find_type(
-            str(get_designator(selector)).lower(), start.lookup
-        )
+        return self.types.find_type(name, start.lookup)
 
-    def find_result(self, body: Base) -> _Interface | None:
-        """Find the interface of a function's procedure pointer result."""
+    def find_result_type(self, body: Base) -> SourceType | None:
+        """Read a function result from its explicit interface or definition."""
+        result = self.find_result_name(body)
+        if result is None:
+            return None
+        lookup = self.scopes[result.scope].look_at_header(result.name)
+        declared = self.model.modules.read_scope(lookup.innermost)
+        dtype = declared.type_specs.get(result.name)
+        if dtype is None and id(body) not in self.entries:
+            dtype = str(find_result_type_spec(read_header(lookup.innermost)))
+        name = read_derived_type_name(dtype)
+        return self.types.find_type(name, lookup) if name else None
+
+    def find_result_name(self, body: Base) -> ScopedName | None:
+        """Find the result variable of a function or its alternate ENTRY."""
         if signature := self.entries.get(id(body)):
             entry = get_entry_names(body)
-            return self.lookup_interface(
-                ScopedName(id(signature.scope), entry.result or entry.name)
-            )
+            return ScopedName(id(signature.scope), entry.result or entry.name)
         header = read_header(body)
         if kind_of(header) != "Function_Stmt":
             return None
-        return self.lookup_interface(
-            ScopedName(id(body), get_result_name(header))
-        )
+        return ScopedName(id(body), get_result_name(header))
+
+    def find_result(self, body: Base) -> _Interface | None:
+        """Find the interface of a function's procedure pointer result."""
+        return self.lookup_interface(self.find_result_name(body))
 
     def lookup_interface(self, key: ScopedName | None) -> _Interface | None:
         if key is not None and (

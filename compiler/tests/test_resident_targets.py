@@ -1770,7 +1770,10 @@ def test_guarded_receiver_matches_pointer_component(tmp_path, selector, guard):
     check_client(tmp_path, module)
 
 
-@pytest.mark.parametrize("selector", ["box(work)", "factory()", "obj"])
+@pytest.mark.parametrize(
+    "selector",
+    ["box(work)", "factory()", "obj", "(obj)", "build()", "outside()"],
+)
 def test_associated_object_matches_pointer_component(tmp_path, selector):
     module = dedent("""\
         module client
@@ -1787,6 +1790,15 @@ def test_associated_object_matches_pointer_component(tmp_path, selector):
         subroutine choose()
         type(box) :: obj
         procedure(work_i), pointer :: p
+        procedure(factory), pointer :: build
+        interface
+        function outside()
+        import box
+        type(box) :: outside
+        end function
+        end interface
+        build => factory
+        obj%cb => work
         associate(holder => {selector})
         p => holder%cb
         end associate
@@ -1875,6 +1887,33 @@ def test_separate_module_body_inherits_callback_interface(
         tmp_path, {"m.f90": module, "impl.f90": body}, ("m::work",)
     )
     assert "TARGET :: v(3)" in texts["m.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize(
+    ("caller_kind", "callee_kind"), [(4, 4), (8, 4), (4, 8), (8, 8)]
+)
+def test_separate_module_overload_uses_kind_from_interface(
+    tmp_path, caller_kind, callee_kind
+):
+    module = RESIDENT / "target_overrides" / "overload.f90"
+    body = dedent(f"""\
+        submodule(m) sub
+        contains
+        module procedure forward
+        integer,parameter :: k={caller_kind}
+        call apply(y,key)
+        end procedure
+        module procedure work
+        integer,parameter :: k={callee_kind}
+        !$fort observe(x)
+        end procedure
+        end submodule
+        """)
+    _, texts = prepare_sources(
+        tmp_path, {"m.f90": module.read_text(), "impl.f90": body}, ("m::idle",)
+    )
+    assert "TARGET :: y(3)" in texts["m.f90"]
     check_syntax(tmp_path, texts)
 
 
