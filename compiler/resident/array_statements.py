@@ -839,8 +839,9 @@ def _find_in_code(text: str, keys: Collection[str]) -> list[re.Match[str]]:
     """
     Find the references ``keys`` in ``text``, in its order.
 
-    No match begins inside a character constant or a longer name, or is a
-    component.
+    Both are written by ``collapse_blanks``, with single blanks around ``%``.
+    No match begins inside a character constant, a number such as ``1.D0`` or
+    a longer name, or is a component.
     A key that is a name matches only with no parenthesis after it: ``b`` is
     found once in ``b + bb + b(1) + f('b')``.
     """
@@ -849,7 +850,7 @@ def _find_in_code(text: str, keys: Collection[str]) -> list[re.Match[str]]:
 
     # Longer references first: a section holds its array's name.
     pattern = "|".join(
-        r"(?<![\w%])(?<!% )"
+        r"(?<![\w%.])(?<!% )"
         + re.escape(key)
         + (r"(?!\w)(?!\s*\()" if re.fullmatch(r"\w+", key) else "")
         for key in sorted(keys, key=len, reverse=True)
@@ -1652,10 +1653,11 @@ def _write_section_statement(
         if not found:
             raise Unchanged("the statement could not be taken apart")
 
+        first = found[0]
         text = (
-            text[: found[0].start()]
+            text[: first.start()]
             + f"{Prefix.SECTION_LOOP}{numbers.taken}"
-            + text[found[0].end() :]
+            + text[first.end() :]
         )
         written = _Written(
             [*written.lines, *reduced.lines],

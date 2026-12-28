@@ -205,6 +205,18 @@ def test_nest_indexes_array_and_keeps_its_name_in_constant(tmp_path, constant):
     ) == [expected, expected]
 
 
+def test_array_named_like_exponent_leaves_number_alone():
+    source = HEAD.replace(
+        "dimension(0:,0:), intent(in) :: b", "dimension(:,:), intent(in) :: D0"
+    )
+    source = source.replace("step(a, b,", "step(a, D0,")
+    text, _records = lower_array_statements(
+        source + "    a(:, 1) = D0(:, 1) * 1.D0\n    a = D0 * 1.D0\n" + TAIL,
+        ["work::step"],
+    )
+    assert text.count(" * 1.D0\n") == 2
+
+
 def test_prepared_source_keeps_array_name_in_constant(tmp_path):
     source = write_named_source("a = merge(b, 2.0, name == 'b')")
     _prepared, texts = prepare_sources(
