@@ -528,11 +528,6 @@ def collect_helper_closure(
             if helper.qualified in result:
                 continue
 
-            if not is_pure(analysis, helper):
-                raise CompilationError(
-                    "inline numerical helper changes or keeps more than its own arguments and locals"
-                )
-
             if (
                 len(active) + 1 >= analysis.depth_limit
                 or len(result) >= analysis.routine_limit
@@ -545,6 +540,13 @@ def collect_helper_closure(
             active.append(helper.qualified)
             visit(helper, helper.execution)
             active.pop()
+
+            # Report a nested assumed-rank dependency before the general
+            # purity check rejects the caller for an unknown argument.
+            if not is_pure(analysis, helper):
+                raise CompilationError(
+                    "inline numerical helper changes or keeps more than its own arguments and locals"
+                )
 
     for loop in loops:
         visit(routine, loop)

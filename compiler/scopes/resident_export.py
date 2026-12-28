@@ -29,6 +29,7 @@ from compiler.frontend.component_bindings import ComponentAccess
 from compiler.frontend.source_effects import Binding, PartRecord
 from compiler.frontend.syntax import (
     get_label,
+    is_inside,
     kind_of,
     list_children,
     list_source_lines,
@@ -791,7 +792,9 @@ class _SelectedRoutine(_RoutineScan):
             # One Host access covers the construct, so keep it as one
             # span even where its Nests depend on an assumed-rank array.
             for node in walk(nodes[0]):
-                if kind_of(node) != DO_CONSTRUCT:
+                if kind_of(node) != DO_CONSTRUCT or is_inside(
+                    node, {DO_CONSTRUCT}, nodes[0]
+                ):
                     continue
 
                 try:

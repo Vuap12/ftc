@@ -15,6 +15,7 @@ from compiler.resident.routines import (
     map_units,
     read_declarations,
 )
+from compiler.scopes.regions import check_assumed_rank
 from compiler.tests.frontend_support import write_module
 from compiler.tests.resident_application_support import (
     build_and_run,
@@ -327,6 +328,7 @@ def test_malformed_select_rank_fails_parsing(opening, guard):
         ("(k + 1)", "(K + 1)"),
         ("(1)", "(01)"),
         ("(1)", "(+1)"),
+        ("(0)", "(-00_4)"),
     ],
 )
 def test_duplicate_rank_guards_fail_parsing(first, second):
@@ -382,31 +384,6 @@ def test_contiguous_statement_allows_inlining(tmp_path):
     assert prepared["selection"]["entries"] == 1
 
 
-@pytest.mark.parametrize(("rank", "indices"), [(1, "i"), (2, "i, 1")])
-def test_rank_associate_can_shadow_intrinsic(tmp_path, rank, indices):
-    source = dedent(f"""\
-        module m
-        implicit none
-        contains
-        subroutine fill(x, a)
-          real :: x(..)
-          real, intent(out) :: a(:)
-          integer :: i
-          select rank (abs => x)
-          rank ({rank})
-            do i = 1, 10
-              a(i) = abs({indices})
-            end do
-          end select
-        end subroutine
-        end module
-        """)
-    prepared, _ = prepare_sources(tmp_path, {"m.f90": source}, ("m::fill",))
-    assert prepared["selection"]["entries"] == 0
-    (rejected,) = prepared["selection"]["rejected"]
-    assert "assumed-rank" in rejected["reason"]
-
-
 @pytest.mark.parametrize(
     ("attribute", "statement"),
     [(", contiguous", ""), ("", "contiguous :: x")],
@@ -440,15 +417,20 @@ def test_lowering_checks_contiguous_shape(
 @pytest.mark.parametrize(
     ("selector", "alias", "rank", "indices"),
     [
+        (None, "abs", 1, "i"),
+        (None, "abs", 2, "i, 1"),
         ("v(:)", "w", 1, "i"),
         ("(v)", "w", 1, "i"),
         ("v(:)", "abs", 1, "i"),
         ("v(:, :)", "abs", 2, "i, 1"),
     ],
 )
-def test_section_of_rank_associate_keeps_nest_on_host(
+def test_direct_and_nested_rank_associates_keep_nest_on_host(
     tmp_path, selector, alias, rank, indices
 ):
+    rank_name = "v" if selector else alias
+    opening = f"associate ({alias} => {selector})" if selector else ""
+    closing = "end associate" if selector else ""
     source = dedent(f"""\
         module m
         implicit none
@@ -457,13 +439,13 @@ def test_section_of_rank_associate_keeps_nest_on_host(
           real :: x(..)
           real, intent(out) :: a(:)
           integer :: i
-          select rank (v => x)
+          select rank ({rank_name} => x)
           rank ({rank})
-            associate ({alias} => {selector})
+            {opening}
               do i = 1, 10
                 a(i) = {alias}({indices})
               end do
-            end associate
+            {closing}
           end select
         end subroutine
         end module
@@ -560,3 +542,35 @@ def test_assumed_rank_call_between_entries_sees_device_values(
     )
     assert device.output == native.output
     assert count_launches(device.trace) == 2
+
+
+@pytest.mark.parametrize(
+    ("opening", "guard", "closing"),
+    [
+        ("associate (x => a(i))", "", "end associate"),
+        ("select type (x => c(i))", "type is(real)", "end select"),
+    ],
+)
+def test_inner_alias_hides_assumed_rank_dummy(
+    tmp_path, opening, guard, closing
+):
+    path = write_module(
+        tmp_path,
+        dedent(f"""\
+        subroutine fill(x, a, b, c)
+          real :: x(..), a(:), b(:)
+          class(*) :: c(:)
+          integer :: i
+          do i = 1, 10
+            {opening}
+            {guard}
+              b(i) = x
+            {closing}
+          end do
+        end subroutine
+        """),
+    )
+    analysis = SourceEffects([path])
+    routine = analysis.routines["example::fill"]
+    assert routine.execution is not None
+    check_assumed_rank(analysis, routine, (routine.execution,))

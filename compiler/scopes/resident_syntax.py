@@ -24,6 +24,7 @@ from fparser.two.utils import Base, walk
 
 from compiler.frontend.source_effects import Binding, Routine, SourceEffects
 from compiler.frontend.syntax import (
+    ASSOCIATION_HEADERS,
     find_do_counter,
     find_part,
     get_allocation_object,
@@ -31,8 +32,8 @@ from compiler.frontend.syntax import (
     get_assignment_target,
     get_construct_name,
     get_left_construct_name,
-    get_select_alias,
     kind_of,
+    list_associations,
     list_children,
     require_part,
     walk_ancestors,
@@ -264,7 +265,7 @@ def collect_other_names(node: Base) -> set[int]:
     scope.
 
     They are components, such as ``x`` in ``p%x``, the names of type-bound
-    routines, keywords of arguments and names introduced by SELECT RANK.
+    routines, keywords of arguments and explicit associate names.
     """
     found: set[int] = set()
     for item in walk(node):
@@ -276,9 +277,13 @@ def collect_other_names(node: Base) -> set[int]:
             )
         elif kind == "Procedure_Designator":
             found.add(id(item.items[2]))
-        elif kind == "Select_Rank_Stmt":
-            if (alias := get_select_alias(item)) is not None:
-                found.add(id(alias))
+        elif kind in ASSOCIATION_HEADERS.values():
+            # With no explicit alias, the selector itself is still read.
+            found.update(
+                id(name)
+                for name, selector in list_associations(item)
+                if name is not selector
+            )
         elif kind in {"Actual_Arg_Spec", "Component_Spec"}:
             found.add(id(item.items[0]))
     return found

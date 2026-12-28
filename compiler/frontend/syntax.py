@@ -195,12 +195,6 @@ class Association(NamedTuple):
     selector: Base
 
 
-def get_select_alias(statement: Base) -> Base | None:
-    """Read the explicit alias in SELECT RANK or SELECT TYPE, if given."""
-    alias, _ = statement.items
-    return alias
-
-
 def list_associations(header: Base) -> list[Association]:
     """Read associations, using the selector itself for SELECT RANK (x)."""
     if kind_of(header) == "Associate_Stmt":
@@ -281,17 +275,20 @@ class Select_Rank_Case_Stmt(StmtBase):
             return "*"
 
         value = unwrap_parentheses(rank)
-        while (
-            kind_of(value) == "Level_2_Unary_Expr"
-            and get_operator(value) == "+"
-        ):
+        negative = False
+        while kind_of(value) == "Level_2_Unary_Expr":
+            if get_operator(value) == "-":
+                negative = not negative
             (operand,) = list_operands(value)
             value = unwrap_parentheses(operand)
+
         if kind_of(value) == "Int_Literal_Constant":
             digits, _ = value.items
-            return digits.lstrip("0") or "0"
-        parts, _ = splitquote(str(value), lower=True)
-        return "".join(parts)
+            key = digits.lstrip("0") or "0"
+        else:
+            parts, _ = splitquote(str(value), lower=True)
+            key = "".join(parts)
+        return "-" + key if negative and key != "0" else key
 
     def get_end_name(self) -> str | None:
         name = self.items[-1]
@@ -769,9 +766,7 @@ def _declare_in_scopes(
         enter_scope(name, node)
         scope = SYMBOL_TABLES.current_scope
         assert scope is not None
-        if isinstance(
-            node, (Select_Rank_Stmt, Associate_Stmt, Select_Type_Stmt)
-        ):
+        if isinstance(node, _AssociationScope):
             # An alias such as abs => x shadows ABS even when its
             # subscripts would be valid arguments of the intrinsic.
             for association in list_associations(node):
