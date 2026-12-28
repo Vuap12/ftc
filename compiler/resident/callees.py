@@ -78,6 +78,7 @@ from compiler.frontend.syntax import (
     list_reference_parts,
     list_written_in,
     parse_alone,
+    read_binding_label,
     read_character_literal,
     read_constant_definitions,
     read_generic_binding,
@@ -1081,6 +1082,11 @@ def resolve_c_binding(
     label = _read_source_label(binding, name, lookup)
     if label is None:
         return None
+    if not label:
+        # NAME='' has no C label. Only an external of the same Fortran
+        # name can implement this interface.
+        external = qualify_external(name)
+        return (external,) if external in routines.dummy_names else ()
     if label in routines.labels:
         return routines.labels[label]
     if len(routines.bound_to_c) != sum(map(len, routines.labels.values())):
@@ -1163,29 +1169,30 @@ def _read_source_label(
 ) -> str | None:
     """Read a C label including named constants and concatenations."""
 
-    def evaluate(
-        value: Base, visible: VisibleNames, seen: set[int]
-    ) -> str | None:
+    constants: dict[tuple[int, str], str | None] = {}
+
+    def evaluate(value: Base, visible: VisibleNames) -> str | None:
         value = unwrap_parentheses(value)
-        if id(value) in seen:
-            return None
         if kind_of(value) == "Name":
             origin = visible.find_meaning(str(value).lower())
-            if isinstance(origin, Declared):
-                declared = visible.enter_declaring(origin)
-                initial = _find_label_value(
-                    declared.list_scopes()[0], origin.name
-                )
+            if not isinstance(origin, Declared):
+                return None
+            declared = visible.enter_declaring(origin)
+            owner = declared.list_scopes()[0]
+            key = id(owner), origin.name
+            if key not in constants:
+                # A cycle leaves the name unknown while it is evaluated.
+                constants[key] = None
+                initial = _find_label_value(owner, origin.name)
                 if initial is not None:
-                    text = evaluate(
-                        initial.initializer, declared, seen | {id(value)}
-                    )
-                    if text is None or initial.length == "*":
-                        return text
-                    length = _evaluate_selector(initial.length, declared)
-                    if length is not None and length <= _MAX_LABEL_LENGTH:
-                        return text[: max(0, length)].ljust(length)
-            return None
+                    text = evaluate(initial.initializer, declared)
+                    if text is not None and initial.length != "*":
+                        length = _evaluate_selector(initial.length, declared)
+                        if length is None or length > _MAX_LABEL_LENGTH:
+                            return None
+                        text = text[: max(0, length)].ljust(length)
+                    constants[key] = text
+            return constants[key]
         if kind_of(value) == "Intrinsic_Function_Reference":
             function = str(get_designator(value)).lower()
             arguments = map_actual_arguments(
@@ -1193,7 +1200,7 @@ def _read_source_label(
             )
             if not arguments or "string" not in arguments:
                 return None
-            text = evaluate(arguments["string"], visible, seen)
+            text = evaluate(arguments["string"], visible)
             if text is None:
                 return None
             if function == "trim":
@@ -1214,17 +1221,18 @@ def _read_source_label(
         if kind_of(value) == "Level_3_Expr" and get_operator(value) == "//":
             parts = []
             for part in list_operands(value):
-                text = evaluate(part, visible, seen)
+                text = evaluate(part, visible)
                 if text is None:
                     return None
                 parts.append(text)
+            if sum(map(len, parts)) > _MAX_LABEL_LENGTH:
+                return None
             return "".join(parts)
         return read_character_literal(value)
 
-    if binding.name is None:
-        return name
-    text = evaluate(binding.name, lookup, set())
-    return None if text is None else text.strip(" ")
+    return read_binding_label(
+        binding, name, lambda value: evaluate(value, lookup)
+    )
 
 
 def _collect_labels(
@@ -2231,6 +2239,25 @@ def _find_declared_type(lookup: VisibleNames, name: str) -> Base | None:
     return None if derived is None else derived.definition
 
 
+def _may_be_same_type(left: Base, right: Base) -> bool:
+    """Separate definitions can denote the same SEQUENCE or BIND(C) type."""
+    if left is right:
+        return True
+
+    first = require_part(left, "Derived_Type_Stmt")
+    second = require_part(right, "Derived_Type_Stmt")
+    if list_declared_names(first) != list_declared_names(second):
+        return False
+
+    def binds(header: Base) -> bool:
+        return "bind(c)" in map(normalize, list_attributes(header))
+
+    return (binds(first) and binds(second)) or (
+        find_part(left, "Sequence_Stmt") is not None
+        and find_part(right, "Sequence_Stmt") is not None
+    )
+
+
 def has_type_mismatch(
     arguments: Mapping[str, Base],
     at: Base,
@@ -2288,7 +2315,7 @@ def has_type_mismatch(
             if (
                 expected is not None
                 and received is not None
-                and received is not expected
+                and not _may_be_same_type(received, expected)
             ):
                 return True
     return False

@@ -7,7 +7,10 @@ from typing import NamedTuple
 from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import pair_actuals
-from compiler.frontend.resolver import list_entries
+from compiler.frontend.resolver import (
+    list_entries,
+    list_specification_statements,
+)
 from compiler.frontend.syntax import (
     HeaderBinding,
     declares_routine_pointers,
@@ -31,7 +34,6 @@ from compiler.frontend.syntax import (
     kind_of,
     list_actual_arguments,
     list_attributes,
-    list_children,
     list_declared_names,
     list_operands,
     list_reference_parts,
@@ -245,7 +247,9 @@ class _Targets:
                     self.edges[left_dummy].add(right_dummy)
                     self.edges[right_dummy].add(left_dummy)
 
-    def forbid(self, body: Base, node: Base, reason: str) -> None:
+    def record_target_conflict(
+        self, body: Base, node: Base, reason: str
+    ) -> None:
         interface = self.read_signature(body)
         scope = id(interface.scope)
         if scope not in self.eligible:
@@ -281,7 +285,7 @@ class _Targets:
                 name, body, header, get_header_binding(header), lookup
             )
 
-        for statement in list_children(find_part(scope, "Specification_Part")):
+        for statement in list_specification_statements(scope):
             kind = kind_of(statement)
             if (
                 kind == "External_Stmt"
@@ -376,7 +380,7 @@ class _Targets:
                 binding, name, lookup, self.model.routines
             )
             if not definitions:
-                self.forbid(
+                self.record_target_conflict(
                     body,
                     declaration,
                     "its external BIND(C) interface must stay unchanged"
@@ -406,9 +410,7 @@ class _Targets:
         initializers: list[_Initializer] = []
         for lookup in self.scopes.values():
             scope = lookup.list_scopes()[0]
-            for statement in list_children(
-                find_part(scope, "Specification_Part")
-            ):
+            for statement in list_specification_statements(scope):
                 if kind_of(statement) != "Procedure_Declaration_Stmt":
                     continue
                 declared = self.read_declared_interface(statement, lookup)
@@ -647,7 +649,7 @@ class _Targets:
                         else self.external_interfaces.get(external)
                     )
                     if body is not None:
-                        self.forbid(
+                        self.record_target_conflict(
                             body,
                             node,
                             f"{node} requires an explicit interface for {reference}",
@@ -683,9 +685,7 @@ class _Targets:
             return
         for lookup in self.scopes.values():
             scope = lookup.list_scopes()[0]
-            for statement in list_children(
-                find_part(scope, "Specification_Part")
-            ):
+            for statement in list_specification_statements(scope):
                 if kind_of(statement) not in {
                     "Type_Declaration_Stmt",
                     "Derived_Type_Def",
@@ -776,13 +776,13 @@ class _Targets:
 
         if target.body is None:
             if pointer is not None:
-                self.forbid(
+                self.record_target_conflict(
                     pointer,
                     node,
                     f"{node} would require an explicit interface for {value}",
                 )
         elif pointer is None:
-            self.forbid(
+            self.record_target_conflict(
                 target.body,
                 node,
                 f"{node} requires an explicit interface for the procedure pointer",
@@ -973,7 +973,7 @@ class _Targets:
                         self.resolve(lookup, name)
                         not in self.unavailable_interfaces
                     ):
-                        self.forbid(
+                        self.record_target_conflict(
                             callee.routine.node,
                             node,
                             f"{node} needs an explicit interface for {name}",
@@ -1018,7 +1018,7 @@ class _Targets:
                 if external is not None:
                     key = self.resolve(lookup, name)
                     if key is None or self.implicit_interfaces.get(key) == name:
-                        self.forbid(
+                        self.record_target_conflict(
                             external,
                             node,
                             f"{node} needs an explicit interface for {name}",

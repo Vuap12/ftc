@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 import pytest
 
+from compiler.tests.pairwise_support import PairwiseCases
 from compiler.tests.resident_application_support import (
     list_resident_modules,
     prepare_sources,
@@ -905,35 +906,71 @@ class OverloadCase(NamedTuple):
     declaration: str
 
 
-@pytest.mark.parametrize("external", [False, True])
+OVERLOADS = (
+    OverloadCase("item", "flag", "type(beta) :: flag"),
+    OverloadCase("(item)", "flag", "type(beta) :: flag"),
+    OverloadCase("items(1)", "flag", "type(beta) :: flag"),
+    OverloadCase("box%part", "flag", "type(beta) :: flag"),
+    OverloadCase("1", "flag", "real :: flag"),
+    OverloadCase("1", "flag", "integer*8 :: flag"),
+    OverloadCase("1", "flag", "real*8 :: flag"),
+    OverloadCase("1", "flag", "character(*) :: flag"),
+    OverloadCase(
+        "1", "flag,extra", "integer :: flag\nprocedure(quiet_i) :: extra"
+    ),
+    OverloadCase("1", "flag,extra", "integer :: flag\nexternal :: extra"),
+    OverloadCase("v(1)", "flag", "real :: flag"),
+    OverloadCase("1_4", "flag", "integer(8) :: flag"),
+    OverloadCase("1", "flag", "integer(kind(1_8)) :: flag"),
+    OverloadCase("1", "flag", "integer(int64) :: flag"),
+    OverloadCase("n", "flag", "integer(8) :: flag"),
+    OverloadCase("-1", "flag", "integer :: flag(3)"),
+    OverloadCase("v(1)", "flag", "integer :: flag(3)"),
+    OverloadCase("1", "flag,extra", "integer :: flag,extra"),
+)
+
+
+class CallbackCall(NamedTuple):
+    overload: OverloadCase
+    external: bool
+    keyword: bool
+
+
+CALLBACK_CALLS = PairwiseCases(
+    valid=(
+        CallbackCall(case, external, keyword)
+        for case in OVERLOADS
+        for external in (False, True)
+        for keyword in (False, True)
+    ),
+    defaults=(
+        CallbackCall(case, external, keyword=external != bool(index % 2))
+        for index, case in enumerate(OVERLOADS)
+        for external in (False, True)
+    ),
+    exhaustive_env="FTC_TEST_ALL_TARGET_CALLBACKS",
+)
+
+
+def test_generic_callback_calls_cover_pairs():
+    CALLBACK_CALLS.assert_coverage(
+        required=[
+            CallbackCall(
+                OverloadCase("item", "flag", "type(beta) :: flag"),
+                external=False,
+                keyword=False,
+            )
+        ]
+    )
+
+
 @pytest.mark.parametrize(
-    ("flag", "dummies", "declaration"),
-    [
-        OverloadCase("item", "flag", "type(beta) :: flag"),
-        OverloadCase("(item)", "flag", "type(beta) :: flag"),
-        OverloadCase("items(1)", "flag", "type(beta) :: flag"),
-        OverloadCase("box%part", "flag", "type(beta) :: flag"),
-        OverloadCase("1", "flag", "real :: flag"),
-        OverloadCase("1", "flag", "integer*8 :: flag"),
-        OverloadCase("1", "flag", "real*8 :: flag"),
-        OverloadCase("1", "flag", "character(*) :: flag"),
-        OverloadCase(
-            "1", "flag,extra", "integer :: flag\nprocedure(quiet_i) :: extra"
-        ),
-        OverloadCase("1", "flag,extra", "integer :: flag\nexternal :: extra"),
-        OverloadCase("v(1)", "flag", "real :: flag"),
-        OverloadCase("1_4", "flag", "integer(8) :: flag"),
-        OverloadCase("1", "flag", "integer(kind(1_8)) :: flag"),
-        OverloadCase("1", "flag", "integer(int64) :: flag"),
-        OverloadCase("n", "flag", "integer(8) :: flag"),
-        OverloadCase("-1", "flag", "integer :: flag(3)"),
-        OverloadCase("v(1)", "flag", "integer :: flag(3)"),
-        OverloadCase("1", "flag,extra", "integer :: flag,extra"),
-    ],
+    ("overload", "external", "keyword"), CALLBACK_CALLS.select()
 )
 def test_generic_callback_excludes_known_argument_mismatch(
-    tmp_path, flag, dummies, declaration, external
+    tmp_path, overload, external, keyword
 ):
+    flag, dummies, declaration = overload
     other = dedent("""\
         subroutine apply_other(cb,{dummies})
         {imports}
@@ -983,7 +1020,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         end module
         """).format(
         work=WORK,
-        flag=flag,
+        flag=f"flag={flag}" if keyword else flag,
         selected="type(alpha)" if "beta" in declaration else "integer",
         specific=other if external else "module procedure apply_other",
         implementation="" if external else other,
@@ -1386,3 +1423,94 @@ def test_separate_module_body_inherits_callback_interface(
     )
     assert "TARGET :: v(3)" in texts["m.f90"]
     check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("attribute", [", bind(c)", ""])
+def test_equivalent_type_definitions_keep_matching_overload(
+    tmp_path, attribute
+):
+    definition = dedent("""\
+        type{attribute} :: tag
+        {sequence}
+        integer :: i
+        end type""").format(
+        attribute=attribute, sequence="" if attribute else "sequence"
+    )
+    module = dedent("""\
+        module m
+        interface apply
+        module procedure work,other
+        end interface
+        contains
+        subroutine work(x,key)
+        {definition}
+        integer,intent(in)::x(3)
+        type(tag) :: key
+        !$fort observe(x)
+        end subroutine
+        subroutine other(x,key)
+        integer,intent(in)::x(3)
+        integer :: key
+        end subroutine
+        subroutine choose(y)
+        {definition}
+        integer,intent(in)::y(3)
+        type(tag) :: tag_value
+        call apply(y,tag_value)
+        end subroutine
+        end module
+        """).format(definition=definition)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    assert "TARGET :: y(3)" in texts["m.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("label", ["''", "'different'", "trim(' ')"])
+def test_empty_c_label_excludes_unrelated_module_routine(tmp_path, label):
+    module = dedent(f"""\
+        module m
+        interface
+        subroutine alias(a) bind(c, name={label})
+        integer,intent(in)::a(3)
+        end subroutine
+        end interface
+        contains
+        subroutine work(x) bind(c,name='')
+        integer,intent(in)::x(3)
+        !$fort observe(x)
+        end subroutine
+        subroutine choose(y)
+        integer,intent(in)::y(3)
+        call alias(y)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    text = texts["m.f90"]
+    assert "TARGET :: x(3)" in text
+    assert "TARGET :: a(3)" not in text
+    assert "TARGET :: y(3)" not in text
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("returns", ["*", "*,*"])
+def test_alternate_returns_preserve_following_callback_position(
+    tmp_path, returns
+):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine run({returns},cb)
+        procedure(work_i) :: cb
+        end subroutine
+        subroutine choose()
+        call run({labels},work)
+        10 continue
+        end subroutine
+        end module
+        """).format(
+        returns=returns, labels=returns.replace("*", "*10"), work=WORK
+    )
+    check_client(tmp_path, module)

@@ -1821,15 +1821,6 @@ def read_label(header: Base) -> str | None:
     return read_binding_label(binding, get_routine_name(header))
 
 
-def read_binding_label(binding: HeaderBinding, name: str) -> str | None:
-    """Read the label given by BIND(C) on a Header or declaration."""
-    if binding.name is None:
-        return name
-
-    value = read_character_literal(binding.name)
-    return None if value is None else value.strip()
-
-
 def read_character_literal(value: Base) -> str | None:
     """Read the content of a quoted literal, preserving its blanks."""
     if kind_of(value) != "Char_Literal_Constant":
@@ -1839,6 +1830,18 @@ def read_character_literal(value: Base) -> str | None:
         return None
     quote = literal[1]
     return literal[2].replace(quote * 2, quote)
+
+
+def read_binding_label(
+    binding: HeaderBinding,
+    name: str,
+    evaluate: Callable[[Base], str | None] = read_character_literal,
+) -> str | None:
+    """Read the label given by BIND(C) on a Header or declaration."""
+    if binding.name is None:
+        return name
+    value = evaluate(binding.name)
+    return None if value is None else value.strip(" ")
 
 
 def _get_source_item(node: Base) -> Line | Comment:
