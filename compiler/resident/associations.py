@@ -119,6 +119,7 @@ from compiler.resident.names import (
     Names,
     Reach,
     Variable,
+    VisibleNames,
     list_path_parts,
     list_subscripts,
     read_path,
@@ -1046,11 +1047,34 @@ class Scopes:
         if path is None:
             return None
 
-        return self.follow_path(path, at)
-
-    def follow_path(self, path: Sequence[str], at: Base) -> _Start | None:
-        """Follow associate names to the variable and components they select."""
         return self._follow(self.find(path[0], at), path[1:])
+
+    def locate_receiver(self, path: Sequence[str], at: Base) -> Receiver | None:
+        """Find the type of the receiver where its name gets its meaning."""
+        name, *components = path
+        while isinstance(found := self.find(name, at), _Associated):
+            guard = found.find_guard_type(at)
+            if guard is not None:
+                return Receiver(
+                    f"type({guard})",
+                    self.names.look_at(found.construct),
+                    components,
+                )
+
+            selected = self.read_variable_path(found.selector, found.construct)
+            if not selected:
+                return None
+            name = selected[0]
+            components = [*selected[1:], *components]
+            at = found.construct
+
+        if found is None or found.type_spec is None:
+            return None
+        origin = self.find_declaration(name, at)
+        lookup = self.names.look_at(at)
+        if origin is not None:
+            lookup = lookup.enter_declaring(origin)
+        return Receiver(found.type_spec, lookup, components)
 
     def _follow(
         self, found: _Associated | Named | None, components: Sequence[str]
@@ -1298,6 +1322,26 @@ class _Associated(NamedTuple):
 
     construct: Base
     selector: Base
+
+    def find_guard_type(self, at: Base) -> str | None:
+        """Find the type given to this associate name by SELECT TYPE."""
+        if kind_of(self.construct) != "Select_Type_Construct":
+            return None
+        guard = None
+        for child in list_children(self.construct):
+            if _stands_in(at, child):
+                break
+            if kind_of(child) == "Type_Guard_Stmt":
+                guard = find_part(child, "Type_Name")
+        return None if guard is None else str(guard).lower()
+
+
+class Receiver(NamedTuple):
+    """The type spec at the start of a path, its scope and remaining parts."""
+
+    type_spec: str
+    lookup: VisibleNames
+    components: Sequence[str]
 
 
 class _Start(NamedTuple):

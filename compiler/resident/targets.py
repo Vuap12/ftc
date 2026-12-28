@@ -35,8 +35,6 @@ from compiler.frontend.syntax import (
     list_operands,
     list_reference_parts,
     read_base_name,
-    read_generic_binding,
-    read_specific_binding,
     walk_ancestors,
 )
 from compiler.resident.associations import Change, Scopes
@@ -45,6 +43,7 @@ from compiler.resident.callees import (
     Call,
     Callee,
     MatchedCall,
+    MissingBody,
     find_declared_interface,
     find_passed_dummy,
     has_type_mismatch,
@@ -57,6 +56,7 @@ from compiler.resident.callees import (
     read_derived_type_name,
     read_receiver_type_name,
     read_source_label,
+    read_type_bindings,
     takes_arguments,
 )
 from compiler.resident.change_summaries import (
@@ -117,6 +117,13 @@ def _registers_array(call: Call, node: Base, scopes: Scopes) -> bool:
 
     receiver = read_receiver_type_name(call.receiver, node, scopes)
     return receiver in {None, "resident_domain"} or not call.callees.routines
+
+
+class _Parent(NamedTuple):
+    """The component name in EXTENDS and the type it names."""
+
+    component: str
+    key: _Name
 
 
 class _Binding(NamedTuple):
@@ -183,7 +190,7 @@ class _Targets:
         self.edges: dict[_Name, set[_Name]] = defaultdict(set)
         self.matches: deque[_Match] = deque()
         self.interfaces: dict[_Name, Base] = {}
-        self.parents: dict[_Name, _Name] = {}
+        self.parents: dict[_Name, _Parent] = {}
         self.components: dict[_Name, dict[str, _Name]] = defaultdict(dict)
         self.constructors: dict[_Name, list[str]] = {}
         self.bindings: dict[_Name, dict[str, _Interface]] = defaultdict(dict)
@@ -292,18 +299,42 @@ class _Targets:
                         None if name in local else name
                     )
 
+    def index_routines(self) -> None:
+        """Expose alternate ENTRY signatures to direct and generic calls."""
+        owners: dict[str, Scopes] = {}
+        dummies: dict[str, tuple[str, ...]] = {}
+        for scopes in self.model.scopes.values():
+            routine = scopes.routine
+            self.index_routine(routine)
+            for entry in list_entries(routine.node):
+                names = get_entry_names(entry)
+                self.entries[id(entry)] = _Signature(
+                    names.name, names.dummy_arguments, routine.node
+                )
+                if routine.hosts:
+                    self.interfaces[_Name(id(routine.hosts[0]), names.name)] = (
+                        entry
+                    )
+                    host, _ = routine.qualified.rsplit("::", 1)
+                    qualified = f"{host}::{names.name}"
+                    owners[qualified] = scopes
+                    dummies[qualified] = tuple(names.dummy_arguments)
+                else:
+                    other = self.external_interfaces.setdefault(
+                        names.name, entry
+                    )
+                    self.match(other, entry)
+        if owners:
+            routines = self.model.routines
+            self.model = self.model._replace(
+                scopes={**self.model.scopes, **owners},
+                routines=routines._replace(
+                    dummy_names={**routines.dummy_names, **dummies}
+                ),
+            )
+
     def index_routine(self, routine: Routine) -> None:
         """Link separate implementations to their declared interfaces."""
-        for entry in list_entries(routine.node):
-            names = get_entry_names(entry)
-            self.entries[id(entry)] = _Signature(
-                names.name, names.dummy_arguments, routine.node
-            )
-            if routine.hosts:
-                self.interfaces[_Name(id(routine.hosts[0]), names.name)] = entry
-            else:
-                other = self.external_interfaces.setdefault(names.name, entry)
-                self.match(other, entry)
         if routine.hosts:
             header = read_header(routine.node)
             name = get_routine_name(header)
@@ -427,7 +458,7 @@ class _Targets:
         if derived.parent:
             parent = self.resolve(lookup, derived.parent, type_name=True)
             if parent:
-                self.parents[key] = parent
+                self.parents[key] = _Parent(derived.parent, parent)
                 self.components[key][derived.parent] = parent
         for component, declaration in derived.components.items():
             typename = read_derived_type_name(declaration.dtype)
@@ -435,42 +466,36 @@ class _Targets:
                 selected = self.resolve(lookup, typename, type_name=True)
                 if selected:
                     self.components[key][component] = selected
-        fields = self.constructors[key] = []
-        for node in walk(derived.definition):
-            if kind_of(node) in {
-                "Data_Component_Def_Stmt",
-                "Proc_Component_Def_Stmt",
-            }:
-                fields.extend(list_declared_names(node))
-            if kind_of(node) == "Proc_Component_Def_Stmt":
-                declared = self.read_declared_interface(node, lookup)
-                if declared is None:
-                    continue
-                interface = declared.body
-                passed = None
-                if interface is not None:
-                    passed = find_passed_dummy(
-                        [normalize(attr) for attr in list_attributes(node)],
-                        self.read_signature(interface).dummies,
-                    )
-                for component in list_declared_names(node):
-                    self.bindings[key][component] = _Interface(
-                        interface, passed
-                    )
-                self.read_initial_targets(lookup, node, interface)
-            elif kind_of(node) == "Generic_Binding":
-                generic = read_generic_binding(node)
-                self.generics[key].setdefault(generic.spec.lower(), []).extend(
-                    generic.bindings
+        members = self.model.routines.type_bindings.get(id(derived.definition))
+        if members is None:
+            # An interface body can declare its own derived types.
+            members = read_type_bindings(derived.definition)
+        self.constructors[key] = members.components
+        for node in members.pointers:
+            declared = self.read_declared_interface(node, lookup)
+            if declared is None:
+                continue
+            interface = declared.body
+            passed = None
+            if interface is not None:
+                passed = find_passed_dummy(
+                    [normalize(attr) for attr in list_attributes(node)],
+                    self.read_signature(interface).dummies,
                 )
-            elif kind_of(node) == "Specific_Binding":
-                binding = read_specific_binding(node)
-                body = self.find_explicit_body(lookup, binding.routine)
-                if body is not None:
-                    passed = find_passed_dummy(
-                        binding.attributes, self.read_signature(body).dummies
-                    )
-                    self.bindings[key][binding.name] = _Interface(body, passed)
+            for component in list_declared_names(node):
+                self.bindings[key][component] = _Interface(interface, passed)
+            self.read_initial_targets(lookup, node, interface)
+        for generic in members.generics:
+            self.generics[key].setdefault(generic.spec.lower(), []).extend(
+                generic.bindings
+            )
+        for binding in members.specifics:
+            body = self.find_explicit_body(lookup, binding.routine)
+            if body is not None:
+                passed = find_passed_dummy(
+                    binding.attributes, self.read_signature(body).dummies
+                )
+                self.bindings[key][binding.name] = _Interface(body, passed)
 
     def match_overrides(self) -> None:
         """Match a binding to the nearest ancestor that declares it."""
@@ -483,7 +508,10 @@ class _Targets:
 
         for key, bindings in self.bindings.items():
             for name, method in bindings.items():
-                ancestor = self.find_binding(self.parents.get(key), name)
+                parent = self.parents.get(key)
+                ancestor = self.find_binding(
+                    parent.key if parent else None, name
+                )
                 if (
                     ancestor
                     and ancestor.body is not None
@@ -497,7 +525,8 @@ class _Targets:
         while key and key not in seen:
             seen.add(key)
             yield key
-            key = self.parents.get(key)
+            parent = self.parents.get(key)
+            key = parent.key if parent else None
 
     def find_binding(self, key: _Name | None, name: str) -> _Interface | None:
         for owner in self.iter_type_chain(key):
@@ -527,20 +556,15 @@ class _Targets:
         self, scopes: Scopes, parts: Sequence[Base], node: Base
     ) -> _Name | None:
         """Follow the receiver of a binding through nested components."""
-        start = scopes.follow_path(
+        start = scopes.locate_receiver(
             [read_base_name(part) for part in parts], node
         )
-        if start is None or start.named is None:
+        if start is None:
             return None
-        name = read_derived_type_name(start.named.type_spec)
+        name = read_derived_type_name(start.type_spec)
         if name is None:
             return None
-
-        lookup = scopes.names.look_at(node)
-        located = start.named.located
-        if located and located.module and located.module in self.model.units:
-            lookup = lookup.enter(self.model.units[located.module])
-        key = self.resolve(lookup, name, type_name=True)
+        key = self.resolve(start.lookup, name, type_name=True)
         for part in start.components:
             for owner in self.iter_type_chain(key):
                 if selected := self.components.get(owner, {}).get(part):
@@ -704,15 +728,15 @@ class _Targets:
         for owner in self.iter_type_chain(key):
             fields = [*self.constructors.get(owner, ()), *fields]
             ancestor = self.parents.get(owner)
-            if ancestor and supplied and ancestor != supplied:
+            if ancestor and supplied and ancestor.key != supplied:
                 continue
-            names = [ancestor.name, *fields] if ancestor else fields
+            names = [ancestor.component, *fields] if ancestor else fields
             pairs = list(pair_actuals(names, actuals))
             if all(pair.dummy is not None for pair in pairs):
                 for value, name in pairs:
                     if name and (method := self.find_binding(key, name)):
                         self.associate(lookup, method.body, value, node, scopes)
-            if ancestor and ancestor == supplied:
+            if ancestor and ancestor.key == supplied:
                 break
 
     def read_assignment(self, scopes: Scopes, node: Base) -> None:
@@ -810,7 +834,11 @@ class _Targets:
         if arguments is None or (
             overloaded
             and has_type_mismatch(
-                arguments, node, scopes, self.scopes[id(signature.scope)]
+                arguments,
+                node,
+                scopes,
+                self.scopes[id(signature.scope)],
+                signature.dummies,
             )
         ):
             return False
@@ -864,6 +892,7 @@ class _Targets:
                     node,
                     scopes,
                     candidate.names,
+                    self.model.routines.dummy_names[match.callee.routine],
                 )
             ]
             # One specific routine of a generic interface can accept the
@@ -941,26 +970,19 @@ class _Targets:
         # A generic name can still select a visible callback interface
         # when its specific implementation is outside the sources.
         matched_missing_body = False
-        for missing in call.callees.missing:
-            if self.forward_interface(
+        for candidate in (*call.callees.missing, *call.callees.outside):
+            if candidate.interface is None:
+                continue
+            accepted = self.forward_interface(
                 scopes,
                 node,
                 call,
-                missing.interface,
-                missing.passed,
+                candidate.interface,
+                candidate.passed,
                 overloaded=overloaded,
-            ):
+            )
+            if accepted and isinstance(candidate, MissingBody):
                 matched_missing_body = True
-        for outside in call.callees.outside:
-            if outside.interface is not None:
-                self.forward_interface(
-                    scopes,
-                    node,
-                    call,
-                    outside.interface,
-                    outside.passed,
-                    overloaded=overloaded,
-                )
 
         if (
             matched_missing_body
@@ -1073,8 +1095,7 @@ def find_required_targets(
     for lookup in model.lookups:
         targets.index_scope(lookup)
 
-    for scopes in model.scopes.values():
-        targets.index_routine(scopes.routine)
+    targets.index_routines()
     targets.read_declarations()
     targets.match_overrides()
     targets.read_initial_constructors()

@@ -696,6 +696,7 @@ class FactoryCase(NamedTuple):
     [
         FactoryCase("p => factory()", generic=False),
         FactoryCase("call apply(factory())", generic=False),
+        # GNU Fortran 15 crashes on call apply(factory()) for a generic.
         FactoryCase("p => factory()", generic=True),
     ],
 )
@@ -758,6 +759,7 @@ def test_bound_external_requires_explicit_interface_at_assignment(tmp_path):
         "run=work",
         "parent(1,2),work",
         "base,work",
+        "parent=base, run=work",
         "bases(1),work",
         "make_base(),work",
     ],
@@ -766,11 +768,14 @@ def test_constructor_accepts_parent_or_individual_components(
     tmp_path, arguments
 ):
     module = dedent("""\
-        module client
-        use api
-        type :: parent
+        module roots
+        type :: root
         integer :: i=1,j=2
         end type
+        end module
+        module client
+        use api
+        use roots, only: parent => root
         type, extends(parent) :: child
         procedure(work_i), nopass, pointer :: run
         end type
@@ -1260,3 +1265,65 @@ def test_openmp_lines_forward_bindings_and_match_interfaces(
     assert f"{declaration}INTEGER, INTENT(IN), TARGET :: y(3)" in texts["m.f90"]
     assert f"{conditional}p => work" in texts["m.f90"]
     check_syntax(tmp_path, texts, flags=["-fopenmp"])
+
+
+@pytest.mark.parametrize("selector", ["obj", "obj => input"])
+@pytest.mark.parametrize("guard", ["type is", "class is"])
+def test_guarded_receiver_matches_pointer_component(tmp_path, selector, guard):
+    module = dedent("""\
+        module client
+        use api
+        type :: callbacks
+        procedure(work_i), pointer, nopass :: run
+        end type
+        contains
+        {work}
+        subroutine choose({argument})
+        class(*) :: {argument}
+        select type({selector})
+        type is(integer)
+        continue
+        {guard}(callbacks)
+        obj%run => work
+        end select
+        end subroutine
+        end module
+        """).format(
+        work=WORK,
+        argument="obj" if selector == "obj" else "input",
+        selector=selector,
+        guard=guard,
+    )
+    check_client(tmp_path, module)
+
+
+def test_receiver_keeps_its_declared_type_across_shadowing(tmp_path):
+    module = dedent("""\
+        module client
+        use api
+        type :: callbacks
+        procedure(work_i), pointer, nopass :: run
+        end type
+        contains
+        {work}
+        subroutine choose(obj)
+        type(callbacks) :: obj
+        block
+        type :: callbacks
+        integer :: i
+        end type
+        obj%run => work
+        end block
+        end subroutine
+        end module
+        """).format(work=WORK)
+    check_client(tmp_path, module)
+
+
+def test_generic_interface_selects_alternate_entry_by_argument_type(tmp_path):
+    source = RESIDENT / "target_generic_entry.f90"
+    _, texts = prepare_sources(tmp_path, [source], ("m::work",))
+    text = texts[source.name]
+    assert "TARGET :: t(3)" not in text
+    assert "TARGET :: s(3)" in text
+    check_syntax(tmp_path, texts)

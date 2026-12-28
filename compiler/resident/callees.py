@@ -37,7 +37,9 @@ from compiler.frontend.resolver import (
 )
 from compiler.frontend.syntax import (
     INTRINSIC_FUNCTIONS,
+    GenericBinding,
     HeaderBinding,
+    SpecificBinding,
     declares_routine_pointers,
     find_entity_length,
     find_header,
@@ -697,6 +699,38 @@ def join_callees(found: Iterable[Callees]) -> Callees:
     )
 
 
+class TypeBindings(NamedTuple):
+    """Bindings and the ordered component list of one derived type."""
+
+    components: list[str]
+    pointers: list[Base]
+    specifics: list[SpecificBinding]
+    generics: list[GenericBinding]
+    finalizes: bool
+
+
+def read_type_bindings(definition: Base) -> TypeBindings:
+    """Read each member in source order before resolving any names."""
+    components = []
+    pointers = []
+    specifics = []
+    generics = []
+    finalizes = False
+    for node in walk(definition):
+        kind = kind_of(node)
+        if kind in {"Data_Component_Def_Stmt", "Proc_Component_Def_Stmt"}:
+            components.extend(list_declared_names(node))
+            if kind == "Proc_Component_Def_Stmt":
+                pointers.append(node)
+        elif kind == "Specific_Binding":
+            specifics.append(read_specific_binding(node))
+        elif kind == "Generic_Binding":
+            generics.append(read_generic_binding(node))
+        elif kind == "Final_Binding":
+            finalizes = True
+    return TypeBindings(components, pointers, specifics, generics, finalizes)
+
+
 class SourceRoutines(NamedTuple):
     """
     What a call needs to know of the routines of the sources, each by its
@@ -737,6 +771,9 @@ class SourceRoutines(NamedTuple):
     # makes it, ``procedure(f), pointer :: pp => f``.
     # **Outside code** that is handed the pointer may call them.
     pointer_targets: frozenset[str] = frozenset()
+
+    # By definition identity, before combining bindings across scopes.
+    type_bindings: Mapping[int, TypeBindings] = {}
 
     # Candidates by binding name, before checking a call's keywords.
     bindings: Mapping[str, Callees] = {}
@@ -879,6 +916,7 @@ def _read_derived_types(
 
     ``unlimited`` tells whether a source declares ``class(*)``.
     """
+    type_bindings: dict[int, TypeBindings] = {}
     bound: dict[str, list[Callees]] = {}
     generic: dict[str, set[str]] = {}
     operators: dict[str, list[Callees]] = {}
@@ -899,35 +937,29 @@ def _read_derived_types(
                 header = require_part(item, "Derived_Type_Stmt")
                 (name,) = list_declared_names(header)
                 parents[name] = get_extended_type(header)
-                for binding in walk(item):
-                    if kind_of(binding) == "Final_Binding":
-                        finalizes = True
-                    elif kind_of(binding) == "Specific_Binding":
-                        specific = read_specific_binding(binding)
-                        if "deferred" in specific.attributes:
-                            continue
-
-                        found = _bind(
-                            _resolve_name(
-                                specific.routine, lookup, known, specific=True
-                            ),
-                            specific.attributes,
-                            known,
-                        )
-                        bound.setdefault(specific.name, []).append(found)
-                        overrides.setdefault(name, set()).update(
-                            callee.routine for callee in found.routines
-                        )
-                    elif kind_of(binding) == "Generic_Binding":
-                        listed = read_generic_binding(binding)
-                        for spec in read_generic_specs(listed.spec) or {
-                            listed.spec.lower()
-                        }:
-                            generic.setdefault(spec, set()).update(
-                                listed.bindings
-                            )
-                    elif kind_of(binding) == "Proc_Component_Def_Stmt":
-                        pointer_components.update(list_declared_names(binding))
+                members = type_bindings[id(item)] = read_type_bindings(item)
+                finalizes |= members.finalizes
+                for specific in members.specifics:
+                    if "deferred" in specific.attributes:
+                        continue
+                    found = _bind(
+                        _resolve_name(
+                            specific.routine, lookup, known, specific=True
+                        ),
+                        specific.attributes,
+                        known,
+                    )
+                    bound.setdefault(specific.name, []).append(found)
+                    overrides.setdefault(name, set()).update(
+                        callee.routine for callee in found.routines
+                    )
+                for listed in members.generics:
+                    for spec in read_generic_specs(listed.spec) or {
+                        listed.spec.lower()
+                    }:
+                        generic.setdefault(spec, set()).update(listed.bindings)
+                for binding in members.pointers:
+                    pointer_components.update(list_declared_names(binding))
             elif kind == "Proc_Decl":
                 target = get_initial_target(item)
                 if kind_of(target) == "Name":
@@ -968,6 +1000,7 @@ def _read_derived_types(
             )
     return known._replace(
         pointer_targets=frozenset(pointer_targets),
+        type_bindings=type_bindings,
         bindings=bindings,
         pointer_components=frozenset(pointer_components),
         closed_types=frozenset(
@@ -2169,6 +2202,7 @@ def has_type_mismatch(
     at: Base,
     scopes: Scopes,
     callee: VisibleNames,
+    dummies: Sequence[str],
 ) -> bool:
     """
     Rule out an overload even when some argument types are unknown.
@@ -2178,7 +2212,7 @@ def has_type_mismatch(
     """
     body = callee.list_scopes()[0]
     declared = callee.modules.read_scope(body).variables
-    missing = set(list_dummy_names(body)) - arguments.keys()
+    missing = set(dummies) - arguments.keys()
     if missing and missing.difference(_list_optional_names(body)):
         return True
 
