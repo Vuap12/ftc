@@ -545,8 +545,8 @@ def test_type_bound_call_excludes_unrelated_binding_with_same_name(tmp_path):
         tmp_path, [RESIDENT / "target_unrelated_types.f90"], ("m::work",)
     )
     text = texts["target_unrelated_types.f90"]
-    assert "TARGET :: first(3)" in text
-    assert "INTENT(IN) :: second(3)" in text
+    assert text.count("TARGET :: first(3)") == 2
+    assert text.count("INTENT(IN) :: second(3)") == 2
     check_syntax(tmp_path, texts)
 
 
@@ -730,7 +730,15 @@ def test_bound_external_requires_explicit_interface_at_assignment(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "arguments", ["1,2,work", "run=work", "parent(1,2),work", "base,work"]
+    "arguments",
+    [
+        "1,2,work",
+        "run=work",
+        "parent(1,2),work",
+        "base,work",
+        "bases(1),work",
+        "make_base(),work",
+    ],
 )
 def test_constructor_accepts_parent_or_individual_components(
     tmp_path, arguments
@@ -747,10 +755,14 @@ def test_constructor_accepts_parent_or_individual_components(
         contains
         {work}
         subroutine choose()
-        type(parent) :: base
+        type(parent) :: base, bases(2)
         type(child) :: obj
         obj = child({arguments})
         end subroutine
+        function make_base()
+        type(parent) :: make_base
+        make_base = parent(1,2)
+        end function
         end module
         """).format(work=WORK, arguments=arguments)
     check_client(tmp_path, module)
@@ -806,4 +818,78 @@ def test_unknown_callback_can_bind_explicit_target(tmp_path):
     _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
     assert "TARGET :: y(3)" in texts["m.f90"]
     assert "TARGET :: z" not in texts["m.f90"]
+    check_syntax(tmp_path, texts)
+
+
+def test_generic_call_matches_callback_of_unseen_specific(tmp_path):
+    module = dedent("""\
+        module client
+        use api
+        interface execute
+        subroutine run_external(cb)
+        import work_i
+        procedure(work_i) :: cb
+        end subroutine
+        end interface
+        contains
+        {work}
+        subroutine choose()
+        call execute(work)
+        end subroutine
+        end module
+        """).format(work=WORK)
+    check_client(tmp_path, module)
+
+
+def test_unseen_external_interfaces_agree_across_scopes(tmp_path):
+    module = dedent("""\
+        module client
+        use api
+        contains
+        {work}
+        subroutine choose()
+        interface
+        subroutine ext(y)
+        integer, intent(in) :: y(3)
+        end subroutine
+        end interface
+        procedure(work_i), pointer :: p
+        p => work
+        p => ext
+        end subroutine
+        subroutine other()
+        interface
+        subroutine ext(z)
+        integer, intent(in) :: z(3)
+        end subroutine
+        end interface
+        end subroutine
+        end module
+        """).format(work=WORK)
+    client = check_client(tmp_path, module)
+    assert "TARGET :: y(3)" in client
+    assert "TARGET :: z(3)" in client
+
+
+def test_registration_in_alternate_entry_targets_its_own_dummy(tmp_path):
+    module = dedent("""\
+        module m
+        contains
+        subroutine work(x)
+        integer, intent(in) :: x(3), y(3)
+        return
+        entry work_alt(y)
+        !$fort observe(y)
+        end subroutine
+        subroutine choose(z)
+        integer, intent(in) :: z(3)
+        call work_alt(z)
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    text = texts["m.f90"]
+    assert "TARGET :: y(3)" in text
+    assert "TARGET :: z(3)" in text
+    assert "TARGET :: x" not in text
     check_syntax(tmp_path, texts)

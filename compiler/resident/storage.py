@@ -752,7 +752,7 @@ def _find_implicit_types(scope: Base) -> dict[str, str]:
     return types
 
 
-def _collect_dummy_names(scope: Base) -> set[str]:
+def collect_dummy_names(scope: Base) -> set[str]:
     """
     Collect the lower-case names of a scope's dummy arguments, with those of
     its ENTRY statements.
@@ -854,7 +854,7 @@ def _collect_bindable_names(
     if owner is None:
         return set()
 
-    dummies = _collect_dummy_names(scope)
+    dummies = collect_dummy_names(scope)
     is_external = kind_of(get_parent(scope)) == "Program"
 
     def needs_target(name: str, variable: _Variable) -> bool:
@@ -896,7 +896,7 @@ def _collect_bindable_names(
 
 def collect_explicit_targets(scope: Base) -> set[str]:
     """Collect dummy arrays declared TARGET, including separate statements."""
-    dummies = _collect_dummy_names(scope)
+    dummies = collect_dummy_names(scope)
     return {
         name
         for name, variable in _read_variables(scope, dummies).items()
@@ -906,7 +906,7 @@ def collect_explicit_targets(scope: Base) -> set[str]:
 
 def collect_dummy_targets(scope: Base) -> set[str]:
     """Collect dummy arrays eligible for a new TARGET in a project."""
-    dummies = _collect_dummy_names(scope)
+    dummies = collect_dummy_names(scope)
     return dummies & _collect_bindable_names(scope, own=False, required=dummies)
 
 

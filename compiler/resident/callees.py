@@ -614,7 +614,14 @@ class MissingBody(NamedTuple):
     """A visible interface whose implementation the sources do not show."""
 
     reason: str
-    dummies: Sequence[str]
+    interface: Base
+    passed: str | None = None
+
+    def list_written_dummies(self) -> list[str]:
+        """List arguments the caller can supply by name or position."""
+        return list_explicit_dummies(
+            list_dummy_names(self.interface), self.passed
+        )
 
 
 class Callees(NamedTuple):
@@ -1078,8 +1085,8 @@ def _bind(
         ),
         missing=tuple(
             body._replace(
-                dummies=list_explicit_dummies(
-                    body.dummies, find_passed_dummy(attributes, body.dummies)
+                passed=find_passed_dummy(
+                    attributes, list_dummy_names(body.interface)
                 )
             )
             for body in callees.missing
@@ -2063,7 +2070,7 @@ def _read_bound_call(
             missing=tuple(
                 body
                 for body in found.missing
-                if _accepts_keywords(actuals, body.dummies)
+                if _accepts_keywords(actuals, body.list_written_dummies())
             ),
             outside=tuple(
                 code
@@ -2243,7 +2250,7 @@ def _is_listed_outside(name: str, routines: SourceRoutines) -> bool:
     return any(fnmatchcase(name, pattern) for pattern in routines.outside_code)
 
 
-def external_name(name: str) -> str:
+def qualify_external(name: str) -> str:
     """Qualify the name of an external routine."""
     return f"$external::{name}"
 
@@ -2253,7 +2260,7 @@ def _resolve_external(name: str, routines: SourceRoutines) -> Callees | None:
     Resolve the name of an external routine of the sources; None where no
     source defines one.
     """
-    external = external_name(name)
+    external = qualify_external(name)
     if external in routines.dummy_names:
         return Callees((Callee(external, unknown_interface=True),))
     return None
@@ -2495,7 +2502,7 @@ def _find_interface_named(node: Base, name: str) -> Base | None:
 
 def _note_missing_body(body: Base, reason: str) -> Callees:
     """Keep the interface for calls that can rule out this routine."""
-    return Callees(missing=(MissingBody(reason, list_dummy_names(body)),))
+    return Callees(missing=(MissingBody(reason, body),))
 
 
 def _resolve_interface(

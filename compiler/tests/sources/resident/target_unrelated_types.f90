@@ -1,11 +1,13 @@
 module m
 type :: active
 contains
-procedure, nopass :: run => work
+procedure, nopass :: one => work
+generic :: run => one
 end type
 type :: passive
 contains
-procedure, nopass :: run => quiet
+procedure, nopass :: two => quiet
+generic :: run => two
 end type
 contains
 subroutine work(x)
@@ -21,5 +23,12 @@ type(active) :: p
 type(passive) :: q
 call p%run(first)
 call q%run(second)
+end subroutine
+subroutine direct(first, second)
+integer, intent(in) :: first(3), second(3)
+type(active) :: p
+type(passive) :: q
+call p%one(first)
+call q%two(second)
 end subroutine
 end module

@@ -10,7 +10,6 @@ from compiler.frontend.arguments import pair_actuals
 from compiler.frontend.syntax import (
     HeaderBinding,
     declares_routine_pointers,
-    find_header,
     find_part,
     find_statement_of,
     get_actual_value,
@@ -34,6 +33,7 @@ from compiler.frontend.syntax import (
     list_reference_parts,
     read_base_name,
     read_binding_label,
+    read_generic_binding,
     read_specific_binding,
     walk_ancestors,
 )
@@ -42,13 +42,13 @@ from compiler.resident.callees import (
     INTRINSIC,
     Call,
     Callee,
-    external_name,
     find_declared_interface,
     find_passed_dummy,
     list_calls,
     list_hidden_calls,
     match_arguments,
     match_calls,
+    qualify_external,
     read_derived_type_name,
     read_receiver_type_name,
     takes_arguments,
@@ -73,6 +73,7 @@ from compiler.resident.routines import (
     read_header,
 )
 from compiler.resident.storage import (
+    collect_dummy_names,
     collect_dummy_targets,
     collect_explicit_targets,
 )
@@ -92,24 +93,6 @@ class _Name(NamedTuple):
 
     scope: int
     name: str
-
-
-def _find_dummy(scopes: Scopes, value: Base, at: Base) -> _Name | None:
-    """Follow a section or an associate name to its dummy argument."""
-    if kind_of(value) not in {"Name", "Part_Ref", "Data_Ref"}:
-        return None
-    reference = scopes.find_reference(read_base_name(value), at)
-    if not isinstance(reference, Change):
-        return None
-
-    found = scopes.find_declaration(reference.name, reference.at)
-    if found is None or found.node is None:
-        return None
-    if find_header(found.node) is not None and found.name in list_dummy_names(
-        found.node
-    ):
-        return _Name(id(found.node), found.name)
-    return None
 
 
 def _registers_array(call: Call, node: Base, scopes: Scopes) -> bool:
@@ -172,7 +155,10 @@ class _Targets:
     def __init__(self, model: CallModel):
         self.model = model
         self.required: dict[_Name, _Binding] = {}
-        self.implicit_interfaces: dict[_Name, Base | None] = {}
+        self.dummies: dict[int, set[str]] = {}
+        self.external_interfaces: dict[str, Base] = {}
+        self.implicit_interfaces: dict[_Name, str | None] = {}
+        self.generics: dict[_Name, dict[str, list[str]]] = defaultdict(dict)
         self.unavailable_interfaces: set[_Name] = set()
         self.conflicts: dict[_Name, _Conflict] = {}
         self.edges: dict[_Name, set[_Name]] = defaultdict(set)
@@ -237,7 +223,7 @@ class _Targets:
                 )
             )
 
-        dummies = list_dummy_names(scope) if find_header(scope) else ()
+        dummies = self.dummies[id(scope)] = collect_dummy_names(scope)
         for body, header in list_interface_bodies(scope, abstract=False):
             name = get_routine_name(header)
             if name in dummies or is_separate_module_procedure(header):
@@ -259,15 +245,12 @@ class _Targets:
                 )
             ):
                 for name in list_declared_names(statement):
-                    implementation = None
-                    if name not in dummies and not declares_routine_pointers(
-                        statement
-                    ):
-                        external = self.model.scopes.get(external_name(name))
-                        if external:
-                            implementation = external.routine.node
+                    external = (
+                        name not in dummies
+                        and not declares_routine_pointers(statement)
+                    )
                     self.implicit_interfaces[_Name(id(scope), name)] = (
-                        implementation
+                        name if external else None
                     )
 
     def index_routine(self, routine: Routine) -> None:
@@ -296,7 +279,13 @@ class _Targets:
     ) -> None:
         """Match definitions by external name or C label."""
         if binding is None:
-            implementations = (external_name(name),)
+            # Even without a definition, declarations of the same external
+            # routine must agree across scopes.
+            other = self.external_interfaces.setdefault(name, body)
+            if other is not body:
+                self.match(other, body)
+                return
+            implementations = (qualify_external(name),)
         else:
             label = read_binding_label(binding, name)
             implementations = self.model.routines.labels.get(label or "", ())
@@ -337,7 +326,7 @@ class _Targets:
                     )
                 if interface is None:
                     continue
-                dummies = list_dummy_names(scope) if find_header(scope) else ()
+                dummies = self.dummies[id(scope)]
                 for name in list_declared_names(statement):
                     self.interfaces[_Name(id(scope), name)] = interface
                     if not pointer and name not in dummies:
@@ -402,6 +391,11 @@ class _Targets:
                         interface, passed
                     )
                 self.read_initial_targets(lookup, node, interface)
+            elif kind_of(node) == "Generic_Binding":
+                generic = read_generic_binding(node)
+                self.generics[key].setdefault(generic.spec.lower(), []).extend(
+                    generic.bindings
+                )
             elif kind_of(node) == "Specific_Binding":
                 binding = read_specific_binding(node)
                 body = self.find_interface(lookup, binding.routine)
@@ -532,13 +526,22 @@ class _Targets:
             key = self.resolve(lookup, str(reference).lower())
             interface = self.lookup_interface(key)
             if interface and interface.body is None and key is not None:
-                implementation = self.implicit_interfaces.get(key)
-                if implementation is not None:
-                    self.forbid(
-                        implementation,
-                        node,
-                        f"{node} requires an explicit interface for {reference}",
+                external = self.implicit_interfaces.get(key)
+                if external is not None:
+                    implementation = self.model.scopes.get(
+                        qualify_external(external)
                     )
+                    body = (
+                        implementation.routine.node
+                        if implementation
+                        else self.external_interfaces.get(external)
+                    )
+                    if body is not None:
+                        self.forbid(
+                            body,
+                            node,
+                            f"{node} requires an explicit interface for {reference}",
+                        )
         if called:
             if interface is None or interface.body is None:
                 return None
@@ -552,31 +555,35 @@ class _Targets:
         )
         if key is None or key not in self.constructors:
             return
-        # An extension constructor can take the whole parent as its
-        # first argument, or take the inherited components individually.
+        # An extension can take a whole parent, including a function
+        # result of that type, or the parent's individual components.
+        # Keep each possible argument list when the first type is unknown.
         first = get_actual_value(call.actuals[0])
-        if kind_of(first) in {"Part_Ref", "Structure_Constructor"}:
+        parent = read_receiver_type_name(first, node, scopes)
+        if not parent and kind_of(first) in {
+            "Part_Ref",
+            "Structure_Constructor",
+        }:
             parent = str(get_designator(first)).lower()
-        else:
-            parent = read_receiver_type_name(first, node, scopes)
         supplied = (
             self.resolve(lookup, parent, type_name=True) if parent else None
         )
-        chain = []
+        if supplied is not None and supplied not in self.constructors:
+            supplied = None
+        fields: list[str] = []
         for owner in self.iter_type_chain(key):
-            if owner == supplied and owner != key:
+            fields = [*self.constructors.get(owner, ()), *fields]
+            ancestor = self.parents.get(owner)
+            if ancestor and supplied and ancestor != supplied:
+                continue
+            names = [ancestor.name, *fields] if ancestor else fields
+            pairs = list(pair_actuals(names, call.actuals))
+            if all(pair.dummy is not None for pair in pairs):
+                for value, name in pairs:
+                    if name and (method := self.find_binding(key, name)):
+                        self.associate(lookup, method.body, value, node, scopes)
+            if ancestor and ancestor == supplied:
                 break
-            chain.append(owner)
-        fields = [
-            field
-            for owner in reversed(chain)
-            for field in self.constructors.get(owner, ())
-        ]
-        if supplied and self.parents.get(chain[-1]) == supplied:
-            fields.insert(0, supplied.name)
-        for value, name in pair_actuals(fields, call.actuals):
-            if name and (method := self.find_binding(key, name)):
-                self.associate(lookup, method.body, value, node, scopes)
 
     def read_assignment(self, scopes: Scopes, node: Base) -> None:
         lookup = scopes.names.look_at(node)
@@ -616,6 +623,21 @@ class _Targets:
         else:
             self.match(pointer, target.body)
 
+    def find_dummy(self, scopes: Scopes, value: Base, at: Base) -> _Name | None:
+        """Follow a section or an associate name to its dummy argument."""
+        if kind_of(value) not in {"Name", "Part_Ref", "Data_Ref"}:
+            return None
+        reference = scopes.find_reference(read_base_name(value), at)
+        if not isinstance(reference, Change):
+            return None
+
+        found = scopes.find_declaration(reference.name, reference.at)
+        if found is None or found.node is None:
+            return None
+        if found.name in self.dummies.get(id(found.node), ()):
+            return _Name(id(found.node), found.name)
+        return None
+
     def forward(
         self,
         scopes: Scopes,
@@ -630,11 +652,11 @@ class _Targets:
                 self.associate(
                     scopes.names.look_at(node), interface, value, node, scopes
                 )
-            elif actual := _find_dummy(scopes, value, node):
+            elif actual := self.find_dummy(scopes, value, node):
                 self.edges[dummy].add(actual)
 
     def require(self, scopes: Scopes, value: Base, node: Base) -> None:
-        dummy = _find_dummy(scopes, get_actual_value(value), node)
+        dummy = self.find_dummy(scopes, get_actual_value(value), node)
         if dummy:
             self.required[dummy] = _Binding(
                 f"{scopes.routine.qualified}({dummy.name})",
@@ -657,6 +679,28 @@ class _Targets:
             for name in collect_explicit_targets(body) & arguments.keys():
                 self.require(scopes, arguments[name], node)
 
+    def match_generic(self, key: _Name | None, name: str, call: Call) -> Call:
+        """Keep specifics from this type and the ancestors it extends."""
+        specifics = [
+            self.find_binding(key, specific)
+            for owner in self.iter_type_chain(key)
+            for specific in self.generics.get(owner, {}).get(name, ())
+        ]
+        if not specifics or any(
+            not item or item.body is None for item in specifics
+        ):
+            return call
+        bodies = {id(item.body) for item in specifics if item}
+        routines = tuple(
+            target
+            for target in call.callees.routines
+            if (scopes := self.model.scopes.get(target.routine))
+            and id(scopes.routine.node) in bodies
+        )
+        if not routines:
+            return call
+        return call._replace(callees=call.callees._replace(routines=routines))
+
     def read_call(self, scopes: Scopes, node: Base, call: Call) -> None:
         if not call.actuals:
             return
@@ -674,6 +718,7 @@ class _Targets:
                     scopes, node, call, binding.body, binding.passed
                 )
                 return
+            call = self.match_generic(key, method, call)
         elif not call.callees.routines and kind_of(node) in {
             "Part_Ref",
             "Structure_Constructor",
@@ -725,9 +770,22 @@ class _Targets:
                         )
                 self.forward(scopes, node, callee.routine.node, arguments)
 
+        # A generic name can still select a visible callback interface
+        # when its specific implementation is outside the sources.
+        for missing in call.callees.missing:
+            self.forward_interface(
+                scopes, node, call, missing.interface, missing.passed
+            )
+        for outside in call.callees.outside:
+            if outside.interface is not None:
+                self.forward_interface(
+                    scopes, node, call, outside.interface, outside.passed
+                )
+
         if call.callees.reason or call.callees.dummies:
             if (
-                not call.implicit_binding
+                not call.callees.missing
+                and not call.implicit_binding
                 and method is None
                 and kind_of(node) != "Data_Ref"
             ):
@@ -737,8 +795,7 @@ class _Targets:
                 )
                 if interface is not None:
                     self.forward_interface(scopes, node, call, interface)
-                    if not call.callees.missing:
-                        return
+                    return
 
             # An opaque call may forward any of its actual arguments.
             for value in call.actuals:
