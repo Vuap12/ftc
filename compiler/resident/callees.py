@@ -61,6 +61,7 @@ from compiler.frontend.syntax import (
     list_declared_names,
     list_entity_names,
     list_operands,
+    list_prefix_specs,
     list_procedure_statement_names,
     list_reference_parts,
     list_written_in,
@@ -1019,6 +1020,15 @@ def _has_pointer_result(names: Names) -> bool:
     )
 
 
+def is_external_label(label: str | None, routines: SourceRoutines) -> bool:
+    """Only complete binding labels can rule out a local implementation."""
+    return (
+        label is not None
+        and label not in routines.labels
+        and len(routines.bound_to_c) == sum(map(len, routines.labels.values()))
+    )
+
+
 def _collect_labels(
     routines: Sequence[Scopes],
 ) -> dict[str, tuple[str, ...]]:
@@ -1896,6 +1906,62 @@ def _find_declaration(
     return None if declared is None else _FoundDeclaration(origin, declared)
 
 
+def has_type_mismatch(
+    match: MatchedCall,
+    at: Base,
+    scopes: Scopes,
+    routines: SourceRoutines,
+    body: Base,
+) -> bool:
+    """
+    Rule out an overload even when some argument types are unknown.
+
+    An INTEGER flag excludes a REAL overload, even when both accept a
+    callback whose characteristics are unknown. Kinds can be aliases.
+    """
+    types = routines.dummy_types.get(match.callee.routine, {})
+    missing = types.keys() - match.arguments.keys()
+    if missing:
+        optional = {
+            name
+            for statement in _list_specification_statements(body)
+            if kind_of(statement) == "Optional_Stmt"
+            for name in list_entity_names(statement)
+        }
+        if any(not types[name].optional for name in missing - optional):
+            return True
+
+    elemental = "elemental" in list_prefix_specs(read_header(body))
+    for name, actual in match.arguments.items():
+        wanted = types.get(name)
+        if wanted is None or wanted.argument is None:
+            continue
+        value = unwrap_parentheses(get_actual_value(actual))
+        given = _read_argument_type(value, at, scopes)
+        if given is not None:
+            base = given.type_and_kind.partition("(")[0]
+        else:
+            base = {
+                "Int_Literal_Constant": "integer",
+                "Real_Literal_Constant": "real",
+                "Complex_Literal_Constant": "complex",
+                "Logical_Literal_Constant": "logical",
+                "Char_Literal_Constant": "character",
+            }.get(kind_of(value))
+        if base:
+            rank = given.rank if given is not None else 0
+            if rank != wanted.argument.rank and not elemental:
+                return True
+        expected = wanted.argument.type_and_kind.partition("(")[0]
+        if (
+            base
+            and base != expected
+            and {base, expected} != {"real", "doubleprecision"}
+        ):
+            return True
+    return False
+
+
 def takes_arguments(
     routine: str,
     matched: Mapping[str, Base],
@@ -2435,9 +2501,7 @@ def _resolve_declared_routine(
                 tuple(Callee(each) for each in routines.labels[label])
             )
             return _with_interface(name, body, resolved, routines)
-        if label is not None and len(routines.bound_to_c) == sum(
-            map(len, routines.labels.values())
-        ):
+        if is_external_label(label, routines):
             return Callees(
                 outside=(
                     OutsideCode(

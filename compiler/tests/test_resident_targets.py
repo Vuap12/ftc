@@ -874,6 +874,7 @@ def test_unseen_external_interfaces_agree_across_scopes(tmp_path):
 def test_registration_in_alternate_entry_targets_its_own_dummy(tmp_path):
     module = dedent("""\
         module m
+        use api
         contains
         subroutine work(x)
         integer, intent(in) :: x(3), y(3)
@@ -883,13 +884,114 @@ def test_registration_in_alternate_entry_targets_its_own_dummy(tmp_path):
         end subroutine
         subroutine choose(z)
         integer, intent(in) :: z(3)
+        procedure(work_i), pointer :: p
+        p => work_alt
         call work_alt(z)
         end subroutine
         end module
         """)
-    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    _, texts = prepare_sources(
+        tmp_path, {"api.f90": API, "m.f90": module}, ("m::choose",)
+    )
+    assert "TARGET :: a(3)" in texts["api.f90"]
     text = texts["m.f90"]
     assert "TARGET :: y(3)" in text
     assert "TARGET :: z(3)" in text
     assert "TARGET :: x" not in text
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("flag", ["1", "n"])
+@pytest.mark.parametrize(
+    ("dummies", "declaration"),
+    [
+        ("flag", "real :: flag"),
+        ("flag", "integer :: flag(3)"),
+        ("flag,extra", "integer :: flag,extra"),
+    ],
+)
+def test_generic_callback_excludes_known_argument_mismatch(
+    tmp_path, flag, dummies, declaration
+):
+    module = dedent("""\
+        module client
+        use api, only: work_i
+        abstract interface
+        subroutine quiet_i(b)
+        integer, intent(in) :: b(3)
+        end subroutine
+        end interface
+        interface apply
+        module procedure apply_int, apply_other
+        end interface
+        contains
+        {work}
+        subroutine apply_int(cb,flag)
+        procedure(work_i) :: cb
+        integer :: flag
+        end subroutine
+        subroutine apply_other(cb,{dummies})
+        procedure(quiet_i) :: cb
+        {declaration}
+        end subroutine
+        subroutine choose(n)
+        integer :: n
+        procedure(quiet_i),pointer :: p
+        external :: z
+        p => z
+        call apply(work,{flag})
+        end subroutine
+        end module
+        """).format(
+        work=WORK, flag=flag, dummies=dummies, declaration=declaration
+    )
+    client = check_client(tmp_path, module)
+    assert "TARGET :: b(3)" not in client
+
+
+def test_generic_c_overload_excludes_incompatible_source_routine(tmp_path):
+    module = dedent("""\
+        module m
+        interface run
+        module procedure work
+        subroutine quiet(y) bind(c)
+        real, intent(in) :: y(3)
+        end subroutine
+        end interface
+        contains
+        {work}
+        subroutine choose(second)
+        real, intent(in) :: second(3)
+        call run(second)
+        end subroutine
+        end module
+        """).format(work=WORK)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::work",))
+    assert "TARGET :: second" not in texts["m.f90"]
+    check_syntax(tmp_path, texts)
+
+
+@pytest.mark.parametrize("label", ["'lib'", "local_name"])
+def test_local_c_implementation_can_match_pointer_interface(tmp_path, label):
+    module = dedent(f"""\
+        module m
+        character(*), parameter :: local_name='lib'
+        interface
+        subroutine alias(a) bind(c, name='lib')
+        integer, intent(in) :: a(3)
+        end subroutine
+        end interface
+        contains
+        subroutine work(x) bind(c, name={label})
+        integer, intent(in) :: x(3)
+        !$fort observe(x)
+        end subroutine
+        subroutine choose()
+        procedure(alias), pointer :: p
+        p => work
+        end subroutine
+        end module
+        """)
+    _, texts = prepare_sources(tmp_path, {"m.f90": module}, ("m::choose",))
+    assert "TARGET :: a(3)" in texts["m.f90"]
     check_syntax(tmp_path, texts)

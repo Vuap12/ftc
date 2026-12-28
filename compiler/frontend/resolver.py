@@ -411,7 +411,7 @@ def _list_interface_names(block: Base) -> Iterator[str]:
             yield get_routine_name(header)
 
 
-def _list_entries(routine: Base) -> Iterator[Base]:
+def list_entries(routine: Base) -> Iterator[Base]:
     """List the ENTRY statements of a routine."""
     # An ENTRY statement among the declarations stands in a part of its own.
     statements = [
@@ -588,10 +588,10 @@ def _read_scope_names(node: Base) -> ScopeNames:
         header = find_header(routine)
         if header is not None and not is_separate_module_procedure(header):
             not_variables.add(get_routine_name(header))
-        for entry in _list_entries(routine):
+        for entry in list_entries(routine):
             not_variables.add(get_entry_names(entry).name)
 
-    for entry in map(get_entry_names, _list_entries(node)):
+    for entry in map(get_entry_names, list_entries(node)):
         named.update((entry.name, *entry.dummy_arguments))
         named.update([entry.result] if entry.result is not None else [])
 
