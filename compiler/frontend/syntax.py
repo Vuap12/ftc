@@ -291,7 +291,7 @@ class Select_Rank_Case_Stmt(StmtBase):
         return "-" + key if negative and key != "0" else key
 
     def get_end_name(self) -> str | None:
-        name = self.items[-1]
+        name = get_select_name(self)
         return str(name) if name is not None else None
 
     def tostr(self) -> str:
@@ -395,7 +395,8 @@ class Contiguous_Stmt(StmtBase):
         return None
 
     def tostr(self) -> str:
-        return f"CONTIGUOUS :: {self.items[0]}"
+        (names,) = self.items
+        return f"CONTIGUOUS :: {names}"
 
 
 @cache
@@ -2460,6 +2461,11 @@ def get_label(statement: Base) -> int | None:
     without a label.
     """
     return getattr(getattr(statement, "item", None), "label", None)
+
+
+def get_select_name(statement: Base) -> Base | None:
+    """Read the optional construct name on a RANK guard or END SELECT."""
+    return statement.items[-1]
 
 
 def get_left_construct_name(statement: Base) -> str | None:

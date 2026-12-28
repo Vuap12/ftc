@@ -656,6 +656,34 @@ def test_nest_whose_additions_depend_on_each_other_is_not_split(old, new):
     ) == (changed, [])
 
 
+def test_rank_associate_keeps_writes_in_scattered_sum(tmp_path):
+    source = dedent("""\
+        module m
+        implicit none
+        contains
+        subroutine step(q, x)
+        real, intent(inout) :: q(:)
+        integer, intent(inout) :: x(..)
+        integer :: i, j
+        select rank (j => x)
+        rank (0)
+          do i = 1, 2
+            j = 1
+            q(j) = q(j) + 1
+          end do
+        end select
+        end subroutine
+        end module
+        """)
+    prepared, _ = prepare_sources(
+        tmp_path, {"m.f90": source}, ("m::step",), reorder_sums=("*",)
+    )
+    assert prepared["scattered_sums"] == []
+    assert prepared["selection"]["entries"] == 0
+    (rejected,) = prepared["selection"]["rejected"]
+    assert "assumed-rank" in rejected["reason"]
+
+
 def test_nest_whose_bound_another_name_changes_is_not_split():
     # p is another name for last: the first nest leaves last at 1, and the
     # second would count to that.

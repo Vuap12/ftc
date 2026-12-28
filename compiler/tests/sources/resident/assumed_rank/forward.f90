@@ -4,13 +4,13 @@ contains
 subroutine update(x)
   real, contiguous, intent(inout) :: x(..)
   integer :: i
-  select rank (v => x)
-  rank (1)
+  v: select rank (v => x)
+  rank (1) v
     call triple(v)
     do i = 1, size(v)
       v(i) = v(i) + 1
     end do
-  end select
+  end select v
 end subroutine
 
 subroutine triple(z)

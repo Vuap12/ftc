@@ -99,6 +99,7 @@ from fparser.two.utils import Base, NoMatchError, walk
 from compiler.frontend.openmp import is_ordinary_comment
 from compiler.frontend.resolver import Resolver
 from compiler.frontend.syntax import (
+    ASSOCIATION_HEADERS,
     find_header,
     find_index_of,
     find_parent_of_kind,
@@ -1503,6 +1504,11 @@ class _Routine:
         for nest in walk(
             self.execution, Fortran2003.Block_Nonlabel_Do_Construct
         ):
+            # A rank associate can hide a local scalar. Privatizing it
+            # would lose writes to the assumed-rank Dummy argument.
+            if is_inside(nest, {"Select_Rank_Construct"}, self.execution):
+                continue
+
             candidate = self.read_candidate(
                 nest, is_inside(nest, {LOOP}, self.execution)
             )
@@ -2271,9 +2277,7 @@ def _is_plain_element(names: Names, target: Base) -> bool:
 
 # The constructs that give names a meaning of their own in a part of a routine:
 # an associate name stands for another variable.
-_CONSTRUCT_SCOPES = frozenset(
-    {"Block_Construct", "Associate_Construct", "Select_Type_Construct"}
-)
+_CONSTRUCT_SCOPES = frozenset({"Block_Construct", *ASSOCIATION_HEADERS})
 
 
 def _has_unaliased_names(

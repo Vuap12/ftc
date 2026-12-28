@@ -1,6 +1,7 @@
 """Fortran declarations shared by lowering and resident preparation."""
 
 import subprocess
+from itertools import product
 from textwrap import dedent
 from typing import NamedTuple
 
@@ -18,6 +19,7 @@ from compiler.resident.routines import (
 )
 from compiler.scopes.regions import check_assumed_rank
 from compiler.tests.frontend_support import write_module
+from compiler.tests.pairwise_support import PairwiseCases
 from compiler.tests.resident_application_support import (
     build_and_run,
     count_launches,
@@ -415,12 +417,42 @@ def test_lowering_checks_contiguous_shape(
         lower_file(write_module(tmp_path, routine), "fill")
 
 
-@pytest.mark.parametrize("alias", ["w", "abs"])
-@pytest.mark.parametrize("rank", [1, 2])
-@pytest.mark.parametrize("form", ["direct", "section", "expression"])
-def test_direct_and_nested_rank_associates_keep_nest_on_host(
-    tmp_path, form, rank, alias
-):
+class RankAssociation(NamedTuple):
+    """The selector, its rank and the name given to it."""
+
+    form: str
+    rank: int
+    alias: str
+
+
+RANK_ASSOCIATIONS = PairwiseCases(
+    valid=(
+        RankAssociation(*values)
+        for values in product(
+            ("direct", "section", "expression"), (1, 2), ("w", "abs")
+        )
+    ),
+    defaults=(
+        RankAssociation("direct", 1, "abs"),
+        RankAssociation("direct", 2, "w"),
+        RankAssociation("section", 1, "w"),
+        RankAssociation("section", 2, "abs"),
+        RankAssociation("expression", 1, "abs"),
+        RankAssociation("expression", 2, "w"),
+    ),
+    exhaustive_env="FORT_TEST_RANK_ASSOCIATIONS_EXHAUSTIVE",
+)
+
+
+def test_rank_associations_cover_pairs():
+    RANK_ASSOCIATIONS.assert_coverage(
+        required=[RankAssociation("direct", 1, "abs")]
+    )
+
+
+@pytest.mark.parametrize("case", RANK_ASSOCIATIONS.select())
+def test_direct_and_nested_rank_associates_keep_nest_on_host(tmp_path, case):
+    form, rank, alias = case
     indices = "i" if rank == 1 else "i, 1"
     selector = {
         "direct": None,
@@ -534,22 +566,6 @@ def test_caller_takes_array_before_assumed_rank_call(tmp_path, selection):
     assert "resident%held(x)" in access
 
 
-@pytest.mark.cuda
-def test_assumed_rank_call_between_entries_sees_device_values(
-    tmp_path, resident_builder
-):
-    device, native = build_and_run(
-        tmp_path,
-        resident_builder,
-        ASSUMED_RANK / "m.f90",
-        ASSUMED_RANK / "main.f90",
-        "m::fill",
-        "m::update",
-    )
-    assert device.output == native.output
-    assert count_launches(device.trace) == 2
-
-
 @pytest.mark.parametrize(
     ("opening", "guard", "closing"),
     [
@@ -594,16 +610,27 @@ def test_rank_associate_recovers_values_written_by_entry(tmp_path):
 
 
 @pytest.mark.cuda
-def test_forwarded_rank_associate_sees_device_values(
-    tmp_path, resident_builder
+@pytest.mark.parametrize(
+    ("module", "program", "routines", "launches"),
+    [
+        ("m.f90", "main.f90", ("m::fill", "m::update"), 2),
+        (
+            "forward.f90",
+            "caller.f90",
+            ("forwarding::update", "forwarding::triple"),
+            1,
+        ),
+    ],
+)
+def test_assumed_rank_calls_see_device_values(
+    tmp_path, resident_builder, module, program, routines, launches
 ):
     device, native = build_and_run(
         tmp_path,
         resident_builder,
-        ASSUMED_RANK / "forward.f90",
-        ASSUMED_RANK / "caller.f90",
-        "forwarding::update",
-        "forwarding::triple",
+        ASSUMED_RANK / module,
+        ASSUMED_RANK / program,
+        *routines,
     )
     assert device.output == native.output
-    assert count_launches(device.trace) == 1
+    assert count_launches(device.trace) == launches

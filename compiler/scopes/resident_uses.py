@@ -325,7 +325,7 @@ class ArrayUses(NamedTuple):
     pointers: set[str]
 
     # Whether the host touches data for which it has no fixed-rank Binding.
-    assumed_rank: bool = False
+    touches_assumed_rank: bool = False
 
 
 class _ArrayUses:
@@ -342,7 +342,7 @@ class _ArrayUses:
         self.written: set[str] = set()
         self.released: set[str] = set()
         self.changed: set[int] = set()
-        self.assumed_rank = False
+        self.touches_assumed_rank = False
 
         # The names that are whole arrays handed to a routine, by identity.
         self.passed: set[int] = set()
@@ -1037,7 +1037,7 @@ class _ArrayUses:
                 and id(name) not in skipped
                 and is_assumed_rank_name(self.analysis, scope, name)
             ):
-                self.assumed_rank = True
+                self.touches_assumed_rank = True
                 continue
 
             binding = (
@@ -1109,7 +1109,7 @@ class _ArrayUses:
         )
         return ArrayUses(
             arrays=self.arrays,
-            assumed_rank=self.assumed_rank,
+            touches_assumed_rank=self.touches_assumed_rank,
             calls=self.calls | ({OPAQUE} if unknown else set()),
             elsewhere=self.elsewhere,
             written=self.written & named,
