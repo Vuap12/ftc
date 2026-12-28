@@ -362,6 +362,33 @@ def test_outer_associate_keeps_rank_keywords(tmp_path, alias):
     check_rank_source(tmp_path, source)
 
 
+@pytest.mark.parametrize("alias", ["type", "is", "real", "result"])
+def test_outer_associate_keeps_type_guard_inside_rank_branch(tmp_path, alias):
+    source = dedent(f"""\
+        module m
+        implicit none
+        contains
+        subroutine fill(x, a)
+          class(*) :: x(..)
+          real :: a(:)
+          integer :: i
+          associate ({alias} => a)
+            select rank (v => x)
+            rank (1)
+              select type (w => v)
+              type is (real)
+                do i = 1, 10
+                  {alias}(i) = w(i)
+                end do
+              end select
+            end select
+          end associate
+        end subroutine
+        end module
+        """)
+    check_rank_source(tmp_path, source)
+
+
 @pytest.mark.parametrize("opening", [True, False])
 def test_branch_to_associate_inside_rank_guard(tmp_path, opening):
     source = dedent(f"""\

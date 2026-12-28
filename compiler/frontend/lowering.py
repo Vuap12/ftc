@@ -47,9 +47,9 @@ from compiler.frontend.syntax import (
     kind_of,
     list_children,
     list_dummy_argument_names,
-    list_entity_names,
     list_written_in,
     open_file_reader,
+    read_dummy_attributes,
     read_implicit_types,
     require_header,
     run_parser,
@@ -1144,7 +1144,7 @@ class _Lowerer:
 
                 statements.append(child)
             elif kind == "Contiguous_Stmt":
-                contiguous.update(list_entity_names(child))
+                contiguous.update(read_dummy_attributes(child))
             elif kind == "Use_Stmt" and (
                 use := read_use_statement(child)
             ).module in {*INTRINSIC_KINDS, *IEEE_MODULES}:

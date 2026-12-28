@@ -112,6 +112,7 @@ from compiler.resident.editing import (
     Edit,
     apply_edits,
     change_outside_literals,
+    mask_source,
     shares_lines,
 )
 from compiler.resident.names import (
@@ -468,17 +469,8 @@ def _find_reason_to_keep(
     # A use of an associate name that it hides is a use of the inner one.
     aliases = {str(item.name).lower() for item in associations}
     for inner in _list_inner_scopes(construct, scopes):
-        # Text substitution cannot distinguish an alias from a keyword
-        # or construct name in SELECT RANK and its guards.
-        if kind_of(inner.node) == "Select_Rank_Construct":
-            header = get_association_header(inner.node)
-            name = get_construct_name(header)
-            reserved = {"select", "rank", "default", "end", "endselect"}
-            if name:
-                reserved.add(name.lower())
-
-            if not reserved.isdisjoint(aliases):
-                return "an associate name occurs in the SELECT RANK syntax"
+        if _shadows_select_syntax(inner.node, aliases, lines):
+            return "an associate name occurs in the SELECT syntax"
 
         used = set(list_names_in(inner.region))
         for name, selector in associations:
@@ -496,6 +488,45 @@ def _find_reason_to_keep(
         return "another statement shares a line with an ASSOCIATE or END ASSOCIATE statement"
 
     return None
+
+
+def _shadows_select_syntax(
+    construct: Base, aliases: set[str], lines: Sequence[str]
+) -> bool:
+    """
+    Would writing out an associate name change SELECT RANK or SELECT TYPE?
+
+    The selector can use an alias, but text substitution cannot tell an
+    alias from a keyword or type name in a guard such as TYPE IS (real).
+    """
+    if kind_of(construct) not in {
+        "Select_Rank_Construct",
+        "Select_Type_Construct",
+    }:
+        return False
+
+    header = get_association_header(construct)
+    name = get_construct_name(header)
+    if name and name.lower() in aliases:
+        return True
+
+    opening = str(header).partition("(")[0].lower().split()
+    if not aliases.isdisjoint(opening):
+        return True
+
+    # Read the original lines to catch joined keywords such as ENDSELECT.
+    for statement in construct.content:
+        if kind_of(statement) in {
+            "Select_Rank_Case_Stmt",
+            "Type_Guard_Stmt",
+            "End_Select_Stmt",
+        }:
+            first, last = read_line_span(statement)
+            code = mask_source("".join(lines[first - 1 : last]))
+            if not aliases.isdisjoint(re.findall(r"\w+", code.lower())):
+                return True
+
+    return False
 
 
 def _may_repoint(construct: Base, scopes: Scopes) -> bool:
