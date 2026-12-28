@@ -309,10 +309,11 @@ class ResidentProject:
     - ``native(rejected, original)`` may return the replacement for a rejected
       nest instead of the default, which publishes the device values first.
       The record names original lines, as the report does.
-    - ``addressable`` lists the sources whose own arrays (module arrays,
-      allocatable locals) get the TARGET attribute a binding needs, as paths or,
-      where a file name is unique, as names; None means every source. Dummy
-      arrays get it in every source (see ``storage.make_arrays_addressable``).
+    - ``addressable`` lists the sources whose own arrays (those of modules,
+      submodules and main programs, and allocatable locals) get the TARGET
+      attribute a binding needs, as paths or, where a file name is unique, as
+      names; None means every source. Dummy arrays get it in every source (see
+      ``storage.make_arrays_addressable``).
     """
 
     sources: tuple[Path, ...]

@@ -54,7 +54,7 @@ from compiler.frontend.syntax import (
     find_header,
     find_kind_selector,
     find_part,
-    get_header_prefix,
+    find_result_type_spec,
     get_intrinsic_type_spec,
     get_module_name,
     get_result_name,
@@ -632,16 +632,13 @@ class SourceEffects:
         of kind 8. A function whose statement gives no type, or whose scope
         declares the result itself, gets nothing here.
         """
-        prefix_type = next(
-            (
-                item
-                for item in list_children(get_header_prefix(stmt))
-                if kind_of(item) == "Intrinsic_Type_Spec"
-            ),
-            None,
-        )
+        prefix_type = find_result_type_spec(stmt)
         result = get_result_name(stmt)
-        if prefix_type is None or result in scope.bindings:
+        if (
+            prefix_type is None
+            or kind_of(prefix_type) != "Intrinsic_Type_Spec"
+            or result in scope.bindings
+        ):
             return
 
         base, width = _read_declared_type(prefix_type, scope)

@@ -5,6 +5,7 @@ for.
 
 from operator import itemgetter
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
@@ -25,6 +26,8 @@ from compiler.tests.resident_application_support import (
     read_routine_text,
     run_before_and_after,
     run_twins,
+    write_named_main,
+    write_named_source,
 )
 from compiler.tests.source_paths import RESIDENT
 
@@ -697,3 +700,102 @@ def test_reductions_check_both_declarations_with_same_type_spec():
     assert "wp of x" in summed.get("reason", "")
     assert "wp of x" in product.get("reason", "")
     assert local.get("loops") == ["sum"]
+
+
+QUOTED_CALL = "name == 'SUM(b(:, j))'"
+
+
+def write_column_loop(statement):
+    """Write a loop over the columns `j` around one statement."""
+    return dedent(f"""\
+        do j = 1, n
+          {statement}
+        end do""")
+
+
+def write_column_statements(statement):
+    """Write one statement for each of two columns `j`, outside every loop."""
+    return dedent(f"""\
+        j = 1
+        {statement}
+        j = 2
+        {statement}""")
+
+
+class QuotedCase(NamedTuple):
+    """The right-hand side of `a(1, j) = ...` before and after lowering."""
+
+    value: str
+    lowered: str
+
+    # What the program prints for `a`, with the name in the constant and with
+    # another one.
+    expected: str
+
+
+@pytest.mark.parametrize(
+    "write_body", [write_column_loop, write_column_statements]
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        QuotedCase(
+            f"merge(1.0, 0.0, {QUOTED_CALL}) * sum(b(:, j))",
+            f"MERGE(1.0, 0.0, {QUOTED_CALL}) * fort_aop1",
+            "7 0 11 0  0 0 0 0",
+        ),
+        QuotedCase(
+            f"sum(b(:, j)) * merge(1.0, 0.0, {QUOTED_CALL})",
+            f"fort_aop1 * MERGE(1.0, 0.0, {QUOTED_CALL})",
+            "7 0 11 0  0 0 0 0",
+        ),
+        QuotedCase(
+            f"merge(1.0, 0.0, {QUOTED_CALL}) * sum(b(:, j)) + sum(b(:, 1))",
+            f"MERGE(1.0, 0.0, {QUOTED_CALL}) * fort_aop1 + fort_aop2",
+            "14 0 18 0  7 0 7 0",
+        ),
+    ],
+    ids=["constant-first", "call-first", "two-calls"],
+)
+def test_scalar_replaces_reduction_and_not_its_text_in_constant(
+    tmp_path, case, write_body
+):
+    source = write_named_source(write_body(f"a(1, j) = {case.value}"))
+    text, _records = lower_section_operations(source, ["work::step"])
+    assert f"a(1, j) = {case.lowered}\n" in text
+    before, after = run_before_and_after(
+        tmp_path, source, write_named_main("'SUM(b(:, j))'"), text
+    )
+    assert after == before == case.expected.split()
+
+
+def test_sum_mask_keeps_reference_in_constant(tmp_path):
+    source = write_named_source(
+        write_column_loop(
+            "a(1, j) = sum(b(:, j), mask=b(:, j) > 3 .and. name == 'b(:, j)')"
+        )
+    )
+    text, _records = lower_section_operations(source, ["work::step"])
+    assert (
+        "if (b(fort_aop1_1, j) > 3 .AND. name == 'b(:, j)') fort_aop1 = "
+    ) in text
+    before, after = run_before_and_after(
+        tmp_path, source, write_named_main("'b(:, j)'"), text
+    )
+    assert after == before == ["4", "0", "11", "0", "0", "0", "0", "0"]
+
+
+@pytest.mark.parametrize("call", ["CHECKSUM(b(:, j))", "s % SUM(b(:, j))"])
+def test_scalar_replaces_no_call_of_longer_name_or_component(call):
+    source = write_named_source(
+        write_column_loop(f"a(1, j) = {call} * sum(b(:, j))")
+    )
+    text, _records = lower_section_operations(source, ["work::step"])
+    assert f"a(1, j) = {call} * fort_aop1\n" in text
+
+
+def test_equal_reductions_in_one_expression_stay():
+    source = write_named_source(
+        write_column_loop("a(1, j) = sum(b(:, j)) + sum(b(:, j))")
+    )
+    assert lower_section_operations(source, ["work::step"]) == (source, [])

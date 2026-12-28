@@ -35,6 +35,7 @@ from compiler.frontend.resolver import Resolver
 from compiler.frontend.syntax import (
     find_entity_shape,
     find_part,
+    find_result_type_spec,
     get_first_line,
     get_header_binding,
     get_header_prefix,
@@ -1034,18 +1035,12 @@ class _Lowerer:
         Anything else is rejected.
         """
         prefix = get_header_prefix(statement)
-        result_type = next(
-            (
-                value
-                for value in getattr(prefix, "items", ())
-                if kind_of(value) == "Intrinsic_Type_Spec"
-            ),
-            None,
-        )
+        spec = find_result_type_spec(statement)
+        result_type = spec if kind_of(spec) == "Intrinsic_Type_Spec" else None
 
         words = {
             str(value).upper()
-            for value in getattr(prefix, "items", ())
+            for value in list_children(prefix)
             if value is not result_type
         }
         if words - {"PURE", "RECURSIVE", "ELEMENTAL"}:

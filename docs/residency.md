@@ -41,6 +41,8 @@ call report()
 | `reduction(<op>: <scalars>) [private(<scalars>)]` | Before a Nest, permit [reordered accumulation](resident-rewrites.md#reductions). |
 
 A directive between Nests ends their shared Entry. A directive inside a Nest keeps it on the host.
+If a source has an `enter` or `stay` directive, a main program that begins with an `INCLUDE` line needs
+a `PROGRAM` statement.
 
 - `FORT_RESIDENT_HOST_THREADS=N` narrows the team during epochs started with `enter`.
   The original size returns at epoch end. Initialization can depend on the starting thread count.
