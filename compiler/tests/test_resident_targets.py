@@ -851,6 +851,30 @@ def test_implicit_external_function_reports_conflict(tmp_path, attribute):
 
 
 @pytest.mark.parametrize("attribute", ["", ", external"])
+def test_implicit_call_conflicts_with_unseen_function_interface(
+    tmp_path, attribute
+):
+    module = CALLBACKS / "unseen_function.f90"
+    caller = dedent(f"""\
+        subroutine caller(y)
+        integer, intent(in) :: y(3)
+        integer{attribute} :: ext
+        print *, ext(y)
+        end subroutine
+        """)
+    check_syntax(tmp_path, {"caller.f90": caller}, dependencies=[module])
+    with pytest.raises(
+        ValueError,
+        match=r"(?i)work\(x\).*ext\(a\).*ext\(y\).*explicit interface",
+    ):
+        prepare_sources(
+            tmp_path,
+            {module.name: module, "caller.f90": caller},
+            ("m::choose",),
+        )
+
+
+@pytest.mark.parametrize("attribute", ["", ", external"])
 def test_function_pointer_requires_explicit_target_interface(
     tmp_path, attribute
 ):

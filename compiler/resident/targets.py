@@ -808,9 +808,35 @@ class _Targets:
             )
 
     def is_implicit(self, lookup: VisibleNames, name: str) -> bool:
-        """Rule out a declaration or USE association for this name."""
-        origins = self.imports.find_origins(lookup.list_scopes(), name)
+        """Tell whether a reference proves an implicit external interface."""
+        key = self.resolve(lookup, name)
+        if key is not None:
+            if key in self.interfaces or key in self.unavailable_interfaces:
+                return False
+            if key in self.implicit_interfaces:
+                return self.implicit_interfaces[key] == name
+
+        # A type declaration alone gives a referenced external function
+        # its result type. An unseen USE may supply an explicit interface.
+        chain = lookup.list_scopes()
+        origin = self.imports.find_declared(chain, name)
+        if origin is not None:
+            return (
+                origin.name
+                in self.model.modules.read_declaring(origin).declarations
+            )
+        origins = self.imports.find_origins(chain, name)
         return origins is not None and origins.is_empty()
+
+    def check_implicit_call(
+        self, lookup: VisibleNames, node: Base, body: Base
+    ) -> None:
+        """Check a call against a known definition or an interface elsewhere."""
+        name = str(get_designator(node)).lower()
+        if self.is_implicit(lookup, name):
+            self.record_target_conflict(
+                body, node, f"{node} needs an explicit interface for {name}"
+            )
 
     def associate(
         self,
@@ -824,22 +850,10 @@ class _Targets:
         target = self.resolve_designator(lookup, value, node, scopes)
         if target is None:
             # CALL can establish an external target without EXTERNAL.
-            # An unseen USE association may supply an explicit interface.
-            if kind_of(value) != "Name":
+            if kind_of(value) != "Name" or not self.is_implicit(
+                lookup, str(value).lower()
+            ):
                 return
-            name = str(value).lower()
-            if not self.is_implicit(lookup, name):
-                # A type declaration alone gives a referenced external
-                # function its result type, but no explicit interface.
-                origin = self.imports.find_declared(lookup.list_scopes(), name)
-                if (
-                    origin is None
-                    or origin.name
-                    not in self.model.modules.read_declaring(
-                        origin
-                    ).declarations
-                ):
-                    return
             target = _Interface(None)
 
         if target.body is None:
@@ -1069,23 +1083,9 @@ class _Targets:
             callee = self.model.scopes.get(target.routine)
             if callee:
                 if target.unknown_interface and method is None:
-                    lookup = scopes.names.look_at(node)
-                    name = str(get_designator(node)).lower()
-                    declared = self.resolve(lookup, name)
-                    if declared is None:
-                        implicit = self.is_implicit(lookup, name)
-                    else:
-                        implicit = (
-                            declared not in self.unavailable_interfaces
-                            and self.interfaces.get(declared)
-                            is not callee.routine.node
-                        )
-                    if implicit:
-                        self.record_target_conflict(
-                            callee.routine.node,
-                            node,
-                            f"{node} needs an explicit interface for {name}",
-                        )
+                    self.check_implicit_call(
+                        scopes.names.look_at(node), node, callee.routine.node
+                    )
                 self.forward(scopes, node, callee.routine.node, arguments)
 
         # A generic name can still select a visible callback interface
@@ -1141,18 +1141,7 @@ class _Targets:
                     return
                 external = self.external_interfaces.get(name)
                 if external is not None:
-                    key = self.resolve(lookup, name)
-                    implicit = (
-                        self.is_implicit(lookup, name)
-                        if key is None
-                        else self.implicit_interfaces.get(key) == name
-                    )
-                    if implicit:
-                        self.record_target_conflict(
-                            external,
-                            node,
-                            f"{node} needs an explicit interface for {name}",
-                        )
+                    self.check_implicit_call(lookup, node, external)
 
             # An opaque call may forward any of its actual arguments.
             for value in call.actuals:
