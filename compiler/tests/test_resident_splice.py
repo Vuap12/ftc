@@ -435,7 +435,7 @@ def test_dummy_array_gets_target_from_its_declaration_in_whichever_source(
     check_syntax(tmp_path, {"solver.f90": solver, "walls.f90": walls})
 
 
-def write_declaring_module(declarations="", dummies=""):
+def write_declaring_module(declarations="", dummies="integer :: p, q, n"):
     """Write a module and a routine whose dummy arguments are p, q and n."""
     return dedent("""\
         module m
@@ -446,39 +446,29 @@ def write_declaring_module(declarations="", dummies=""):
         {dummies}
         end subroutine
         end module
-        """).format(
-        declarations=declarations,
-        dummies=dummies or "integer :: p, q, n",
-    )
+        """).format(declarations=declarations, dummies=dummies)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        write_declaring_module(dummies=declared)
-        for declared in (
-            "integer, intent(in) :: p(:), q, n\npointer :: p",
-            "integer, intent(in) :: p(:), q, n\ntarget :: p",
-        )
-    ]
-    + [
-        write_declaring_module(declared)
-        for declared in (
-            "integer :: w(:)\npointer :: w",
-            "integer :: w(3)\ntarget :: w",
-            "integer :: w(3)\nparameter (w = [1, 2, 3])",
-            "integer :: w(3), v\nequivalence (v, w(1))",
-        )
-    ],
-    ids=[
-        "dummy pointer",
-        "dummy target",
-        "module pointer",
-        "module target",
-        "named constant",
-        "EQUIVALENCE",
-    ],
-)
+# Modules whose separate statements leave no variable that may get TARGET.
+WITHOUT_TARGET = {
+    "dummy pointer": write_declaring_module(
+        dummies="integer, intent(in) :: p(:), q, n\npointer :: p"
+    ),
+    "dummy target": write_declaring_module(
+        dummies="integer, intent(in) :: p(:), q, n\ntarget :: p"
+    ),
+    "module pointer": write_declaring_module("integer :: w(:)\npointer :: w"),
+    "module target": write_declaring_module("integer :: w(3)\ntarget :: w"),
+    "named constant": write_declaring_module(
+        "integer :: w(3)\nparameter (w = [1, 2, 3])"
+    ),
+    "EQUIVALENCE": write_declaring_module(
+        "integer :: w(3), v\nequivalence (v, w(1))"
+    ),
+}
+
+
+@pytest.mark.parametrize("text", WITHOUT_TARGET.values(), ids=WITHOUT_TARGET)
 def test_separate_statement_can_rule_target_out(tmp_path, text):
     assert make_arrays_addressable(text) == text
     check_syntax(tmp_path, {"m.f90": text})
@@ -488,8 +478,9 @@ def test_only_variables_that_need_target_gain_it_in_each_scope(tmp_path):
     text = dedent("""\
         module m
         implicit none
-        integer :: w(3), size_w = size(w), v
+        integer :: w(3), size_w = size(w), v, c
         dimension :: v(2)
+        common /shared/ c(2)
         contains
         subroutine show(p, q, n)
         integer, intent(in) :: p(:), q(:), n
@@ -511,8 +502,9 @@ def test_only_variables_that_need_target_gain_it_in_each_scope(tmp_path):
         implicit none
         INTEGER, TARGET :: w(3)
         INTEGER :: size_w = SIZE(w)
-        INTEGER, TARGET :: v
+        INTEGER, TARGET :: v, c
         dimension :: v(2)
+        common /shared/ c(2)
         contains
         subroutine show(p, q, n)
         INTEGER, INTENT(IN) :: p(:)
@@ -560,6 +552,7 @@ INTENT_FORMS = {
 }
 ALLOCATABLE_FORMS = {
     "inline": "integer, allocatable :: a(:)\ninteger :: n",
+    "grouped with scalar": "integer, allocatable :: a(:), s\ninteger :: n",
     "ALLOCATABLE statement": "integer :: a(:), n\nallocatable :: a",
     "ALLOCATABLE statement with shape": (
         "integer :: a, n\nallocatable :: a(:)"

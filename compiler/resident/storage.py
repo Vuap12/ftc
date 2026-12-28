@@ -19,7 +19,7 @@ from typing import NamedTuple
 from fparser.two import Fortran2003
 from fparser.two.utils import Base, walk
 
-from compiler.frontend.resolver import SHAPING
+from compiler.frontend.resolver import SHAPING, list_specification_statements
 from compiler.frontend.syntax import (
     find_part,
     get_array_specs,
@@ -27,7 +27,6 @@ from compiler.frontend.syntax import (
     get_parent,
     get_routine_name,
     kind_of,
-    list_children,
     list_constant_names,
     list_entity_names,
     list_equivalence_objects,
@@ -576,7 +575,8 @@ _BODIES = {"Subroutine_Body", "Function_Body"}
 # Those of a BLOCK construct belong to what holds the construct.
 _OWNERS = {"Module", "Main_Program", *_ROUTINES, *_BODIES}
 
-# The attribute that each kind of separate statement gives the names it lists.
+# What each kind of separate statement gives the names it lists: an attribute,
+# or a place in an EQUIVALENCE.
 _ATTRIBUTE_STATEMENTS = {
     "Allocatable_Stmt": "allocatable",
     "Dimension_Stmt": "dimension",
@@ -619,10 +619,10 @@ def _describes_external(body: Base) -> bool:
     )
 
 
-def _read_separate_attributes(specification: Base) -> dict[str, set[str]]:
+def _read_separate_attributes(scope: Base) -> dict[str, set[str]]:
     """
     Read the attributes that statements other than type declarations give each
-    lower-case name.
+    lower-case name of a scope.
 
     An array spec gives ``dimension``, in a COMMON statement too.
     For ``allocatable :: w(:)`` and ``intent(in) :: a``::
@@ -630,42 +630,38 @@ def _read_separate_attributes(specification: Base) -> dict[str, set[str]]:
         {"w": {"allocatable", "dimension"}, "a": {"intent"}}
     """
     found: dict[str, set[str]] = {}
-    for part in list_children(specification):
-        # fparser groups PARAMETER statements with IMPLICIT statements.
-        statements = (
-            list_children(part) if kind_of(part) == "Implicit_Part" else [part]
-        )
-        for statement in statements:
-            kind = kind_of(statement)
-            given: Mapping[str, Base | None]
-            if kind == "Parameter_Stmt":
-                given = dict.fromkeys(list_constant_names(statement))
-            elif kind == "Intent_Stmt":
-                given = dict.fromkeys(list_entity_names(statement))
-            elif kind == "Equivalence_Stmt":
-                given = dict.fromkeys(
-                    map(read_base_name, list_equivalence_objects(statement))
-                )
-            elif kind in SHAPING:
-                given = get_array_specs(statement)
-            else:
-                continue
+    for statement in list_specification_statements(scope):
+        kind = kind_of(statement)
+        given: Mapping[str, Base | None]
+        if kind == "Parameter_Stmt":
+            given = dict.fromkeys(list_constant_names(statement))
+        elif kind == "Intent_Stmt":
+            given = dict.fromkeys(list_entity_names(statement))
+        elif kind == "Equivalence_Stmt":
+            given = dict.fromkeys(
+                map(read_base_name, list_equivalence_objects(statement))
+            )
+        elif kind in SHAPING:
+            given = get_array_specs(statement)
+        else:
+            continue
 
-            for name, spec in given.items():
-                attributes = found.setdefault(name, set())
-                if kind in _ATTRIBUTE_STATEMENTS:
-                    attributes.add(_ATTRIBUTE_STATEMENTS[kind])
-                if spec is not None:
-                    attributes.add("dimension")
+        for name, spec in given.items():
+            attributes = found.setdefault(name, set())
+            if kind in _ATTRIBUTE_STATEMENTS:
+                attributes.add(_ATTRIBUTE_STATEMENTS[kind])
+            if spec is not None:
+                attributes.add("dimension")
     return found
 
 
-def _collect_bindable_names(specification: Base, own: bool) -> set[str]:
+def _collect_bindable_names(scope: Base, *, own: bool) -> set[str]:
     """
-    Collect the lower-case names of the variables declared in a specification
-    part that need TARGET (see ``make_arrays_addressable``).
+    Collect the lower-case names of the variables declared in a scope that
+    need TARGET.
+
+    ``own`` is that of ``make_arrays_addressable``.
     """
-    scope = get_parent(specification)
     owner = next(
         (
             node
@@ -678,19 +674,34 @@ def _collect_bindable_names(specification: Base, own: bool) -> set[str]:
         return set()
 
     dummies: Collection[str] = ()
-    external = described = False
+    is_external = describes_external = False
     if kind_of(scope) in _ROUTINES | _BODIES:
         dummies = list_dummy_names(scope)
-        external = kind_of(get_parent(scope)) == "Program"
-        described = kind_of(scope) in _BODIES and _describes_external(scope)
+        is_external = kind_of(get_parent(scope)) == "Program"
+        describes_external = kind_of(scope) in _BODIES and _describes_external(
+            scope
+        )
+
+    def needs_target(name: str, attributes: Collection[str]) -> bool:
+        """Tell whether an array needs TARGET, given its other attributes."""
+        if not _EXCLUDING_TARGET.isdisjoint(attributes):
+            return False
+
+        allocatable = "allocatable" in attributes
+        if name in dummies:
+            # With TARGET on a dummy argument of an external routine, every
+            # call would need an explicit interface.
+            # An ALLOCATABLE one needs it anyway.
+            return not describes_external and (
+                allocatable or ("intent" in attributes and not is_external)
+            )
+        return own and (
+            allocatable or kind_of(owner) in {"Module", "Main_Program"}
+        )
 
     found: set[str] = set()
-    separate = _read_separate_attributes(specification)
-    for statement in list_children(specification):
-        if kind_of(statement) != "Type_Declaration_Stmt":
-            continue
-
-        declaration = TypeDeclaration.read(statement)
+    separate = _read_separate_attributes(scope)
+    for declaration in list_type_declarations(scope):
         if not _BINDABLE_TYPE.match(declaration.dtype):
             continue
 
@@ -706,22 +717,7 @@ def _collect_bindable_names(specification: Base, own: bool) -> set[str]:
                 "dimension" in attributes
                 or find_entity_bounds(entity) is not None
             )
-            if not is_array or attributes & _EXCLUDING_TARGET:
-                continue
-
-            allocatable = "allocatable" in attributes
-            if name in dummies:
-                # With TARGET on a dummy argument of an external routine, every
-                # call would need an explicit interface.
-                # An ALLOCATABLE one needs it anyway.
-                needed = not described and (
-                    allocatable or ("intent" in attributes and not external)
-                )
-            else:
-                needed = own and (
-                    allocatable or kind_of(owner) in {"Module", "Main_Program"}
-                )
-            if needed:
+            if is_array and needs_target(name, attributes):
                 found.add(name)
     return found
 
@@ -760,17 +756,16 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     Covers REAL, INTEGER and LOGICAL arrays and arrays of derived type: dummy
     arrays with INTENT or ALLOCATABLE and, where the source's ``own`` arrays
     are bound, those declared at module or main-program level and the
-    allocatable arrays of routines. A dummy argument's attribute follows from
-    its declaration alone, whichever source it stands in: an interface and the
-    routines that conform to it must agree, and they share the INTENT.
-    Components of derived types, named constants (PARAMETER), pointers and
-    variables in an EQUIVALENCE are left alone, and so are the dummy arguments
-    of an external routine, which its callers know without an interface or from
-    a body that describes it.
+    allocatable arrays of routines. Components of derived types, named
+    constants (PARAMETER), pointers and variables in an EQUIVALENCE are left
+    alone, and so are the dummy arguments of an external routine, which its
+    callers know without an interface or from a body that describes it.
 
     Each variable is judged alone, by its type declaration and the other
-    statements of its scope: ``pointer :: p`` leaves ``p`` alone, and
-    ``intent(in) :: a`` says what an inline INTENT(IN) does.
+    statements of its scope: ``intent(in) :: a`` says what an inline INTENT(IN)
+    does. For a dummy argument nothing else counts, whichever source it stands
+    in: an interface and the routines that conform to it must agree, and they
+    share the INTENT.
 
     A changed declaration is written anew, without its indentation:
     ``real, intent(inout) :: u(n)`` becomes
@@ -781,16 +776,13 @@ def make_arrays_addressable(text: str, *, own: bool = True) -> str:
     lines = text.splitlines(keepends=True)
     changes: list[Edit] = []
     for specification in walk(tree, Fortran2003.Specification_Part):
-        bindable = _collect_bindable_names(specification, own)
-        for statement in list_children(specification):
-            if kind_of(statement) != "Type_Declaration_Stmt":
-                continue
-
-            declaration = TypeDeclaration.read(statement)
+        scope = get_parent(specification)
+        bindable = _collect_bindable_names(scope, own=own)
+        for declaration in list_type_declarations(scope):
             if bindable.isdisjoint(map(read_entity_name, declaration.entities)):
                 continue
 
-            first, last = get_item_span(statement)
+            first, last = get_item_span(declaration.statement)
             changes.append(
                 Edit(first, last, _write_targets(declaration, bindable))
             )
