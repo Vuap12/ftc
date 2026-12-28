@@ -258,9 +258,12 @@ OUTPUT_DIR="$PWD/out-doctor" ./containers/run-docker.sh doctor
 SIF_FILE=/work/$USER/fortran.sif ./containers/run-apptainer.sh doctor
 ```
 
-Build on a worker. Set `CONTAINER_BUILD_TMPDIR` for Apptainer staging. The images package CUDA,
-GNU Fortran, C++, CGAL, FFTW, OpenBLAS, LAPACK, OpenSSL and the Python dependencies. `--arch auto` checks the
-allocated device. An incompatible target fails before the build. Confirm execution from the launch trace.
+Build on a worker. Set `CONTAINER_BUILD_TMPDIR` for Apptainer staging. Both images use Ubuntu 26.04 LTS
+and CUDA 13.4.3. GPU runs need a Turing or newer GPU and a
+[CUDA 13-compatible driver](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html).
+The images include GNU Fortran, C++, CGAL, FFTW, OpenBLAS, LAPACK, OpenSSL and the Python dependencies.
+`--arch auto` checks the allocated device. An incompatible target fails before the build.
+Confirm execution from the launch trace.
 
 - **Images built from an older checkout** must be rebuilt. They lack OpenSSL, which every `--elmm`
   description needs, and CGAL, which `cut-cells` needs.

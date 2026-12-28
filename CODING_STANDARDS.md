@@ -7,6 +7,26 @@ See [Markdown](#markdown) for repository docs.
 
 Write for a Python reader new to FTC. Use [glossary terms](GLOSSARY.md) in place of repeated explanations.
 
+## Clarity and consistency
+
+Choose the simplest correct implementation a reader can follow. In documentation, keep the details
+readers need for the task. Use an example when it makes a rule easier to apply.
+
+- **Related cases** — Apply the same rule to equivalent cases. Use consistent names, formatting and
+  structure. Explain what makes an exception necessary.
+- **Functions** — Extract a step when its name lets readers follow the caller without reading the details.
+  Keep steps together when readers would have to follow a chain of calls to understand one decision.
+- **Repetition** — Give a shared decision one implementation. In tests, share repeated setup and
+  keep each case's inputs next to its expected results.
+- **Assumptions** — Keep each assumption in one place. Read configurable values from the settings
+  that define them. For example, the standards checker reads `max-doc-length` from `pyproject.toml`.
+- **Performance** — Choose data structures and algorithms that fit the expected operations and
+  input sizes. Avoid unnecessary work and allocations. When clarity and performance compete,
+  explain the choice in a comment or docstring. Describe the trade-off and any timing or memory
+  measurements in the related issue or PR.
+- **Completeness** — Handle every case required for correct behavior. Document the steps and
+  assumptions readers need to understand why the code works.
+
 ## Formatting and lint
 
 Wrap comments and docstrings at 80 columns, including trailing comments.
@@ -89,17 +109,21 @@ def write_declaration_source(type_spec: str) -> Source:
     """
 ```
 
-## Base compiler decisions on Fortran rules
+## Treat equivalent Fortran forms alike
 
-Name the fact that justifies the decision. Check whether the compiler already establishes it. Keep the rule in
-one place and let each use decide what to do when the fact is unknown.
+Identify the property that matters for a compiler decision. Check whether the compiler already
+establishes it. Keep the rule in one place and let each caller decide how to handle an unknown result.
 
-When reviewing a special case, ask which change to the example should change the decision. Test an equivalent
-form and a nearby case where the rule no longer applies.
+When reviewing a special case, ask what change to the input should change the decision. Test both
+an equivalent form and a nearby case where the rule no longer applies.
 
-For example, a rewrite that requires a loop to count by one can use the same proof for `do i = 1, n` and
-`do i = 1, n, 1`. The proof fails for `do i = 1, n, 2`. If the step is unknown, the rewrite needs a check
-or must leave the loop alone.
+> **Example — A rewrite that requires a loop step of one**
+>
+> - `do i = 1, n` — The step defaults to one.
+> - `do i = 1, n, 1` — The explicit step meets the same requirement.
+> - `do i = 1, n, 2` — The step is two. Leave the loop unchanged.
+> - `do i = 1, n, step` — If the step is unknown, generate a runtime check so the rewritten loop
+>   runs only when `step == 1`, or leave the loop unchanged.
 
 ## The plain expression over the special case
 
@@ -176,8 +200,8 @@ Why: a verb tells the reader what calling the function does, where a noun such a
 
 ## Fortran built in Python reads like the file
 
-Code that builds Fortran source writes it as a multi-line `dedent(f"""...""")` string whose lines are the lines of
-the file, not as pieces joined with `\n`.
+Keep large static inputs and complete applications in [separate source files](#compiler-test-sources).
+When Python generates Fortran, use a multiline `dedent(f"""...""")` string with one line per source line.
 
 Why: the reader sees the Fortran as it will appear in the file, without assembling it in their head.
 
@@ -256,9 +280,13 @@ A loop setting `f`'s result cannot become an entry.
 
 ## Markdown
 
-When describing several items, prefer a list or table over a paragraph.
-Aim to lead each item or row with what readers will look for, such as a command or option,
-then describe it briefly.
+Make the subject easy to find.
+
+- **Paragraphs** — Lead with the main idea.
+- **Code** — Put inline code such as `--help` in backticks.
+- **Lists and tables** — Prefer a list or table for several items. Lead each item or row with what
+  readers look for, such as a command or option, then describe it briefly.
+- **Emphasis** — Use **bold** or _italics_ when they help readers spot a key point.
 
 ### READMEs
 
