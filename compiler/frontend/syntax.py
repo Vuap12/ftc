@@ -361,10 +361,30 @@ class _Block(Enum):
 # statement.
 _MAIN_PROGRAM = "fparser2:main_program"
 
+
+def _write_parentheses_pattern(depth: int) -> str:
+    """
+    Write the pattern of a pair of parentheses that holds other pairs, nested
+    up to ``depth`` pairs in all.
+
+    A parenthesis in a character literal counts as text. The pattern matches a
+    text in one way only, so that a search over many pairs stays fast.
+    """
+    pattern = r"(?!)"
+    for _ in range(depth):
+        pattern = rf"""\((?:[^()'"]|'[^']*'|"[^"]*"|{pattern})*+\)"""
+    return pattern
+
+
+# More than the type spec of a function nests.
+_PARENTHESES = _write_parentheses_pattern(8)
+
 # A FUNCTION or SUBROUTINE statement, after the words and type spec before
 # the keyword: ``pure real(kind(1d0)) function scale(x)`` gives ``scale``.
+# No blank has to follow a parenthesis: ``real(8)function scale(x)``.
 _HEADER = re.compile(
-    r"(?:\w+\s*(?:\*\s*(?:\d+|\(.*\))|\(.*\))?\s+)*"
+    rf"(?:\w+\s*(?:\*\s*(?:\d+|{_PARENTHESES})|{_PARENTHESES})?"
+    r"(?:\s+|(?<=\))))*"
     r"(?:function|subroutine)\s+(\w+)"
 )
 
@@ -375,6 +395,13 @@ _END = re.compile(
     r"|block\s*data|block|type)(?:\s+\w+)?"
     r"|interface(?:\s+\w+|\s*(?:operator|assignment|read|write)\s*\(.*\))?)?"
 )
+
+# A statement that may end a main program without a PROGRAM statement.
+# It may have a name, since an included file may hold the PROGRAM statement.
+_END_PROGRAM = re.compile(r"end(?:\s*program(?:\s+\w+)?)?")
+
+# An INCLUDE line read as a statement: ``include 'grid.inc'``.
+_INCLUDE = re.compile(r"include\s*['\"]")
 
 # The statements that open a unit with a scope, and give its name.
 _UNITS = [
@@ -427,7 +454,7 @@ def _read_declarations(
     ``("flow",)``, and ``inner`` for ``("flow", "step")``.
 
     Empty where the statements that open and end units, routines and blocks
-    do not pair up.
+    do not pair up. An END that may be a whole main program needs no pair.
     """
     # The units, routines and blocks open at a statement, from the outermost:
     # for each one with a scope, the name of the scope.
@@ -441,10 +468,17 @@ def _read_declarations(
             continue
 
         statement = item.line.lower()
+
+        # An INCLUDE line outside every unit does not tell whether a main
+        # program begins.
+        if not open_blocks and _INCLUDE.match(statement):
+            continue
+
         if _END.fullmatch(statement):
-            if not open_blocks:
+            if open_blocks:
+                open_blocks.pop()
+            elif not _END_PROGRAM.fullmatch(statement):
                 return {}
-            open_blocks.pop()
             continue
 
         header = _HEADER.match(statement)
@@ -1696,6 +1730,16 @@ def require_header(node: Base) -> Base:
             f"A {kind_of(node)} without its SUBROUTINE or FUNCTION statement"
         )
     return header
+
+
+def get_end_name(unit: Base) -> str | None:
+    """
+    Get the name that the END of a program unit gives, as it is written.
+
+    It is ``Flow`` for ``end module Flow``, and None for a bare ``end``.
+    """
+    name = unit.content[-1].items[1]
+    return None if name is None else str(name)
 
 
 def get_routine_name(statement: Base, *, lower: bool = True) -> str:
