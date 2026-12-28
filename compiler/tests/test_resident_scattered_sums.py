@@ -701,6 +701,24 @@ def test_rank_associate_keeps_writes_in_scattered_sum(
     assert "assumed-rank" in rejected["reason"]
 
 
+def test_scattered_split_leaves_nest_with_masked_addition_whole():
+    masked = SOURCES.replace(
+        "  q(xi+1,yj,zk) =", "  if (xi > 0) q(xi+1,yj,zk) ="
+    )
+    assert masked != SOURCES
+    assert lower_scattered_sums(
+        masked, ["forcing::sources"], unordered=["*"]
+    ) == (masked, [])
+
+
+def test_nest_whose_copies_would_repeat_label_is_not_split():
+    labelled = SOURCES.replace("  xi = up(i)%xi", "10 xi = up(i)%xi")
+    assert labelled != SOURCES
+    assert lower_scattered_sums(
+        labelled, ["forcing::sources"], unordered=["*"]
+    ) == (labelled, [])
+
+
 def test_nest_whose_bound_another_name_changes_is_not_split():
     # p is another name for last: the first nest leaves last at 1, and the
     # second would count to that.

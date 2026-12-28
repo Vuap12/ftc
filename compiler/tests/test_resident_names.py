@@ -396,6 +396,31 @@ def test_array_is_allocatable_as_declaration_says():
         names.is_allocatable("c")
 
 
+def test_only_shape_and_storage_statements_change_known_declarations():
+    source = dedent("""\
+        module host
+        contains
+        subroutine s(n)
+        integer :: n, k
+        parameter (k = 1)
+        intent(in) :: n
+        real :: w, p, q, e, c, block
+        dimension w(k:n)
+        pointer :: p(:)
+        pointer (ip, q)
+        common /block/ c(2)
+        equivalence (c(k), e)
+        end subroutine
+        end module
+        """)
+    names = _read_names(source, "host::s", [])
+    assert narrow(names.find("w"), Declaration).bounds == "k:n"
+    for name in ("p", "c", "e"):
+        assert names.locate(name) is None
+    for name in ("n", "k", "q", "block"):
+        assert names.locate(name) is not None
+
+
 STORED = dedent("""\
     module host
     implicit none

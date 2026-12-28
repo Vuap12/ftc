@@ -39,6 +39,7 @@ from compiler.frontend.resolver import (
 )
 from compiler.frontend.syntax import (
     declares_routine_pointers,
+    find_header,
     find_kind_selector,
     find_parent_begun_by,
     find_parent_of_kind,
@@ -50,6 +51,7 @@ from compiler.frontend.syntax import (
     get_keyword_argument,
     get_literal_kind,
     get_module_name,
+    get_parent,
     get_reference_name,
     get_result_name,
     kind_of,
@@ -62,6 +64,7 @@ from compiler.frontend.syntax import (
     read_generic_binding,
     read_specific_binding,
     require_part,
+    walk_ancestors,
 )
 from compiler.frontend.uses import UseStatement, read_use_statement
 from compiler.resident.openmp_directives import list_threadprivate_names
@@ -69,12 +72,14 @@ from compiler.resident.routines import (
     Declaration,
     Routine,
     collect_escaping_names,
+    is_unit,
     list_dummy_names,
     list_names_in,
     list_written_in,
     normalize,
     read_chain_scope_name,
     read_declarations,
+    read_separate_attributes,
     read_unit_name,
 )
 
@@ -190,7 +195,7 @@ _EXPOSING_STATEMENTS = {
 
 # The type of an object of a derived type, as a normalized declaration writes
 # it, with the name of the type.
-_DERIVED = re.compile(r"(?:type|class)\((\w+)\)")
+DERIVED_TYPE = re.compile(r"(?:type|class)\((\w+)\)")
 
 # An intrinsic type, as a normalized declaration starts with it.
 _INTRINSIC_TYPE = re.compile(
@@ -227,7 +232,7 @@ def _read_type_name(located: Located) -> str | None:
     ``holder`` for what ``type(holder) :: h`` declares, and None for a variable
     of an intrinsic type.
     """
-    typed = _DERIVED.fullmatch(normalize(located.declaration.dtype))
+    typed = DERIVED_TYPE.fullmatch(normalize(located.declaration.dtype))
     return None if typed is None else typed[1]
 
 
@@ -522,44 +527,12 @@ def _read_object_name(item: Base) -> str:
     ).lower()
 
 
-def _read_elsewhere(node: Base) -> dict[str, dict[str, Base | None]]:
-    """
-    Read what the statements of ``ELSEWHERE`` in a scope give each name.
-
-    Each lower-case name has the array spec, or None, that a statement of each
-    kind gives it.
-    For ``dimension w(8)`` and ``target :: w, t``::
-
-        {"w": {"Dimension_Stmt": 8, "Target_Stmt": None},
-         "t": {"Target_Stmt": None}}
-
-    Each object of an EQUIVALENCE statement contributes its base variable
-    name, without an array spec.
-    The name of a COMMON block names no variable.
-    """
-    found: dict[str, dict[str, Base | None]] = {}
-    for statement in list_children(find_part(node, "Specification_Part")):
-        kind = kind_of(statement)
-        if kind in SHAPING:
-            given = get_array_specs(statement)
-        elif kind in ELSEWHERE:
-            given = dict.fromkeys(
-                map(_read_object_name, list_equivalence_objects(statement))
-            )
-        else:
-            continue
-
-        for name, spec in given.items():
-            found.setdefault(name, {})[kind] = spec
-    return found
-
-
 def _join_elsewhere(
     declared: Declaration | None, given: Mapping[str, Base | None]
 ) -> Declaration | None:
     """
     Join what a type declaration says of a name with what the statements of
-    ``ELSEWHERE`` give it (see ``_read_elsewhere``).
+    ``ELSEWHERE`` give it.
 
     A DIMENSION statement alone adds its bounds: ``real :: w`` and
     ``dimension w(8)`` say what ``real :: w(8)`` says.
@@ -611,16 +584,21 @@ def read_derived_types(node: Base) -> dict[str, DerivedType]:
 
         statement = require_part(definition, "Derived_Type_Stmt")
         (name,) = list_declared_names(statement)
-        found[name] = DerivedType(
-            read_declarations(definition),
-            get_extended_type(statement),
-            any(
-                kind_of(item) == "Private_Components_Stmt"
-                for item in list_children(definition)
-            ),
-            definition,
-        )
+        found[name] = read_derived_type(definition)
     return found
+
+
+def read_derived_type(definition: Base) -> DerivedType:
+    """Read what one derived type definition declares."""
+    return DerivedType(
+        read_declarations(definition),
+        get_extended_type(require_part(definition, "Derived_Type_Stmt")),
+        any(
+            kind_of(item) == "Private_Components_Stmt"
+            for item in list_children(definition)
+        ),
+        definition,
+    )
 
 
 def _collect_attributed(
@@ -738,7 +716,9 @@ def _read_scope(node: Base, names: ScopeNames) -> _Scope:
     the ``names`` that it names.
     """
     declared = read_declarations(node)
-    elsewhere = _read_elsewhere(node)
+    elsewhere = read_separate_attributes(
+        list_children(find_part(node, "Specification_Part")), ELSEWHERE
+    )
     return _Scope(
         saves_all=kind_of(node) == "Main_Program"
         or find_part(find_part(node, "Specification_Part"), "Save_Stmt")
@@ -1267,9 +1247,13 @@ class VisibleNames:
         """Find what this name means here."""
         return self.modules.resolver.find_meaning(self.list_scopes(), name)
 
-    def find_origins(self, name: str) -> Origins | None:
+    def find_origins(
+        self, name: str, *, type_name: bool = False
+    ) -> Origins | None:
         """Find each meaning this name may have here."""
-        return self.modules.resolver.find_origins(self.list_scopes(), name)
+        return self.modules.resolver.find_origins(
+            self.list_scopes(), name, type_name=type_name
+        )
 
     def find_exposure(
         self, name: str, *, include_common: bool = True
@@ -1359,6 +1343,34 @@ class VisibleNames:
     def enter_declaring(self, origin: Declared) -> VisibleNames:
         """Look up names where a declaration gets its meaning."""
         return self.enter(self.modules.resolver.find_declaring_node(origin))
+
+    def enter_declaration(self, origin: Declared) -> VisibleNames:
+        """
+        Look up names where the declaration of a variable is written.
+
+        That is where it gets its meaning, except in the body of ``module
+        procedure run``: an interface declares its dummy arguments and result,
+        and the body may give their type names another meaning.
+        """
+        declaring = self.enter_declaring(origin)
+        node = declaring.list_scopes()[0]
+        header = find_header(node)
+
+        # The body shares the **Header** with the interface that holds it.
+        if header is None or (interface := get_parent(header)) is node:
+            return declaring
+
+        inherited = {*list_dummy_names(node)}
+        if kind_of(header) == "Function_Stmt":
+            inherited.add(get_result_name(header))
+        if interface is None or origin.name not in inherited:
+            return declaring
+
+        unit = next(filter(is_unit, walk_ancestors(interface)))
+        host = declaring.enter(unit)
+        return VisibleNames(
+            (interface, *host.chain), host.qualified, self.modules
+        )
 
     def enter(self, node: Base) -> VisibleNames:
         """Look up names from an enclosing scope or a module."""

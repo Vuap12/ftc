@@ -300,21 +300,59 @@ def test_arrays_handed_whole_are_tested_together(tmp_path):
     assert "call both(fort_copy1, fort_copy2)" in pair
 
 
-def test_array_that_is_neither_pointer_nor_target_keeps_its_temporary_alone(
-    tmp_path,
-):
-    # A dummy without INTENT gets no TARGET in the resident source: no pointer
-    # may point at it.
-    untargeted = WORK.replace(
-        "    real(8), intent(inout) :: y(-1:, -1:)\n",
-        "    real(8) :: y(-1:, -1:)\n",
+def declare_middle_argument(declaration):
+    """Replace the declaration of y and leave the call to scale in place."""
+    return WORK.replace(
+        "    real(8), intent(inout) :: y(-1:, -1:)", indent(declaration, "    ")
     )
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "real(8), target :: y(:,:)",
+        dedent("""\
+            real(8) :: y(:,:), w
+            TaRgEt :: w(4), Y"""),
+        "real(8), pointer :: y(:,:)",
+        dedent("""\
+            real(8) :: y(:,:)
+            PoInTeR :: y"""),
+    ],
+)
+def test_target_or_pointer_allows_contiguity_test(tmp_path, declaration):
+    work = declare_middle_argument(declaration)
+    calls = dedent("""\
+        shared => a
+        call middle(shared)""")
+    result, text = prepare_work(tmp_path, calls, work=work)
+    middle = read_routine_text(text, "middle")
+    assert "is_contiguous(y)" in middle
+    assert "fort_contig1 => y" in middle
+    dump_compiled_tree(result, tmp_path, "work.f90")
+
+
+@pytest.mark.parametrize("bound", [None, "4", "size(y,1)"])
+def test_array_without_pointer_or_target_keeps_only_its_temporary(
+    tmp_path, bound
+):
+    # A dummy without INTENT gets no TARGET, even when it gives w its size.
+    declaration = "real(8) :: y(-1:, -1:)"
+    if bound is not None:
+        declaration = dedent(f"""\
+            {declaration}
+            real(8) :: w
+            target :: w({bound})""")
+
+    untargeted = declare_middle_argument(declaration)
     result, text = prepare_work(tmp_path, "call middle(a)", work=untargeted)
+    dump_compiled_tree(result, tmp_path, "work.f90")
     assert [
         (row["untested"], row["temporaries"]) for row in result["copies"]
     ] == [("y is neither a pointer nor a target", True)]
     middle = read_routine_text(text, "middle")
     assert "is_contiguous" not in middle
+    assert "=> y" not in middle
     assert "call scale(fort_copy1)" in middle
     assert "unless" not in result["audit"][0]
 
@@ -728,38 +766,78 @@ def test_binding_passes_object_at_named_dummy_and_copies_other_arguments(
         ("inout", "x(i, j) = 2 * x(i, j)"),
     ],
 )
-def test_unrelated_binding_cannot_replace_writers_argument(
+def test_ambiguous_binding_cannot_replace_writers_argument(
     tmp_path, intent, statement
 ):
-    work = write_ambiguous_binding(intent, statement)
+    work = write_two_bindings("box", intent, statement, narrows=False)
     result, text = prepare_work(tmp_path, "call middle(a(::2,:))", work=work)
     (copy,) = result["copies"]
     assert "leave" in copy
     middle = read_routine_text(text, "middle")
     assert middle.index("resident%end_epoch()") < middle.index(
-        "call b%scale(y)"
+        "call one%scale(y)"
     )
     assert "fort_copy" not in middle
 
 
+def test_receiver_type_selects_descriptor_or_copy(tmp_path):
+    def prepare_receiver(type_name):
+        work = write_two_bindings(
+            type_name, "inout", "x(i, j) = 2 * x(i, j)", narrows=True
+        )
+        result, text = prepare_work(
+            tmp_path / type_name, "call middle(a(::2,:))", work=work
+        )
+        return result["copies"], read_routine_text(text, "middle")
+
+    # write_y takes the descriptor of y.
+    copies, middle = prepare_receiver("box")
+    assert copies == []
+    assert "fort_copy" not in middle
+    assert "resident%end_epoch()" not in middle
+
+    (copy,), middle = prepare_receiver("unrelated")
+    assert copy["callees"] == ["work::scale"]
+    assert "call b % scale(fort_copy1)" in middle
+    assert "y = fort_copy1" in middle
+
+
 def test_keyword_excludes_unrelated_writer_from_copy_plan(tmp_path):
-    work = write_ambiguous_binding(
-        "inout", "x(i, j) = 2 * x(i, j)", writer_dummy="dest"
-    )
-    work = work.replace("type(box) :: b", "type(unrelated) :: b").replace(
-        "call b%scale(y)", "call b%scale(x=y)"
-    )
+    work = write_two_bindings(
+        "unrelated",
+        "inout",
+        "x(i, j) = 2 * x(i, j)",
+        narrows=False,
+        writer_dummy="dest",
+    ).replace("call one%scale(y)", "call one%scale(x=y)")
     result, text = prepare_work(tmp_path, "call middle(a(::2,:))", work=work)
     (copy,) = result["copies"]
     assert copy["callees"] == ["work::scale"]
     middle = read_routine_text(text, "middle")
-    assert "call b % scale(x=fort_copy1)" in middle
+    assert "call one % scale(x=fort_copy1)" in middle
     assert "y = fort_copy1" in middle
 
 
-def write_ambiguous_binding(intent, statement, *, writer_dummy="x"):
-    """One binding writes through a descriptor. Another takes a copy."""
-    declarations = dedent("""\
+def write_two_bindings(
+    type_name, intent, statement, *, narrows, writer_dummy="x"
+):
+    """
+    One binding writes through a descriptor. Another takes a copy.
+
+    Unless ``narrows``, SELECT TYPE binds the Receiver, which may run both.
+    """
+    if narrows:
+        receiver = f"type({type_name})"
+        call = "call b%scale(y)"
+    else:
+        receiver = f"class({type_name}), allocatable"
+        call = dedent("""\
+            if (.not. allocated(b)) allocate(b)
+            select type (one => b)
+            class default
+            call one%scale(y)
+            end select""")
+    declarations = dedent(f"""\
         type box
         contains
           procedure, nopass :: scale => write_y
@@ -768,7 +846,7 @@ def write_ambiguous_binding(intent, statement, *, writer_dummy="x"):
         contains
           procedure, nopass :: scale
         end type
-        type(box) :: b
+        {receiver} :: b
         real(8), pointer""")
     writer = dedent(f"""\
         subroutine write_y({writer_dummy})
@@ -777,7 +855,7 @@ def write_ambiguous_binding(intent, statement, *, writer_dummy="x"):
         end subroutine""")
     work = (
         WORK.replace("real(8), pointer", declarations)
-        .replace("call scale(y)", "call b%scale(y)")
+        .replace("call scale(y)", call)
         .replace("intent(inout) :: x", f"intent({intent}) :: x")
         .replace("x(i, j) = 2 * x(i, j)", statement)
     )

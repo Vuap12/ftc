@@ -1822,7 +1822,7 @@ def prepare(
       statements, each ``inlined`` or with the ``reason`` it stays a call;
     - ``helpers``: the rewrites of the routines the selected ones call (see
       ``compiler.resident.helpers``);
-    - ``section_operations``: the statements of nests whose array operations of
+    - ``section_operations``: the statements whose array operations of
       run-time extent became loops, or the ``reason`` they stay (see
       ``lower_section_operations``);
     - ``array_statements``: the array assignments outside loops in the selected

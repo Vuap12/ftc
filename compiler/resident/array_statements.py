@@ -86,7 +86,7 @@ from compiler.resident.routines import (
     normalize,
     read_line_span,
 )
-from compiler.scopes.resident_syntax import is_whole_axis
+from compiler.scopes.resident_syntax import MANY_ASSIGNING, is_whole_axis
 
 from .forms import Form, parse_strict_form
 from .names import (
@@ -930,22 +930,33 @@ class _Assignment(NamedTuple):
     statement: Base
 
 
-def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
+def _list_outside_nests(nodes: Iterable[Base]) -> Iterator[Base]:
     """
-    List the assignments that stand in no nest.
+    List the statements and constructs that stand in no nest.
 
     Those are the ones outside every loop, in IF branches too, and those in the
-    body of a loop that holds a nest beside other statements: such a loop
-    runs around nests, and an array assignment in its body is one more of them.
+    body of a loop that holds a nest beside other statements. Other constructs,
+    such as WHERE, are listed whole.
     """
     for node in nodes:
+        if kind_of(node) == "If_Construct":
+            yield from _list_outside_nests(node.content)
+        elif (loop := Loop.match(node)) is None:
+            yield node
+        elif loop.runs_around_nests():
+            yield from _list_outside_nests(node.content)
+
+
+def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
+    """
+    List the assignments that stand in no nest (see ``_list_outside_nests``).
+
+    A loop that holds a nest beside other statements runs around nests, and an
+    array assignment in its body is one more of them.
+    """
+    for node in _list_outside_nests(nodes):
         kind = kind_of(node)
-        if kind == "If_Construct":
-            yield from _list_assignments(node.content)
-        elif (loop := Loop.match(node)) is not None:
-            if loop.runs_around_nests():
-                yield from _list_assignments(node.content)
-        elif kind == "If_Stmt" and kind_of(node.items[1]) == "Assignment_Stmt":
+        if kind == "If_Stmt" and kind_of(node.items[1]) == "Assignment_Stmt":
             yield _Assignment(node, node.items[0], node.items[1])
         elif kind in {"Assignment_Stmt", "Where_Stmt"}:
             yield _Assignment(node, None, node)
@@ -1113,8 +1124,8 @@ _TYPE_KEEPING = frozenset(
 
 class SectionOperationRecord(Place):
     """
-    A statement in a nest that operates on sections of run-time extent: what
-    became loops, or why it stays.
+    A statement that operates on sections of run-time extent: what became
+    loops, or why it stays.
     """
 
     # The name of each reduction that became loops, such as ``sum``, and
@@ -1751,6 +1762,23 @@ def _is_in_nest(node: Base, top: Base) -> bool:
     )
 
 
+def _require_loops_allowed(node: Base, top: Base) -> None:
+    """
+    Raise ``Unchanged`` for a statement in a WHERE or FORALL below ``top``.
+
+    Fortran allows no loop there.
+    """
+    for above in takewhile(
+        lambda above: above is not top, walk_ancestors(node)
+    ):
+        kind = kind_of(above)
+        if kind in MANY_ASSIGNING:
+            name = kind.partition("_")[0].upper()
+            raise Unchanged(
+                f"it stands in a {name} construct, which allows no loop"
+            )
+
+
 def lower_section_operations(
     text: str, routines: RoutinePatterns, sources: Sequence[str] = ()
 ) -> tuple[str, list[SectionOperationRecord]]:
@@ -1790,7 +1818,9 @@ def lower_section_operations(
     ALL, and a SUM or DOT_PRODUCT of integers), a ``!$fort reduction`` line
     before the nest says so; the order of a sum of reals is the source's to
     leave free. An array assignment there is ``lower_array_statements``'s,
-    and a loop that calls a routine is host code.
+    and a loop that calls a routine is host code. WHERE and FORALL constructs
+    allow no loop, so their assignments stay. The one-line forms stay without
+    a record.
 
     Only the selected routines of the source ``text`` are rewritten:
     ``routines`` are ``module::name`` values or globs, as in a selection.
@@ -1809,12 +1839,16 @@ def lower_section_operations(
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
 
-        # The statements that stand in no nest, by their ids.
-        outside = {
-            id(item)
-            for found in _list_assignments(execution.content)
-            for item in (found.node, found.statement)
-        }
+        # The statements outside every nest, by their ids.
+        # Those in WHERE and FORALL constructs are kept apart.
+        outside: set[int] = set()
+        in_constructs: set[int] = set()
+        for item in _list_outside_nests(execution.content):
+            if kind_of(item) in MANY_ASSIGNING:
+                in_constructs.update(id(inner) for inner in walk(item))
+            else:
+                outside.add(id(item))
+
         integers: list[str] = []
         declarations: list[str] = []
         for node in walk(execution):
@@ -1827,7 +1861,7 @@ def lower_section_operations(
 
             # A statement of its own: not the action of a one-line IF (taken
             # with it), WHERE or FORALL.
-            nested = id(node) not in outside
+            nested = id(node) not in outside and id(node) not in in_constructs
             if (
                 kind_of(statement) != "Assignment_Stmt"
                 or getattr(node, "item", None) is None
@@ -1847,13 +1881,29 @@ def lower_section_operations(
                     indent + (INDENT if condition is not None else ""),
                     nested,
                 )
-                if written is not None and (
-                    getattr(node.item, "label", None) is not None
-                    or shares_lines(lines[first - 1 : last])
+
+                # ``lower_array_statements`` does not look into WHERE and
+                # FORALL constructs.
+                # A section assignment in one beside a nest is written as in a
+                # nest, only to record why it stays.
+                if (
+                    written is None
+                    and id(node) in in_constructs
+                    and _is_in_nest(node, execution)
                 ):
-                    raise Unchanged(
-                        "it is labelled or shares its line with another statement"
+                    nested = True
+                    written = _write_section_statement(
+                        statement, names, numbers, indent, nested
                     )
+
+                if written is not None:
+                    _require_loops_allowed(node, execution)
+                    if getattr(
+                        node.item, "label", None
+                    ) is not None or shares_lines(lines[first - 1 : last]):
+                        raise Unchanged(
+                            "it is labelled or shares its line with another statement"
+                        )
             except Unchanged as reason:
                 # The numbers that the statement took are free again.
                 # It is recorded only where it holds such an operation.

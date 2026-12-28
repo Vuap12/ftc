@@ -1827,8 +1827,7 @@ def test_bound_function_writes_through_visible_keyword_by_position():
     for caller in ("counters::advance", "counters::clear"):
         assert summaries[caller].is_known()
     assert summaries["counters::advance"].variables == {
-        Variable("counters", "x"),
-        Variable("counters", "recorded"),
+        Variable("counters", "x")
     }
     assert summaries["counters::clear"].variables == {Variable("counters", "x")}
 

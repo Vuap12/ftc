@@ -61,7 +61,8 @@ INQUIRIES = frozenset(
 )
 
 # The statements that open the parts of a construct whose own statements are
-# host code. A BLOCK evaluates specification expressions on entry, so
+# host code.
+# A BLOCK evaluates specification expressions on entry, so
 # their Host access must precede the BLOCK and all its declarations.
 CONSTRUCT_HEADERS = frozenset(
     {

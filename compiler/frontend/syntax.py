@@ -972,6 +972,19 @@ def get_assignment_value(statement: Base) -> Base:
     return statement.items[2]
 
 
+def get_condition(statement: Base) -> Base:
+    """
+    Read the condition of an IF statement, or of the IF or ELSE IF that opens a
+    branch: ``n > 0`` of ``if (n > 0) then``.
+    """
+    return statement.items[0]
+
+
+def get_conditional_statement(statement: Base) -> Base:
+    """Read what an IF statement runs: ``x = 1`` of ``if (n > 0) x = 1``."""
+    return statement.items[1]
+
+
 def get_pointer_target(statement: Base) -> Base:
     """
     Read the target of a pointer assignment statement: ``b`` in ``p => b``.
@@ -1472,19 +1485,6 @@ def list_constant_names(statement: Base) -> list[str]:
     ]
 
 
-def list_cray_pointees(statement: Base) -> list[str]:
-    """
-    List the lower-case names that a Cray POINTER statement gives storage:
-    ``["w", "v"]`` for ``pointer (ip, w), (iq, v(4))``.
-    """
-    _keyword, pairs = statement.items
-    pointees = [pair.items[1] for pair in list_children(pairs)]
-    return [
-        str(item if kind_of(item) == "Name" else item.items[0]).lower()
-        for item in pointees
-    ]
-
-
 def list_implicit_statements(spec: Base | None) -> Iterator[Base]:
     """Yield IMPLICIT statements of this specification, excluding interfaces."""
     for item in list_children(find_part(spec, "Implicit_Part")):
@@ -1830,20 +1830,25 @@ def list_common_blocks(statement: Base) -> list[CommonBlock]:
 
 def get_array_specs(statement: Base) -> dict[str, Base | None]:
     """
-    Read the lower-case names that a DIMENSION, ALLOCATABLE, TARGET, POINTER
-    or COMMON statement names, each with the array spec it gives, or None.
+    Read the lower-case names and array specs of a separate statement.
 
-    ``{"c": 4, "q": None}`` for ``common /work/ c(4), q``.
+    DIMENSION, ALLOCATABLE, TARGET and POINTER list variables directly.
+    COMMON lists them by block (``{"c": 4, "q": None}`` for
+    ``common /work/ c(4), q``). A Cray POINTER gives the pointee's shape.
     """
-    entities = (
-        [
+    kind = kind_of(statement)
+    if kind == "Common_Stmt":
+        entities = [
             entity
             for block in list_common_blocks(statement)
             for entity in block.objects
         ]
-        if kind_of(statement) == "Common_Stmt"
-        else list_children(statement.items[-1])
-    )
+    elif kind == "Cray_Pointer_Stmt":
+        _keyword, pairs = statement.items
+        entities = [pair.items[1] for pair in list_children(pairs)]
+    else:
+        entities = list_children(statement.items[-1])
+
     specs: dict[str, Base | None] = {}
     for entity in entities:
         # A name alone, or a name and its array spec: in a tuple for a
@@ -1886,7 +1891,7 @@ class AttributeStatements:
         return self.names_by_kind.get("Contiguous_Stmt", set())
 
 
-def _read_attribute_specs(statement: Base) -> dict[str, Base | None]:
+def read_dummy_attributes(statement: Base) -> dict[str, Base | None]:
     """Read each Dummy name in order and any shape its statement gives."""
     kind = kind_of(statement)
     if kind in ARRAY_ATTRIBUTES:
@@ -1900,7 +1905,7 @@ def read_attribute_statements(spec: Base | None) -> AttributeStatements:
     """Collect names and assumed ranks given by separate Dummy attributes."""
     attributes = AttributeStatements()
     for statement in list_children(spec):
-        if specs := _read_attribute_specs(statement):
+        if specs := read_dummy_attributes(statement):
             kind = kind_of(statement)
             attributes.names_by_kind.setdefault(kind, set()).update(specs)
             attributes.assumed_rank.update(
@@ -1932,7 +1937,7 @@ def _inherit_declarations(header: Base) -> Iterator[Base]:
         }:
             declared = list_declared_names(statement)
         else:
-            declared = list(_read_attribute_specs(statement))
+            declared = list(read_dummy_attributes(statement))
 
         if names.isdisjoint(declared):
             continue

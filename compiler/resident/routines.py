@@ -27,6 +27,7 @@ from compiler.frontend.syntax import (
     find_entity_shape,
     find_header,
     find_part,
+    get_array_specs,
     get_designator,
     get_literal_kind,
     get_module_name,
@@ -37,10 +38,14 @@ from compiler.frontend.syntax import (
     join_module_routine,
     kind_of,
     list_children,
+    list_constant_names,
     list_dummy_argument_names,
+    list_equivalence_objects,
     list_written_in,
     parse_fortran,
     read_attribute_statements,
+    read_base_name,
+    read_dummy_attributes,
     require_part,
     walk_ancestors,
     walk_nodes,
@@ -1034,6 +1039,46 @@ def list_type_declarations(node: Base) -> Iterator[TypeDeclaration]:
         for statement in list_children(find_part(node, "Specification_Part"))
         if kind_of(statement) == "Type_Declaration_Stmt"
     )
+
+
+def read_attributed_names(statement: Base) -> Mapping[str, Base | None]:
+    """
+    Read the lower-case names that a separate statement gives an attribute or
+    a shape.
+
+    Each has the array spec that the statement gives it, or None.
+    A type declaration and other statements give no names.
+    """
+    kind = kind_of(statement)
+    if kind == "Parameter_Stmt":
+        return dict.fromkeys(list_constant_names(statement))
+    if kind == "Equivalence_Stmt":
+        return dict.fromkeys(
+            map(read_base_name, list_equivalence_objects(statement))
+        )
+    if kind in {"Common_Stmt", "Cray_Pointer_Stmt"}:
+        return get_array_specs(statement)
+    return read_dummy_attributes(statement)
+
+
+def read_separate_attributes(
+    statements: Iterable[Base], kinds: Container[str] | None = None
+) -> dict[str, dict[str, Base | None]]:
+    """
+    Read the separate statements of the selected kinds by lower-case name.
+
+    Each kind gives its array spec or None. For ``target :: w(n), t``, only
+    ``w`` and ``t`` have a Target_Stmt, and only ``w`` has an array spec.
+    """
+    found: dict[str, dict[str, Base | None]] = {}
+    for statement in statements:
+        kind = kind_of(statement)
+        if kinds is not None and kind not in kinds:
+            continue
+
+        for name, spec in read_attributed_names(statement).items():
+            found.setdefault(name, {})[kind] = spec
+    return found
 
 
 def _list_component_definitions(definition: Base) -> Iterator[TypeDeclaration]:
