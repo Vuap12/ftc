@@ -1345,7 +1345,7 @@ class MatchedCall(NamedTuple):
 def match_arguments(
     call: Call, dummies: Sequence[str], callee: Callee
 ) -> dict[str, Base] | None:
-    """Match a call to one interface by position, keyword and passed object."""
+    """Match a call to one interface by position, keyword and receiver."""
     associated: dict[str, Base] = {}
     for value, name in pair_call_arguments(dummies, call.actuals, callee):
         if name is None:
@@ -2398,12 +2398,27 @@ def _may_be_same_type(left: Base, right: Base) -> bool:
     )
 
 
+def _is_input_pointer(
+    body: Base, name: str, declaration: Declaration | None
+) -> bool:
+    """An INTENT(IN) pointer can also take a valid pointer target."""
+    if declaration and "intent(in)" in normalize(declaration.attributes):
+        return True
+    return any(
+        kind_of(statement) == "Intent_Stmt"
+        and name in list_entity_names(statement)
+        and normalize(statement).startswith("intent(in)")
+        for statement in list_specification_statements(body)
+    )
+
+
 def has_type_mismatch(
     arguments: Mapping[str, Base],
     at: Base,
     scopes: Scopes,
     callee: VisibleNames,
     dummies: Sequence[str],
+    types: SourceTypes,
 ) -> bool:
     """
     Rule out an overload even when some argument types are unknown.
@@ -2412,17 +2427,36 @@ def has_type_mismatch(
     callback whose characteristics are unknown. Kinds can be aliases.
     """
     body = callee.innermost
-    declared = callee.modules.read_scope(body).variables
+    declared = callee.modules.read_scope(body)
     missing = set(dummies) - arguments.keys()
     if missing and missing.difference(_list_optional_names(body)):
         return True
 
     elemental = "elemental" in list_prefix_specs(read_header(body))
     for name, actual in arguments.items():
-        dummy = declared.get(name)
+        value = get_actual_value(actual)
+        if kind_of(value) == "Name" and (
+            name in declared.allocatables or name in declared.pointers
+        ):
+            origin = scopes.find_declaration(str(value).lower(), at)
+            if origin is not None:
+                source = scopes.names.modules.read_declaring(origin)
+                if (
+                    name in declared.allocatables
+                    and origin.name in source.pointers
+                ):
+                    return True
+                if (
+                    name in declared.pointers
+                    and origin.name in source.allocatables
+                    and not _is_input_pointer(
+                        body, name, declared.declarations.get(name)
+                    )
+                ):
+                    return True
+        dummy = declared.variables.get(name)
         if dummy is None:
             continue
-        value = get_actual_value(actual)
         given = _read_actual_type(value, at, scopes)
         if given is None:
             continue
@@ -2444,18 +2478,17 @@ def has_type_mismatch(
         actual_type = given.derived
         if (expected_type and supplied) or (actual_type and wanted):
             return True
-        if (
-            expected_type
-            and actual_type
-            and given.owner is not None
-            and normalize(dummy.dtype).startswith("type(")
-        ):
+        if expected_type and actual_type and given.owner is not None:
             expected = _find_declared_type(callee, expected_type)
             received = _find_declared_type(given.owner, actual_type)
             if (
                 expected is not None
                 and received is not None
                 and not _may_be_same_type(received, expected)
+                and not (
+                    normalize(dummy.dtype).startswith("class(")
+                    and types.may_extend(received, expected)
+                )
             ):
                 return True
     return False

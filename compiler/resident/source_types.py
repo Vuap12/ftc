@@ -175,7 +175,7 @@ class SourceTypes:
             if each.derived.parent is None:
                 continue
 
-            each.parent = self._find_type(each.derived.parent, each.lookup)
+            each.parent = self.find_type(each.derived.parent, each.lookup)
 
             # A module that no source holds may bring any type of the sources,
             # so an unknown parent may be each of them.
@@ -185,7 +185,7 @@ class SourceTypes:
     def __iter__(self) -> Iterator[SourceType]:
         return iter(self._types.values())
 
-    def _find_type(self, name: str, lookup: VisibleNames) -> SourceType | None:
+    def find_type(self, name: str, lookup: VisibleNames) -> SourceType | None:
         """
         Find the type that a name means to a scope.
 
@@ -214,6 +214,15 @@ class SourceTypes:
             definition, lookup
         )
 
+    def may_extend(self, definition: Base, parent: Base) -> bool:
+        """Keep a CLASS candidate if the actual type has an unknown ancestor."""
+        found = self._types.get(id(definition))
+        if found is None:
+            return True
+        return found.extends_unknown() or any(
+            each.derived.definition is parent for each in found.list_chain()
+        )
+
     def read_object_type(
         self, type_spec: str, lookup: VisibleNames
     ) -> ObjectType | None:
@@ -228,7 +237,7 @@ class SourceTypes:
         if named is None:
             return None
 
-        found = self._find_type(named[1], lookup)
+        found = self.find_type(named[1], lookup)
         return (
             None
             if found is None

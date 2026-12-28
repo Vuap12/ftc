@@ -452,8 +452,8 @@ class _Scope(NamedTuple):
     # ``resolver.ScopeNames``).
     attributed: frozenset[str]
 
-    # The names given POINTER or TARGET by a type declaration or attribute
-    # statement.
+    # Attributes from type declarations and separate statements.
+    allocatables: frozenset[str]
     pointers: frozenset[str]
     targets: frozenset[str]
 
@@ -763,6 +763,9 @@ def _read_scope(node: Base, names: ScopeNames) -> _Scope:
             name: declaration.dtype for name, declaration in declared.items()
         },
         attributed=names.attributed,
+        allocatables=_collect_attributed(
+            declared, elsewhere, "allocatable", "Allocatable_Stmt"
+        ),
         pointers=_collect_attributed(
             declared, elsewhere, "pointer", "Pointer_Stmt"
         )

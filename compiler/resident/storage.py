@@ -644,15 +644,6 @@ class _Variable(NamedTuple):
     attributes: set[str]
 
 
-def _list_declarations(scope: Base) -> list[TypeDeclaration]:
-    """List the type declarations of a scope itself."""
-    return [
-        TypeDeclaration.read(statement)
-        for statement in list_scope_statements(scope)
-        if kind_of(statement) == "Type_Declaration_Stmt"
-    ]
-
-
 def _read_storage_attributes(scope: Base) -> dict[str, set[str]]:
     """
     Read the attributes that statements other than type declarations give each
@@ -751,7 +742,7 @@ def _read_variables(
     """
     separate = _read_storage_attributes(scope)
     found: dict[str, _Variable] = {}
-    for declaration in _list_declarations(scope):
+    for declaration in list_type_declarations(scope):
         # ``INTENT(IN)`` gives ``intent``.
         inline = {
             item.split("(")[0].strip().lower()
@@ -1043,7 +1034,7 @@ def write_targets(
                     unconditional.extend(_promote_targets(lines, scope, common))
 
         separate = set()
-        for declaration in _list_declarations(scope):
+        for declaration in list_type_declarations(scope):
             declared = {
                 read_entity_name(entity) for entity in declaration.entities
             }

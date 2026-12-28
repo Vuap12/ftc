@@ -301,6 +301,38 @@ def test_deferred_binding_agrees_with_overrides_only_in_its_type_family(
     assert texts["client.f90"].count("TARGET :: a(3)") == 2
 
 
+@pytest.mark.parametrize("method", ["send", "go", "mixed"])
+def test_deferred_callback_matches_without_visible_override(tmp_path, method):
+    module = dedent("""\
+        module client
+        use api
+        type, abstract :: parent
+        contains
+        procedure(apply_i), deferred, nopass :: send
+        procedure, nopass :: quiet
+        generic :: go => send
+        generic :: mixed => send, quiet
+        end type
+        abstract interface
+        subroutine apply_i(cb)
+        import work_i
+        procedure(work_i) :: cb
+        end subroutine
+        end interface
+        contains
+        {work}
+        subroutine quiet(n)
+        integer :: n
+        end subroutine
+        subroutine choose(obj)
+        class(parent) :: obj
+        call obj%{method}(work)
+        end subroutine
+        end module
+        """).format(work=WORK, method=method)
+    check_client(tmp_path, module)
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_unknown_call_keeps_possible_binding_but_c_interface_stays_unchanged(
     tmp_path,
@@ -349,24 +381,7 @@ def test_unknown_call_keeps_possible_binding_but_c_interface_stays_unchanged(
     ],
 )
 def test_unprepared_callback_can_forward_dummy_storage(tmp_path, imports):
-    api = dedent("""\
-        module api
-        type :: relay
-        contains
-        procedure,nopass :: send => unknown
-        end type
-        contains
-        subroutine unknown(cb,v)
-        interface
-        subroutine cb(w)
-        integer,intent(in),target :: w(3)
-        end subroutine
-        end interface
-        integer,intent(in),target :: v(3)
-        call cb(v)
-        end subroutine
-        end module
-        """)
+    api = (CALLBACKS / "relay.f90").read_text()
     name = "run" if "=>" in imports else "unknown"
     bound = "relay" in imports
     module = dedent(f"""\
@@ -1201,6 +1216,24 @@ class OverloadCase(NamedTuple):
 
 OVERLOADS = (
     OverloadCase("item", "flag", "type(beta) :: flag", "type(alpha)"),
+    OverloadCase("item", "flag", "class(beta) :: flag", "type(alpha)"),
+    OverloadCase("child", "flag", "class(beta) :: flag", "class(alpha)"),
+    OverloadCase(
+        "buffer", "flag", "real, pointer :: flag", "real, allocatable"
+    ),
+    OverloadCase("ptr", "flag", "real, allocatable :: flag", "real, pointer"),
+    OverloadCase(
+        "other_buffer",
+        "flag",
+        "real :: flag; pointer :: flag",
+        "real, allocatable",
+    ),
+    OverloadCase(
+        "other_ptr",
+        "flag",
+        "real :: flag; allocatable :: flag",
+        "real, pointer",
+    ),
     OverloadCase("(item)", "flag", "type(beta) :: flag", "type(alpha)"),
     OverloadCase("items(1)", "flag", "type(beta) :: flag", "type(alpha)"),
     OverloadCase("box%part", "flag", "type(beta) :: flag", "type(alpha)"),
@@ -1336,6 +1369,8 @@ def test_generic_callback_excludes_known_argument_mismatch(
         end type
         type :: beta
         end type
+        type, extends(alpha) :: extension
+        end type
         type :: wrapper
         type(alpha) :: part
         end type
@@ -1357,6 +1392,12 @@ def test_generic_callback_excludes_known_argument_mismatch(
         {implementation}
         subroutine choose(n)
         type(alpha) :: item,items(1)
+        type(extension) :: child
+        real, allocatable :: buffer
+        real, pointer :: ptr
+        real :: other_buffer, other_ptr
+        allocatable :: other_buffer
+        pointer :: other_ptr
         type(wrapper) :: box
         complex(8) :: c
         logical(8) :: mask(1)
