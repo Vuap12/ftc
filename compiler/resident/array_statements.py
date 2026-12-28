@@ -57,14 +57,19 @@ from fparser.two.utils import Base, walk
 
 from compiler.frontend.arguments import map_actual_arguments
 from compiler.frontend.syntax import (
+    find_parent_past,
+    get_assignment_target,
+    get_literal_kind,
     get_reference_name,
     kind_of,
     list_actual_arguments,
     list_children,
     parse_alone,
     walk_ancestors,
+    walk_nodes,
     walk_parent_pairs,
 )
+from compiler.frontend.uses import read_use_statement
 from compiler.resident.editing import (
     CHARACTER_LITERAL,
     INDENT,
@@ -72,6 +77,7 @@ from compiler.resident.editing import (
     Numbered,
     Prefix,
     read_indent,
+    rename_in_lines,
     shares_lines,
     wrap_statement,
 )
@@ -83,10 +89,16 @@ from compiler.resident.routines import (
     Rewrite,
     RoutinePatterns,
     collapse_blanks,
+    list_referenced_names,
     normalize,
     read_line_span,
 )
-from compiler.scopes.resident_syntax import MANY_ASSIGNING, is_whole_axis
+from compiler.scopes.resident_syntax import (
+    INQUIRIES,
+    MANY_ASSIGNING,
+    collect_other_names,
+    is_whole_axis,
+)
 
 from .forms import Form, parse_strict_form
 from .names import (
@@ -179,6 +191,7 @@ def _collect_operands(
     found: list[Base],
     scalar_arrays: set[str] | None = None,
     spread: bool = False,
+    reductions: Collection[str] = (),
 ) -> None:
     """
     Collect the array-valued references of an expression into ``found``.
@@ -202,7 +215,7 @@ def _collect_operands(
         return
 
     if kind == "Name":
-        if names.read_rank(str(node)):
+        if str(node).lower() not in reductions and names.read_rank(str(node)):
             found.append(node)
     elif kind == "Part_Ref":
         base = str(node.items[0])
@@ -221,7 +234,7 @@ def _collect_operands(
 
         for item in list_subscripts(node):
             if kind_of(item) != "Subscript_Triplet":
-                _require_scalar(item, names)
+                _require_scalar(item, names, reductions)
     elif kind == "Intrinsic_Function_Reference":
         function = str(node.items[0]).lower()
         if spread and function == "spread":
@@ -243,11 +256,15 @@ def _collect_operands(
                     f"the intrinsic {function} is called with a keyword"
                 )
 
-            _collect_operands(item, names, found, scalar_arrays, spread)
+            _collect_operands(
+                item, names, found, scalar_arrays, spread, reductions
+            )
     elif kind in ELEMENTWISE_OPERATIONS:
         for item in node.items:
             if item is not None:
-                _collect_operands(item, names, found, scalar_arrays, spread)
+                _collect_operands(
+                    item, names, found, scalar_arrays, spread, reductions
+                )
     else:
         raise Unchanged(
             "a part of the statement is neither a scalar nor an array of this file: "
@@ -255,13 +272,15 @@ def _collect_operands(
         )
 
 
-def _require_scalar(node: Base, names: Names) -> None:
+def _require_scalar(
+    node: Base, names: Names, reductions: Collection[str]
+) -> None:
     """
     Check that a subscript names no whole array or section, as ``a(list, 1)``
     does with the array ``list``.
     """
     found: list[Base] = []
-    _collect_operands(node, names, found)
+    _collect_operands(node, names, found, reductions=reductions)
     if found:
         raise Unchanged(
             "an array is used as a subscript: " + collapse_blanks(node)
@@ -364,6 +383,7 @@ def write_nest(
     prefix: str = Prefix.ARRAY_NEST,
     shaped: Collection[str] = (),
     otherwise: Sequence[str] | None = None,
+    reductions: Collection[str] = (),
 ) -> LoopNest | None:
     """
     Write the nest of one array assignment or WHERE statement.
@@ -385,6 +405,9 @@ def write_nest(
     of each element: ``if (<mask of the element>) <assignment>``.
     The statement evaluates the mask before it assigns any element, so the mask
     may read of the assigned array only the element that is assigned.
+
+    ``reductions`` names the scalars that replace reductions in the value.
+    Their declarations will be added only once the statement has its loops.
 
     ``shaped`` are the allocatable arrays whose shape no assignment changes.
     Any other allocatable array that is assigned as a whole may get the shape
@@ -427,7 +450,9 @@ def write_nest(
     _collect_operands(target, names, [])
     operands: list[Base] = []
     scalar_arrays: set[str] = set()
-    _collect_operands(value, names, operands, scalar_arrays)
+    _collect_operands(
+        value, names, operands, scalar_arrays, reductions=reductions
+    )
     masking: list[Base] = []
     if mask is not None:
         _collect_operands(mask, names, masking, scalar_arrays)
@@ -1629,10 +1654,72 @@ def _list_outermost_reductions(value: Base) -> list[Base]:
     ]
 
 
+def _list_section_numbers(source_names: Iterable[str]) -> set[int]:
+    """
+    Reserve the numbers of source names like fort_aop1 and fort_aop1_1.
+
+    A name may continue across lines. Skip only the numbers in use, since
+    starting after a long numeric suffix can make a counter name too long.
+    """
+    pattern = re.compile(rf"{Prefix.SECTION_LOOP}(\d+)(?:_\d+)?", re.IGNORECASE)
+    return {
+        int(match[1])
+        for name in source_names
+        if (match := pattern.fullmatch(name))
+    }
+
+
+def _check_combined_assignment(
+    statement: Base, assignment: Base, names: Names
+) -> None:
+    """
+    Check the names and bounds of a section assignment with reductions.
+
+    A loop can drop a bound, as in b(1:m) assigned to a(1:n). Check m even
+    when only n will appear in the loop. A literal like 1_wp also names wp.
+    """
+    # The loop can reevaluate subscripts on either side after a write.
+    # Check what remains after replacing reductions with scalars.
+    name = get_reference_name(get_assignment_target(assignment))
+    excluded = collect_other_names(assignment)
+    for reference in walk(assignment, Fortran2003.Part_Ref):
+        for node in walk(list_subscripts(reference), Fortran2003.Name):
+            if id(node) in excluded or str(node).lower() != name:
+                continue
+
+            holder = find_parent_past(
+                node, {"Actual_Arg_Spec", "Actual_Arg_Spec_List"}
+            )
+            if (
+                holder is not None
+                and kind_of(holder) == "Intrinsic_Function_Reference"
+                and get_reference_name(holder) in INQUIRIES
+            ):
+                continue
+
+            raise Unchanged(
+                f"it reads {name} in a subscript while assigning to it"
+            )
+
+    other = collect_other_names(statement)
+    for node in walk_nodes(statement):
+        if kind_of(node) in {"Name", "Type_Name"} and id(node) not in other:
+            names.read_rank(str(node))
+
+        kind = get_literal_kind(node)
+        if (
+            kind is not None
+            and not kind.isdigit()
+            and names.find_kind_source(kind.lower(), names.chain) is None
+        ):
+            names.read_rank(kind)
+
+
 def _write_section_statement(
     statement: Base,
     names: Names,
     numbers: Numbered,
+    reserved: set[int],
     indent: str,
     nested: bool = True,
 ) -> _Written | None:
@@ -1650,26 +1737,30 @@ def _write_section_statement(
     Returns None where the statement holds no such operation.
     Raises ``Unchanged``, with the reason, where one has to stay.
     """
+
+    def skip_reserved() -> None:
+        while numbers.next in reserved:
+            numbers.take()
+
     written = _Written([], [], [], [])
+    reductions: dict[str, str] = {}
     text = collapse_blanks(statement)
     for call in _list_outermost_reductions(statement.items[2]):
+        skip_reserved()
         reduced = _write_reduction(
             call, names, numbers.next, indent, alone=not nested
         )
         if reduced is None:
             continue
 
-        numbers.take()
-        found = _find_in_code(text, [collapse_blanks(call)])
+        scalar = numbers.take_name()
+        reductions[scalar] = collapse_blanks(call)
+        found = _find_in_code(text, [reductions[scalar]])
         if not found:
             raise Unchanged("the statement could not be taken apart")
 
         first = found[0]
-        text = (
-            text[: first.start()]
-            + f"{Prefix.SECTION_LOOP}{numbers.taken}"
-            + text[first.end() :]
-        )
+        text = text[: first.start()] + scalar + text[first.end() :]
         written = _Written(
             [*written.lines, *reduced.lines],
             [*written.variables, *reduced.variables],
@@ -1718,13 +1809,24 @@ def _write_section_statement(
         )
     ]
     if partial and _runs_long(partial, names):
-        made = write_nest(
-            assignment,
-            names,
-            numbers.take(),
-            indent,
-            prefix=Prefix.SECTION_LOOP,
-        )
+        if reductions:
+            _check_combined_assignment(statement, assignment, names)
+
+        skip_reserved()
+        try:
+            made = write_nest(
+                assignment,
+                names,
+                numbers.take(),
+                indent,
+                prefix=Prefix.SECTION_LOOP,
+                reductions=reductions,
+            )
+        except Unchanged as reason:
+            # A rejected subscript, for example, can contain a reduction.
+            (original,) = rename_in_lines([str(reason)], reductions)
+            raise Unchanged(original.rstrip()) from reason
+
         if made is None:
             raise Unchanged("it assigns no array of this file")
 
@@ -1836,6 +1938,19 @@ def lower_section_operations(
     records: list[SectionOperationRecord] = []
     numbers = Numbered(Prefix.SECTION_LOOP)
     modules = Modules.read(text, sources)
+
+    # A reduction declaration can copy a kind from the routine's host.
+    # A USE without ONLY, even inside a BLOCK, can bring additional names.
+    reserved = _list_section_numbers(list_referenced_names(rewrite.tree))
+    for node in walk(rewrite.tree, Fortran2003.Use_Stmt):
+        used = read_use_statement(node)
+        if not used.only:
+            reserved.update(
+                _list_section_numbers(
+                    modules.resolver.list_offered(used.module)
+                )
+            )
+
     for scope, execution in rewrite.list_routines():
         names = Names(scope, modules)
 
@@ -1878,6 +1993,7 @@ def lower_section_operations(
                     statement,
                     names,
                     numbers,
+                    reserved,
                     indent + (INDENT if condition is not None else ""),
                     nested,
                 )
@@ -1893,7 +2009,7 @@ def lower_section_operations(
                 ):
                     nested = True
                     written = _write_section_statement(
-                        statement, names, numbers, indent, nested
+                        statement, names, numbers, reserved, indent, nested
                     )
 
                 if written is not None:

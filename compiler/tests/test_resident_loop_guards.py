@@ -94,6 +94,23 @@ CASES = [
     ),
     pytest.param(
         LoweringCase(
+            lower_in_loop,
+            assignment="a(1:n, j) = sum(a(:, j))",
+            loops="""\
+  fort_aop1 = 0
+  do fort_aop1_1 = lbound(a,1), ubound(a,1)
+    fort_aop1 = fort_aop1 + (a(fort_aop1_1, j))
+  end do
+  do fort_aop2_1 = 1, n
+    a(fort_aop2_1, j) = fort_aop1
+  end do
+""",
+            kept="a(1:n, j) = sum(a(:, j))",
+        ),
+        id="section-with-reduction",
+    ),
+    pytest.param(
+        LoweringCase(
             lower_private,
             assignment="line = 0",
             loops="""\
