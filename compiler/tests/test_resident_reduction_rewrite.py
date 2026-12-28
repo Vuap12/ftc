@@ -4,6 +4,7 @@ partial results.
 """
 
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from textwrap import dedent, indent
@@ -739,12 +740,7 @@ def test_nest_that_accumulates_beside_other_assignments_is_split_in_two():
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        # The second nest would read what the first one has written for later
-        # iterations as well.
-        (
-            "          bnorm = max(bnorm, t)",
-            "          bnorm = max(bnorm, abs(r(i,j,k)))",
-        ),
+        # Another iteration writes the element.
         ("          t = abs(b(i,j,k))", "          t = abs(r(i,j+1,k))"),
         # Without a stated reduction the nest says nothing of its accumulation.
         ("    !$fort reduction(max: bnorm) private(i, j, k, t)\n", ""),
@@ -831,6 +827,259 @@ def test_split_copies_each_commented_statement_once():
 )
 def test_nest_whose_copies_would_repeat_name_or_label_is_not_split(edits):
     assert not _is_split(_edit(RESIDUAL, edits))
+
+
+# A loop that accumulates the maximum of x beside other assignments.
+STEP = dedent("""\
+    module sweep
+      implicit none
+    contains
+      subroutine step(x, y, s)
+        real(8), contiguous, intent(inout) :: x(:), y(:)
+        real(8), intent(inout) :: s
+        real(8) :: p
+        integer :: i
+        !$fort reduction(max: s) private(i, p)
+        do i = 1, size(x)
+    @BODY@
+        end do
+      end subroutine
+    end module
+    """)
+
+# Two sweeps, the first of which supplies the maximum, a start above every
+# value, and no iterations.
+STEP_MAIN = dedent("""\
+    program main
+      use sweep
+      implicit none
+      real(8) :: x(5), y(5), s
+      x = [-4d0, 1d0, 2d0, -3d0, 0d0]
+      y = [1d0, -1d0, 7d0, 0d0, 2d0]
+      s = 0.5d0
+      call step(x, y, s)
+      print *, s, x, y
+      call step(x, y, s)
+      print *, s, x, y
+      s = 100
+      call step(x, y, s)
+      print *, s, x, y
+      call step(x(:0), y(:0), s)
+      print *, s
+    end program
+    """)
+
+
+def _write_step(body: str) -> str:
+    return STEP.replace("@BODY@", indent(dedent(body).strip(), " " * 6))
+
+
+def _list_loop_bodies(text: str) -> list[str]:
+    """
+    List the statements of each loop over ``i`` that a split left, without the
+    comment that marks the original of a rewritten reduction.
+    """
+    return [
+        dedent(re.sub(r"(?m)^ *! fort_red\d+_original\n", "", body)).strip()
+        for body in re.findall(
+            r"(?ms)^ *do i = 1, size\(x\)[^\n]*\n(.*?)^ {4}end do", text
+        )
+    ]
+
+
+class SplitCase(NamedTuple):
+    """The body of STEP's loop and those of the two nests it is split in."""
+
+    body: str
+    first: str
+    second: str
+
+
+ORDERED_SPLITS = {
+    "read before write": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        x(i) = x(i) + 1
+        """,
+        "s = max(s, abs(x(i)))",
+        "x(i) = x(i) + 1",
+    ),
+    "read after write": SplitCase(
+        """\
+        x(i) = x(i) + 1
+        s = max(s, abs(x(i)))
+        """,
+        "x(i) = x(i) + 1",
+        "s = max(s, abs(x(i)))",
+    ),
+    "read by copied scalar": SplitCase(
+        """\
+        p = abs(X( i ))
+        s = max(s, p)
+        x(i) = p + 1
+        """,
+        """\
+        p = abs(X( i ))
+        s = max(s, p)
+        """,
+        """\
+        p = abs(X( i ))
+        x(i) = p + 1
+        """,
+    ),
+    "no element of both": SplitCase(
+        """\
+        s = max(s, abs(x(i)))
+        y(i) = x(i) + 1
+        """,
+        "y(i) = x(i) + 1",
+        "s = max(s, abs(x(i)))",
+    ),
+    "one array of two": SplitCase(
+        """\
+        s = max(s, x(i) + y(i))
+        y(i) = x(i) + 1
+        """,
+        "s = max(s, x(i) + y(i))",
+        "y(i) = x(i) + 1",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case", ORDERED_SPLITS.values(), ids=ORDERED_SPLITS.keys()
+)
+def test_split_orders_nests_so_that_each_element_keeps_its_value(
+    tmp_path, case
+):
+    source = _write_step(case.body)
+    text, records = lower_reductions(source, ["sweep::step"])
+    split, rewritten = records
+    assert split == {"routine": "sweep::step", "line": 10, "split": ["s"]}
+    assert "tag" in rewritten
+    assert _list_loop_bodies(text) == [
+        dedent(case.first).strip(),
+        dedent(case.second).strip(),
+    ]
+    assert _run_step(tmp_path / "split", text) == _run_step(
+        tmp_path / "whole", source
+    )
+
+
+def _run_step(directory: Path, text: str) -> str:
+    return run_fortran_program(
+        directory, [text], ["-O0", "-fcheck=bounds"], main=STEP_MAIN
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Another iteration writes the element that this one reads.
+        """\
+        s = max(s, abs(x(min(i + 1, size(x)))))
+        x(i) = x(i) + 1
+        """,
+        """\
+        s = max(s, x(i) + x(1))
+        x(i) = x(i) + 1
+        """,
+        # One iteration writes two elements.
+        """\
+        s = max(s, abs(x(i)))
+        x(i) = x(i) + 1
+        x(size(x) + 1 - i) = 0
+        """,
+        # The value before the write and the one after it are both read.
+        """\
+        p = x(i)
+        x(i) = x(i) + 1
+        s = max(s, x(i) - p)
+        """,
+        # Either order would change a value: x is read before its write, y
+        # after.
+        """\
+        s = max(s, abs(x(i)))
+        x(i) = x(i) + 1
+        y(i) = y(i) + 1
+        s = max(s, abs(y(i)))
+        """,
+        # The accumulation reads the array as a whole.
+        """\
+        s = max(s, abs(x(i)) + maxval(x))
+        x(i) = x(i) + 1
+        """,
+        # Every iteration writes one element.
+        """\
+        s = max(s, abs(x(1)))
+        x(1) = x(1) + y(i)
+        """,
+        # The iteration computes the subscript.
+        """\
+        p = i
+        s = max(s, abs(x(int(p))))
+        x(int(p)) = x(int(p)) + 1
+        """,
+    ],
+)
+def test_nest_without_order_that_keeps_each_value_is_not_split(body):
+    _, records = lower_reductions(_write_step(body), ["sweep::step"])
+    assert [record.get("reason") for record in records] == [
+        "an assignment to an array element or a field"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("subscripts", "split"),
+    [
+        ("i,j,k", True),
+        ("k,j,i", True),
+        # Several iterations share an element.
+        ("i,j,1", False),
+        ("i,j+k,k", False),
+    ],
+)
+def test_nest_is_split_where_each_iteration_has_its_own_element(
+    subscripts, split
+):
+    source = RESIDUAL.replace("r(i,j,k)", f"r({subscripts})").replace(
+        "t = abs(b(i,j,k))", f"t = abs(r({subscripts}))"
+    )
+    assert _is_split(source) == split
+
+
+def test_bound_may_ask_extent_of_array_written_by_element_alone():
+    # Assigning a whole allocatable array may change its extent, and an
+    # element may decide the bound.
+    whole = _edit(
+        RESIDUAL,
+        [
+            ("do i = 1, nx", "do i = 1, size(c)"),
+            ("integer :: nx, ny, nz", "integer, allocatable :: c(:)"),
+            ("do k = 1, nz", "do k = 1, 3"),
+            ("do j = 1, ny", "do j = 1, 3"),
+            ("r(i,j,k) = b(i,j,k) - a(i,j,k)", "c(i) = k"),
+        ],
+    )
+    assert _is_split(whole)
+    assert not _is_split(whole.replace("c(i) = k", "c = [k]"))
+    assert not _is_split(whole.replace("size(c)", "size(c) + c(1)"))
+
+
+def test_subscript_that_nest_leaves_alone_may_stand_beside_iterators():
+    # The time level of a leapfrog field.
+    source = _edit(
+        RESIDUAL.replace("(:,:,:)", "(:,:,:,:)")
+        .replace("(i,j,k)", "(i,j,k,now)")
+        .replace("t = abs(b(", "t = abs(r("),
+        [("integer :: nx, ny, nz", "integer :: nx, ny, nz, now")],
+    )
+    assert _is_split(source)
+    assert not _is_split(
+        source.replace(
+            "bnorm = max(bnorm, t)", "bnorm = max(bnorm, t)\nnow = 1"
+        )
+    )
 
 
 # RESIDUAL with r a dummy argument, which no function written elsewhere sees,

@@ -89,6 +89,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from functools import cached_property
 from textwrap import dedent
 from typing import NamedTuple, NotRequired, TypedDict
@@ -101,6 +102,7 @@ from compiler.frontend.resolver import Resolver
 from compiler.frontend.syntax import (
     find_header,
     find_index_of,
+    find_parent_begun_by,
     find_parent_of_kind,
     find_part,
     get_assignment_target,
@@ -190,6 +192,7 @@ from compiler.scopes.resident_syntax import (
     DO_CONSTRUCT,
     DO_STATEMENT,
     collect_assigned_names,
+    collect_inquired_arguments,
     find_target_base,
 )
 from compiler.scopes.segments import (
@@ -488,7 +491,7 @@ class SplitNest(Place):
     before its accumulations were rewritten (see ``_split_accumulations``).
     """
 
-    # The scalars that the second of the two nests accumulates.
+    # The scalars that one of the two nests accumulates.
     split: list[str]
 
 
@@ -2202,6 +2205,26 @@ class _SplitCalls:
         )
 
 
+# The inquiries about what an assignment to an element leaves alone.
+_EXTENT_INQUIRIES = frozenset({"size", "lbound", "ubound"})
+
+
+def _list_names_deciding(limit: Base, elements: Collection[str]) -> list[str]:
+    """
+    List the names whose values a bound or step depends on.
+
+    Of the arrays ``elements``, which a nest assigns by element alone, the
+    bound may ask the extents: ``x`` does not decide ``size(x)``.
+    """
+    inquired = collect_inquired_arguments(limit, _EXTENT_INQUIRIES)
+    asked = Counter(
+        normalize(name)
+        for name in walk(limit, Fortran2003.Name)
+        if id(name) in inquired and normalize(name) in elements
+    )
+    return list((Counter(list_names_in(limit)) - asked).elements())
+
+
 def _loops_count_alike(
     chain: Sequence[Loop],
     statements: Sequence[Base],
@@ -2212,15 +2235,18 @@ def _loops_count_alike(
 
     A loop counts as its bounds said when it began; a copy after the nest begins
     where the nest ended.
-    The copies count alike where the bounds and steps name nothing that the nest
-    assigns, neither a loop's own variable nor an inner loop's, and where every
-    function they call only computes its result and sees none of that
+    The copies count alike where the bounds and steps depend on nothing that the
+    nest assigns, neither a loop's own variable nor an inner loop's, and where
+    every function they call only computes its result and sees none of that
     (``_SplitCalls.can_repeat``): each copy calls it again.
     """
     assigned = collect_assigned_names(statements, target=find_target_base)
+    elements = assigned - collect_assigned_names(statements)
     variables = [str(loop.variable) for loop in chain]
     return all(
-        not (assigned | set(variables[index:])) & set(list_names_in(limit))
+        (assigned | set(variables[index:])).isdisjoint(
+            _list_names_deciding(limit, elements)
+        )
         and calls.can_repeat(limit, assigned, variables)
         for index, loop in enumerate(chain)
         for limit in loop.limits
@@ -2237,14 +2263,11 @@ def _carries_scalars(
     """
     unassigned = set(scalars)
     for item in statements:
-        target = list_names_in(get_assignment_target(item))
-        if (
-            set(target[1:]) | set(list_names_in(get_assignment_value(item)))
-        ) & unassigned:
+        if not unassigned.isdisjoint(_list_names_read(item)):
             return True
 
         if kind_of(get_assignment_target(item)) == "Name":
-            unassigned.discard(target[0])
+            unassigned.discard(str(get_assignment_target(item)).lower())
     return False
 
 
@@ -2657,6 +2680,33 @@ def _is_trailing_comment(node: Base) -> bool:
     ).lstrip().startswith("!")
 
 
+def _list_names_read(assignment: Base) -> list[str]:
+    """
+    List the names that an assignment reads, those of its target's subscripts
+    first.
+    """
+    return [
+        *list_names_in(get_assignment_target(assignment))[1:],
+        *list_names_in(get_assignment_value(assignment)),
+    ]
+
+
+def _count_element_reads(part: Base, element: str) -> int:
+    """
+    Count the references to one element of an array, as ``normalize`` writes
+    it: ``x(i)``, but not the component ``x(i)`` of ``cell%x(i)``.
+    """
+    return sum(
+        1
+        for node in walk(part, Fortran2003.Part_Ref)
+        if normalize(node) == element
+        and (
+            find_parent_of_kind(node, "Data_Ref") is None
+            or find_parent_begun_by(node, "Data_Ref") is not None
+        )
+    )
+
+
 class _SplitBody(NamedTuple):
     """
     Assignments under counted loops, with comments on lines of their own for
@@ -2703,6 +2753,92 @@ class _SplitBody(NamedTuple):
             for item in statements
             if kind_of(item) != "Comment"
         )
+
+    def gives_own_elements(self, target: Base, calls: _SplitCalls) -> bool:
+        """
+        Tell whether each iteration has an element of its own in ``target``.
+
+        Each loop's variable is a whole subscript, and the nest leaves the
+        other subscripts alone: ``x(i,now,j)`` in loops over ``j`` and ``i``.
+        """
+        variables = {str(loop.variable) for loop in self.chain}
+        changed = self.computed | self.arrays | variables
+        whole: set[str] = set()
+        for subscript in list_subscripts(target):
+            if normalize(subscript) in variables:
+                whole.add(normalize(subscript))
+            elif not changed.isdisjoint(
+                list_names_in(subscript)
+            ) or not calls.can_repeat(subscript, self.arrays, changed):
+                return False
+        return whole == variables
+
+    def find_order(
+        self, taken: Sequence[Base], calls: _SplitCalls
+    ) -> _Order | None:
+        """
+        Find the order in which a nest of the statements ``taken`` and one of
+        the rest, which writes the elements, leave every value as it was.
+
+        For ``s = max(s, x(i))`` before ``x(i) = x(i) + 1``, the nest that
+        reads ``x`` goes first; for the opposite order of the two, the nest
+        that writes it. Without such reads, that is also the order.
+        None where an iteration may read an element of another one, or reads
+        elements both before and after it writes them.
+        """
+        orders: set[_Order] = set()
+        for array in self.arrays:
+            reads = [
+                position
+                for position, item in enumerate(self.statements)
+                if any(item is one for one in taken)
+                and array in _list_names_read(item)
+            ]
+            if not reads:
+                continue
+
+            writes = [
+                position
+                for position, item in enumerate(self.statements)
+                if kind_of(get_assignment_target(item)) != "Name"
+                and find_target_base(get_assignment_target(item)) == array
+            ]
+            targets = [
+                get_assignment_target(self.statements[position])
+                for position in writes
+            ]
+            element = normalize(targets[0])
+            if (
+                any(normalize(target) != element for target in targets)
+                or not self.gives_own_elements(targets[0], calls)
+                or any(
+                    _list_names_read(self.statements[position]).count(array)
+                    != _count_element_reads(self.statements[position], element)
+                    for position in reads
+                )
+            ):
+                return None
+
+            if max(reads) < min(writes):
+                orders.add(_Order.READS_FIRST)
+            elif min(reads) > max(writes):
+                orders.add(_Order.WRITES_FIRST)
+            else:
+                return None
+
+        if len(orders) > 1:
+            return None
+        return orders.pop() if orders else _Order.WRITES_FIRST
+
+
+class _Order(Enum):
+    """
+    Which of two nests runs first: the one that reads the elements that the
+    other writes, or that other one.
+    """
+
+    READS_FIRST = auto()
+    WRITES_FIRST = auto()
 
 
 def _read_split_body(nest: Base) -> _SplitBody | None:
@@ -4647,15 +4783,18 @@ class _Division(NamedTuple):
     """The statements of a nest's innermost loop, divided between two nests."""
 
     # The statements that accumulate none of the stated scalars, comments
-    # included: the first nest.
+    # included.
     others: list[Base]
 
     # The accumulations, with the assignments of the scalars of the nest that
-    # they read: the second nest, in the order of the source.
+    # they read, in the order of the source.
     accumulating: list[Base]
 
-    # The scalars that the second nest accumulates.
+    # The scalars that the nest of the accumulations accumulates.
     accumulated: list[str]
+
+    # The accumulations read elements, and the rest writes them.
+    order: _Order
 
 
 def _divide_accumulations(
@@ -4679,7 +4818,8 @@ def _divide_accumulations(
     - reads a scalar before the iteration assigns it;
     - writes or counts with a variable that another name may reach, or lies in
       a construct with names of its own (``_has_unaliased_names``);
-    - would have its second nest read an array that the first one writes;
+    - reads elements that it writes where neither order of the two nests keeps
+      each value (``_SplitBody.find_order``);
     - calls a function that does more than compute its result, or that may see
       what the other nest writes or a scalar the nest computes
       (``_SplitCalls.can_repeat``).
@@ -4751,12 +4891,9 @@ def _divide_accumulations(
                 if read in scalars
             ]
 
+    order = split.find_order(taken, calls)
     if (
-        any(
-            name in split.arrays
-            for statement in taken
-            for name in list_names_in(get_assignment_value(statement))
-        )
+        order is None
         or any(
             _has_name_or_label(item)
             for item in taken
@@ -4771,6 +4908,7 @@ def _divide_accumulations(
         others,
         [item for item in statements if any(item is s for s in taken)],
         sorted(accumulating),
+        order,
     )
 
 
@@ -4782,10 +4920,11 @@ def _write_accumulations(
     lines: Sequence[str],
 ) -> list[str]:
     """
-    Write the two nests that take the place of a divided nest: the rest first,
-    then the ``!$fort reduction`` line ``marker`` and the accumulations.
+    Write the two nests that take the place of a divided nest, in its order:
+    the rest, and the accumulations after the ``!$fort reduction`` line
+    ``marker``.
 
-    The DO statement of the first nest says which of the ``private`` names it
+    The DO statement of the rest says which of the ``private`` names it
     assigns, as the directive of the one nest did.
     """
 
@@ -4793,12 +4932,15 @@ def _write_accumulations(
         division.others, target=find_target_base
     ) | {loop.variable for loop in chain}
     own = sorted(name for name in private if name in assigned)
+    writing = _Copy(division.others, write_private_marker(own) if own else "")
+    reading = _Copy(division.accumulating, marker=marker)
     return _write_split_nests(
         chain,
-        [
-            _Copy(division.others, write_private_marker(own) if own else ""),
-            _Copy(division.accumulating, marker=marker),
-        ],
+        (
+            [reading, writing]
+            if division.order is _Order.READS_FIRST
+            else [writing, reading]
+        ),
         lines,
     )
 
@@ -4846,6 +4988,27 @@ def _split_accumulations(
 
     whose first nest is an ordinary one, and whose second the rewrite of
     ``lower_reductions`` takes.
+
+    The nest of the accumulations goes first where it reads elements before
+    the other statements write them. This loop, which the order above would
+    have accumulate the new values::
+
+        !$fort reduction(max: s)
+        do i = 1, size(x)
+          s = max(s, abs(x(i)))
+          x(i) = x(i) + 1
+        end do
+
+    becomes::
+
+        !$fort reduction(max: s)
+        do i = 1, size(x)
+          s = max(s, abs(x(i)))
+        end do
+        do i = 1, size(x)
+          x(i) = x(i) + 1
+        end do
+
     See ``_divide_accumulations`` for the nests split; ``sources`` are the texts
     of the project's other sources, for what the names of a module stand for.
     Returns the new text and a record for each nest split.
@@ -4916,7 +5079,7 @@ def lower_reductions(
 
     A nest that accumulates beside other assignments is split in two first
     (see ``_split_accumulations``), with a record of its own that names what
-    the second nest accumulates (``split``).
+    one of the two accumulates (``split``).
     ``sources`` are the texts of the project's other sources, which the split
     reads.
     Both passes that split nests share ``split_sources`` during preparation.
