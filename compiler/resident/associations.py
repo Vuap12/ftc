@@ -103,6 +103,7 @@ from compiler.frontend.syntax import (
     unwrap_parentheses,
     unwrap_substring,
     walk_ancestors,
+    walk_parent_pairs,
 )
 from compiler.resident.editing import (
     Edit,
@@ -654,6 +655,20 @@ def _list_indices(node: Base) -> set[str]:
     return {
         _read_counted_name(index) for index in walk(node, Forall_Triplet_Spec)
     }
+
+
+def is_implied_do_index(reference: Base) -> bool:
+    """An implied DO gives its index to the values inside its loop."""
+    name = str(reference).lower()
+    for child, parent in walk_parent_pairs(reference):
+        kind = kind_of(parent)
+        if kind.endswith("_Stmt"):
+            break
+        if kind == "Ac_Implied_Do" and kind_of(child) == "Ac_Value_List":
+            control = require_part(parent, "Ac_Implied_Do_Control")
+            if name == _read_counted_name(control):
+                return True
+    return False
 
 
 def _read_counted_name(control: Base) -> str:

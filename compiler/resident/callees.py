@@ -102,6 +102,7 @@ from compiler.resident.associations import (
     Scopes,
     calls_function,
     find_dim_argument,
+    is_implied_do_index,
 )
 from compiler.resident.names import (
     DEFINED_OPERATIONS,
@@ -2517,6 +2518,8 @@ def _read_operand_type(
     """
     operand = unwrap_parentheses(operand)
     kind = kind_of(operand)
+    if kind == "Name" and is_implied_do_index(operand):
+        return _OperandType(_Category.NUMERIC, 0)
     if kind in _INTRINSIC_OPERATIONS:
         return _read_operation_type(operand, at, scopes)
     if kind == "Intrinsic_Function_Reference":
@@ -2830,11 +2833,6 @@ def _read_known_type(
                     str(spec), scopes.names.look_at(at)
                 )
                 return _ActualType(1, intrinsic)
-            # A subscript can change the rank but not the element kind.
-            if kind_of(item) == "Part_Ref" and scopes.is_array(
-                [get_reference_name(item)], at
-            ):
-                item = get_designator(item)
             element = _read_actual_type(item, at, scopes)
             if element is not None and element.intrinsic is not None:
                 return element._replace(rank=1)

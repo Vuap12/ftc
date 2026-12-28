@@ -2086,9 +2086,6 @@ class Names(VisibleNames):
         if not components:
             return not found.attributes_known or found.is_pointer
 
-        if self._is_parent_component(found, components):
-            return False
-
         located = self._locate_components(found.located, components)
         return located is None or "pointer" in located.declaration.attributes
 
@@ -2104,11 +2101,7 @@ class Names(VisibleNames):
             return True
 
         for end in range(1, len(components) + 1):
-            prefix = components[:end]
-            if self._is_parent_component(found, prefix):
-                continue
-
-            located = self._locate_components(found.located, prefix)
+            located = self._locate_components(found.located, components[:end])
             if located is None or "target" in located.declaration.attributes:
                 return True
         return False
@@ -2157,30 +2150,6 @@ class Names(VisibleNames):
             or selected.type_spec is None
             or not _INTRINSIC_TYPE.match(normalize(selected.type_spec))
         )
-
-    def _is_parent_component(
-        self, found: Named, components: Sequence[str]
-    ) -> bool:
-        """
-        Tell whether a path of components ends in a parent component.
-
-        ``base`` is one in ``one%base``, for ``one`` of a type that extends
-        ``base``: the part of the object that the parent type declares.
-        No declaration of a component gives it.
-        The path is that of ``find_component_of``.
-        """
-        located = self._locate_components(found.located, components[:-1])
-        type_name = (
-            None
-            if located is None
-            else read_derived_type_name(located.declaration.dtype)
-        )
-        defined = (
-            self._find_derived_type(located.module, type_name)
-            if located is not None and type_name is not None
-            else None
-        )
-        return defined is not None and defined.value.parent == components[-1]
 
     def _locate_components(
         self, found: Located | None, components: Sequence[str]

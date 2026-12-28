@@ -1416,6 +1416,18 @@ OVERLOADS = (
     OverloadCase(
         "parity([(.true._8,i=1,1)])", "flag", "logical(4) :: flag", "logical(8)"
     ),
+    OverloadCase(
+        "parity([(.not.(mask(i)),i=1,1)])",
+        "flag",
+        "logical(4) :: flag",
+        "logical(8)",
+    ),
+    OverloadCase(
+        "parity([(boxes(i+0)%flag,i=1,1)])",
+        "flag",
+        "logical(4) :: flag",
+        "logical(8)",
+    ),
     OverloadCase("[1,2]", "flag", "integer :: flag", "integer,dimension(:)"),
     OverloadCase(
         "int([1,2])", "flag", "integer :: flag", "integer,dimension(:)"
@@ -1545,6 +1557,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         end type
         type :: wrapper
         type(alpha) :: part
+        logical(8) :: flag
         end type
         abstract interface
         subroutine quiet_i(b)
@@ -1573,7 +1586,7 @@ def test_generic_callback_excludes_known_argument_mismatch(
         real :: other_buffer, other_ptr
         allocatable :: other_buffer
         pointer :: other_ptr
-        type(wrapper) :: box
+        type(wrapper) :: box,boxes(1)
         complex(8) :: c
         logical(8) :: mask(1)
         integer :: matrix(1,1)
