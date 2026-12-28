@@ -856,6 +856,7 @@ def write_step(
                     fort_worker_trace.implementation("{digit * 64}");
                     std::cerr << "{root}/preparation/resident/extracted/fort_inline_{name}.f90:9: DO stride";
                     std::cerr << "{root}/preparation/resident/configured/{name}_flow.f90:9: DO stride";
+                    std::cerr << "{root}/preparation/resident/entries/{digit * 16}/runtime.hpp";
                     return fort_scope_graph_enqueue_v1(c, {graph}1ULL, tasks, {member});
                     CHECK(fort_scope_graph_enqueue_members_v1(c, {graph}2ULL, &kernel, {member}));
                 }}
@@ -1041,7 +1042,18 @@ def test_unrelated_nests_outside_entries_are_not_paired(tmp_path, capsys):
     )
 
 
-def test_missing_copy_of_repeated_nests_is_named_by_lines(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("nests", "cuda", "changed"),
+    [
+        (FIRST, "x = 1;\n", 0),
+        (FIRST, "x = 2;\n", 1),
+        (FIRST + "\n", "x = 1;\n", 1),
+    ],
+    ids=["same", "other-cuda", "other-nests"],
+)
+def test_missing_copy_of_repeated_nests_is_named_by_lines(
+    tmp_path, capsys, nests, cuda, changed
+):
     base = write_generated(
         tmp_path / "base",
         write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n")
@@ -1053,15 +1065,64 @@ def test_missing_copy_of_repeated_nests_is_named_by_lines(tmp_path, capsys):
     )
     head = write_generated(
         tmp_path / "head",
-        write_entry("bbbbbbbbbbb2", nests=FIRST, cuda="x = 1;\n"),
+        write_entry("bbbbbbbbbbb2", nests=nests, cuda=cuda),
         [("resident/entries/bbbbbbbbbbb20000", "m::step", (2, 2))],
     )
 
     compare_files(base, head)
     out = capsys.readouterr().out
-    assert "3 compared, 0 changed, 3 only in base, 0 only in head" in out
+    assert (
+        f"3 compared, {changed} changed, 3 only in base, 0 only in head" in out
+    )
     assert out.count("aaaaaaaaaaa1") == 3
-    assert "aaaaaaaaaaa2" not in out
+    assert out.count("aaaaaaaaaaa2") == changed
+
+
+def test_moved_entries_of_same_nests_pair_by_their_code(tmp_path, capsys):
+    # A helper that differs gives the same nests other code.
+    base = write_generated(
+        tmp_path / "base",
+        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n")
+        | write_entry("aaaaaaaaaaa2", nests=FIRST, cuda="x = 2;\n"),
+        [
+            ("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1)),
+            ("resident/entries/aaaaaaaaaaa20000", "m::step", (2, 2)),
+        ],
+    )
+    head = write_generated(
+        tmp_path / "head",
+        write_entry("bbbbbbbbbbb2", nests=FIRST, cuda="x = 2;\n")
+        | write_entry("bbbbbbbbbbb1", nests=FIRST, cuda="x = 1;\n"),
+        [
+            ("resident/entries/bbbbbbbbbbb20000", "m::step", (3, 3)),
+            ("resident/entries/bbbbbbbbbbb10000", "m::step", (4, 4)),
+        ],
+    )
+
+    compare_files(base, head)
+    assert "6 compared, 0 changed, 0 only in base" in capsys.readouterr().out
+
+
+def test_entry_with_other_nests_and_code_pairs_by_lines(tmp_path, capsys):
+    base = write_generated(
+        tmp_path / "base",
+        write_entry("aaaaaaaaaaa1", nests=FIRST, cuda="x = 1;\n"),
+        [("resident/entries/aaaaaaaaaaa10000", "m::step", (1, 1))],
+    )
+    head = write_generated(
+        tmp_path / "head",
+        write_entry("bbbbbbbbbbb1", nests=FIRST + "\n", cuda="x = 2;\n")
+        | write_entry("bbbbbbbbbbb2", nests=SECOND, cuda="y = 2;\n"),
+        [
+            ("resident/entries/bbbbbbbbbbb10000", "m::step", (1, 1)),
+            ("resident/entries/bbbbbbbbbbb20000", "m::step", (2, 2)),
+        ],
+    )
+
+    compare_files(base, head)
+    assert "3 compared, 2 changed, 0 only in base, 3 only in head" in (
+        capsys.readouterr().out
+    )
 
 
 def test_entry_with_old_record_is_compared_without_its_name(tmp_path, capsys):
