@@ -517,30 +517,34 @@ def test_version_without_optional_argument_loses_mask_argument_would_have_set(
 
 
 def test_read_in_subscript_of_constant_array_becomes_outer_constant():
-    text, records = fold(
-        dedent(
-            """\
-            module masks
-            contains
-              subroutine smooth(a1, a2, a3)
-                integer, intent(out) :: a1, a2, a3
-                integer :: use(1)
-                integer :: other(1)
-                use(1) = 1
-                other(1) = 2
-                a1 = use(other(use(1)))
-                a2 = use(other(1))
-                a3 = other(use(1))
-              end subroutine smooth
-            end module masks
-            """
-        )
-    )
-    assert sorted(
+    source = dedent("""\
+        module masks
+        contains
+        subroutine smooth(a, table)
+        integer, intent(out) :: a(4)
+        integer, intent(in) :: table(2)
+        integer, allocatable :: use(:), other(:)
+        allocate(use(2))
+        allocate(other(2))
+        use = 1
+        other = 2
+        a(1) = use(use(1))
+        a(2) = use(other(use(1)))
+        a(3) = other(use(1)) + use(other(1))
+        a(4) = table(other(1))
+        end subroutine smooth
+        end module masks
+        """)
+    text, records = fold(source)
+    assert [
         (record["array"], record.get("constant")) for record in records
-    ) == [("other", "2"), ("use", "1")]
-    assert "a1 = 1" in text
-    assert "a2 = 1" in text
-    assert "a3 = 2" in text
+    ] == [("other", "2"), ("use", "1")]
+    expected = dedent("""\
+        a(1) = 1
+        a(2) = 1
+        a(3) = 2 + 1
+        a(4) = table(2)
+        """)
+    assert expected in text
     assert "use(" not in text.lower()
     assert "other" not in text.lower()
