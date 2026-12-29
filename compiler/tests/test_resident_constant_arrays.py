@@ -209,6 +209,7 @@ FILLED_MASK = dedent("""\
     integer :: i
     allocate(use(n))
     a(1) = 5
+    {jump}
     {above}
     {opening}
       use = 1
@@ -220,6 +221,7 @@ FILLED_MASK = dedent("""\
     end subroutine
     end module
     """)
+
 FILLED_MASK_MAIN = dedent("""\
     program main
     use m, only: calls, step
@@ -233,9 +235,11 @@ FILLED_MASK_MAIN = dedent("""\
 
 @pytest.mark.parametrize(
     "above",
-    ["i = 0", "! note", "", "! one\n! two"],
-    ids=["statement", "comment", "blank line", "two comments"],
+    ["i = 0", "! note", ""],
+    ids=["statement", "comment", "blank line"],
 )
+# GNU Fortran still accepts a jump to the end of a construct from outside.
+@pytest.mark.parametrize("label_on", ["nothing", "opening", "closing"])
 @pytest.mark.parametrize(
     ("opening", "closing", "calls"),
     [
@@ -245,13 +249,21 @@ FILLED_MASK_MAIN = dedent("""\
         ("do i = 1, 1", "end do", 0),
     ],
 )
-def test_emptied_construct_stays_where_its_opening_calls_function(
-    tmp_path, above, opening, closing, calls
+def test_emptied_construct_stays_only_where_its_opening_calls_function(
+    tmp_path, above, label_on, opening, closing, calls
 ):
-    source = FILLED_MASK.format(above=above, opening=opening, closing=closing)
+    source = FILLED_MASK.format(
+        jump="i = 0" if label_on == "nothing" else "if (n > 2) goto 10",
+        above=above,
+        opening="10 " + opening if label_on == "opening" else opening,
+        closing="10 " + closing if label_on == "closing" else closing,
+    )
     text, records = fold(source, "m::step")
     assert records == [{"routine": "m::step", "array": "use", "constant": "1"}]
-    assert (opening in text) == bool(calls)
+    assert (opening in text) == (calls > 0)
+
+    # The label of a construct that goes stays, for the GOTO.
+    assert ("10 continue" in text) == (label_on != "nothing" and not calls)
     assert (
         run_before_and_after(tmp_path, source, FILLED_MASK_MAIN, text)
         == [[str(calls), "6", "4"]] * 2

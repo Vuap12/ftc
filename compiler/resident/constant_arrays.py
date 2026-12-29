@@ -32,14 +32,18 @@ with the loops and the IF constructs that they leave empty:
       end do
     end do
 
+An emptied construct stays where its condition or its bounds call a function.
+One that goes leaves its labels on CONTINUE statements, since a GOTO may name
+them.
+
 The array is an allocatable INTEGER or LOGICAL array of default kind that the
 routine declares for itself and that is no dummy argument. It stays where
 anything but assignments of one constant to it or to its elements could give it
 a value, or where it is used other than element by element: as an argument, in
 input or output, in an inquiry, or by an internal routine. It also stays where a
 loop that would go leaves its variable to a later statement, or where a
-condition or a bound that would go calls a function. The record of such an array
-holds the reason.
+statement that names it and would go has a label, shares its lines or calls a
+function. The record of such an array holds the reason.
 """
 
 from __future__ import annotations
@@ -54,8 +58,10 @@ from fparser.two.utils import Base, walk
 from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_statement_of,
+    get_label,
     get_parent,
     kind_of,
+    list_children,
     list_written_in,
     require_part,
     walk_ancestors,
@@ -201,19 +207,14 @@ def _mark_gone(node: Base, gone: dict[int, Base], lines: Sequence[str]) -> None:
     """
     Note in ``gone`` a statement or a construct that goes.
 
-    Raises ``Unchanged`` where it does not stand on lines of its own, or has a
-    label or a construct name.
+    Raises ``Unchanged`` for a statement that does not stand on lines of its
+    own or has a label.
     """
     first, last = read_line_span(node)
-    item = getattr(node, "item", None)
     if (
-        (
-            kind_of(node) not in {LOOP, "If_Construct"}
-            and shares_lines(lines[first - 1 : last])
-        )
-        or getattr(item, "label", None) is not None
-        or getattr(item, "name", None)
-    ):
+        kind_of(node) not in {LOOP, "If_Construct"}
+        and shares_lines(lines[first - 1 : last])
+    ) or get_label(node) is not None:
         raise Unchanged(
             "a statement that names it shares its lines, or has a label"
         )
@@ -228,7 +229,7 @@ def _mark_emptied(
     Note in ``gone`` the loops and the IF constructs of one branch that hold
     nothing but what goes: they go too.
 
-    A construct whose own statement calls a function stays.
+    A construct whose opening statement calls a function stays.
     """
     for node in list(gone.values()):
         for parent in walk_ancestors(node):
@@ -547,6 +548,15 @@ def _fold(
             read_line_span(node)[0], read_line_span(node)[1] + 1
         )
     }
+
+    # What takes the place of the labelled lines of constructs that go.
+    label_lines = {
+        read_line_span(item)[0]: f"{label} continue\n"
+        for node in gone.values()
+        for item in list_children(node)
+        if (label := get_label(item)) is not None
+    }
+
     for array in arrays:
         assert array.constant is not None
 
@@ -583,9 +593,9 @@ def _fold(
             first,
             last,
             [
-                line
+                label_lines.get(number, line)
                 for number, line in enumerate(code.write_lines(), first)
-                if number not in removed
+                if number not in removed or number in label_lines
             ],
         )
     ]
