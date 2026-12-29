@@ -6,11 +6,14 @@ import subprocess
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 from compiler.resident.constant_arrays import fold_constant_arrays
 from compiler.tests.resident_application_support import (
     prepare_sources,
     read_routine_text,
     require_fortran,
+    run_before_and_after,
 )
 from compiler.tests.source_paths import RESIDENT
 
@@ -126,6 +129,13 @@ def test_array_stays_where_something_else_could_give_it_value_or_uses_it_whole()
             "it is used by more than its elements",
         ),
         (
+            change_masks(
+                "deallocate(use)\n", "if (allocated(use)) deallocate(use)\n"
+            ),
+            "use",
+            "it is used by more than its elements",
+        ),
+        (
             change_masks("and. on(j)) u", "and. all(on(j:j))) u"),
             "on",
             "it is read by sections",
@@ -165,6 +175,17 @@ def test_array_stays_where_something_else_could_give_it_value_or_uses_it_whole()
             "use",
             "a loop that would go leaves i to a later statement",
         ),
+        (
+            change_masks(
+                "if (.not. open) then\n",
+                dedent("""\
+                    u(0, 1) = sum([(1, j = 1, i)])
+                    if (.not. open) then
+                    """),
+            ),
+            "use",
+            "a loop that would go leaves i to a later statement",
+        ),
     ):
         result, records = fold(text)
         assert {
@@ -185,6 +206,232 @@ def test_array_stays_where_something_else_could_give_it_value_or_uses_it_whole()
         change_masks("  on(j) = .true.\n", "  on(j:j) = .true.\n"),
     ):
         assert len(fold(text)[1]) == 1
+
+
+# Only the construct of `opening` fills the mask `use`.
+# Every function counts its calls.
+FILLED_MASK = dedent("""\
+    module m
+    implicit none
+    integer :: calls = 0
+    type box
+    contains
+      procedure :: size => add
+    end type
+    interface operator(.ask.)
+      procedure ask
+    end interface
+    interface operator(+)
+      procedure add
+    end interface
+    interface abs
+      procedure measure
+    end interface
+    contains
+    integer function ask(n)
+    integer, intent(in) :: n
+    calls = calls + 1
+    ask = n
+    end function
+    integer function add(b, n)
+    class(box), intent(in) :: b
+    integer, intent(in) :: n
+    calls = calls + 1
+    add = n
+    end function
+    integer function measure(b)
+    class(box), intent(in) :: b
+    calls = calls + 1
+    measure = 1
+    end function
+    subroutine step(a, n, b)
+    integer, intent(in) :: n
+    integer, intent(inout) :: a(n)
+    type(box), intent(in) :: b
+    integer, allocatable :: use(:)
+    integer :: i
+    allocate(use(n))
+    a(1) = 5
+    {jump}
+    {above}
+    {opening}
+      use = 1
+    {closing}
+    do i = 1, n
+      if (use(i) /= 0) a(i) = a(i) + 1
+    end do
+    deallocate(use)
+    end subroutine
+    end module
+    """)
+
+FILLED_MASK_MAIN = dedent("""\
+    program main
+    use m, only: box, calls, step
+    implicit none
+    integer :: a(2) = 3
+    call step(a, 2, box())
+    print *, calls, a
+    end program
+    """)
+
+
+@pytest.mark.parametrize(
+    "above",
+    ["i = 0", "! note", ""],
+    ids=["statement", "comment", "blank line"],
+)
+# GNU Fortran still accepts a jump to the end of a construct from outside.
+@pytest.mark.parametrize("label_on", ["nothing", "opening", "closing"])
+@pytest.mark.parametrize(
+    ("opening", "closing", "calls"),
+    [
+        ("if (ask(n) > 0) then", "end if", 1),
+        ("if (n > 0) then", "end if", 0),
+        ("do i = 1, ask(1)", "end do", 1),
+        ("do i = 1, 1", "end do", 0),
+    ],
+)
+def test_emptied_construct_stays_only_where_its_opening_calls_function(
+    tmp_path, above, label_on, opening, closing, calls
+):
+    source = FILLED_MASK.format(
+        jump="i = 0" if label_on == "nothing" else "if (n > 2) goto 10",
+        above=above,
+        opening="10 " + opening if label_on == "opening" else opening,
+        closing="10 " + closing if label_on == "closing" else closing,
+    )
+    text, records = fold(source, "m::step")
+    assert records == [{"routine": "m::step", "array": "use", "constant": "1"}]
+    assert (opening in text) == (calls > 0)
+
+    # The label of a construct that goes stays, for the GOTO.
+    assert ("10 continue" in text) == (label_on != "nothing" and not calls)
+
+    assert (
+        run_before_and_after(tmp_path, source, FILLED_MASK_MAIN, text)
+        == [[str(calls), "6", "4"]] * 2
+    )
+
+
+@pytest.mark.parametrize(
+    ("read", "outcome"),
+    [
+        ("abs(use(i))", {"reason": "it is an argument of a function"}),
+        (
+            "count([use(i) == 1])",
+            {"reason": "it is an argument of a function"},
+        ),
+        ("max(use(i), 0)", {"constant": "1"}),
+        (".ask. use(i)", {"constant": "1"}),
+        ("b + use(i)", {"constant": "1"}),
+        (
+            "use(ask(i))",
+            {"reason": "a subscript that reads it calls a function"},
+        ),
+        (
+            "sum([(1, i = 1, use(ask(1)))])",
+            {"reason": "a subscript that reads it calls a function"},
+        ),
+        (
+            "sum([(1, i = 1, size(use))])",
+            {"reason": "it is used by more than its elements"},
+        ),
+        ("use(max(i, 1))", {"constant": "1"}),
+    ],
+)
+def test_array_stays_where_read_involves_function(read, outcome):
+    source = FILLED_MASK.format(
+        jump="", above="", opening="if (n > 0) then", closing="end if"
+    )
+    assert "if (use(i) /= 0)" in source
+    source = source.replace("if (use(i) /= 0)", f"if ({read} > 0)")
+    _, records = fold(source, "m::step")
+    assert records == [{"routine": "m::step", "array": "use", **outcome}]
+
+
+@pytest.mark.parametrize(
+    "bound",
+    ["use(1)", "size(use)", "count(use == 1)", "size([(1, i = 1, use(1))])"],
+)
+def test_array_in_bounds_of_other_array_keeps_both(bound):
+    source = FILLED_MASK.format(
+        jump="", above="", opening="if (n > 0) then", closing="end if"
+    )
+    allocation = f"allocate(other({bound}))\n"
+    for old, new in (
+        ("integer :: i\n", "integer, allocatable :: other(:)\ninteger :: i\n"),
+        (
+            "deallocate(use)\n",
+            f"{allocation}a(1) = size(other)\ndeallocate(use)\n",
+        ),
+    ):
+        assert old in source
+        source = source.replace(old, new)
+
+    text, _ = fold(source, "m::step")
+    assert text == source
+
+
+# Every expression has the value 1.
+@pytest.mark.parametrize(
+    ("expression", "calls"),
+    [
+        (".ask. 1", 1),
+        ("b + 1", 1),
+        ("abs(b)", 1),
+        ("b%size(1)", 1),
+        ("sum([(ask(1), i = 1, 1)])", 1),
+        ("size([(0, i = 1, ask(1))])", 1),
+        ("0 + 1", 0),
+        ("max(1, 0)", 0),
+        ("count(a > 0) - 1", 0),
+    ],
+)
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [("if ({} > 0) then", "end if"), ("do i = 1, {}", "end do")],
+)
+def test_emptied_construct_stays_where_operator_or_intrinsic_name_calls_function(
+    tmp_path, opening, closing, expression, calls
+):
+    opening = opening.format(expression)
+    source = FILLED_MASK.format(
+        jump="", above="! note", opening=opening, closing=closing
+    )
+    text, _ = fold(source, "m::step")
+    assert (opening in text) == (calls > 0)
+    assert (
+        run_before_and_after(tmp_path, source, FILLED_MASK_MAIN, text)
+        == [[str(calls), "6", "4"]] * 2
+    )
+
+
+@pytest.mark.parametrize(
+    ("condition", "stays"), [("b < n", True), ("1 < n", False)]
+)
+def test_operator_of_module_without_source_may_call_function(condition, stays):
+    source = dedent(f"""\
+        module m
+        contains
+        subroutine step(a, n, b)
+        use elsewhere
+        integer, intent(in) :: n
+        integer, intent(inout) :: a(n)
+        type(box), intent(in) :: b
+        integer, allocatable :: use(:)
+        allocate(use(n + 1))
+        if ({condition}) then
+          use = 1
+        end if
+        a(1) = use(1)
+        deallocate(use)
+        end subroutine
+        end module
+        """)
+    text, records = fold(source, "m::step")
+    assert records == [{"routine": "m::step", "array": "use", "constant": "1"}]
+    assert (condition in text) == stays
 
 
 def test_array_of_caller_or_of_another_kind_is_not_looked_at():
