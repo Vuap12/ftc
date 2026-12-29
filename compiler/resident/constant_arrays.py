@@ -56,6 +56,7 @@ from typing import NotRequired, TypedDict
 
 from fparser.two.utils import Base
 
+from compiler.frontend.changed_references import list_reassociated_objects
 from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_statement_of,
@@ -343,7 +344,10 @@ class _Array:
 
             statement = find_statement_of(item)
             kind = kind_of(statement)
-            if kind in {"Allocate_Stmt", "Deallocate_Stmt"}:
+            if kind in {"Allocate_Stmt", "Deallocate_Stmt"} and any(
+                item is changed
+                for changed in list_reassociated_objects(statement)
+            ):
                 self._note_allocation(statement)
             elif (
                 kind == "Assignment_Stmt"

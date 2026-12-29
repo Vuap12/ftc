@@ -129,6 +129,13 @@ def test_array_stays_where_something_else_could_give_it_value_or_uses_it_whole()
             "it is used by more than its elements",
         ),
         (
+            change_masks(
+                "deallocate(use)\n", "if (allocated(use)) deallocate(use)\n"
+            ),
+            "use",
+            "it is used by more than its elements",
+        ),
+        (
             change_masks("and. on(j)) u", "and. all(on(j:j))) u"),
             "on",
             "it is read by sections",
@@ -311,6 +318,10 @@ def test_emptied_construct_stays_only_where_its_opening_calls_function(
     ("read", "outcome"),
     [
         ("abs(use(i))", {"reason": "it is an argument of a function"}),
+        (
+            "count([use(i) == 1])",
+            {"reason": "it is an argument of a function"},
+        ),
         ("max(use(i), 0)", {"constant": "1"}),
         (".ask. use(i)", {"constant": "1"}),
         ("b + use(i)", {"constant": "1"}),
@@ -337,6 +348,29 @@ def test_array_stays_where_read_involves_function(read, outcome):
     source = source.replace("if (use(i) /= 0)", f"if ({read} > 0)")
     _, records = fold(source, "m::step")
     assert records == [{"routine": "m::step", "array": "use", **outcome}]
+
+
+@pytest.mark.parametrize(
+    "bound",
+    ["use(1)", "size(use)", "count(use == 1)", "size([(1, i = 1, use(1))])"],
+)
+def test_array_in_bounds_of_other_array_keeps_both(bound):
+    source = FILLED_MASK.format(
+        jump="", above="", opening="if (n > 0) then", closing="end if"
+    )
+    allocation = f"allocate(other({bound}))\n"
+    for old, new in (
+        ("integer :: i\n", "integer, allocatable :: other(:)\ninteger :: i\n"),
+        (
+            "deallocate(use)\n",
+            f"{allocation}a(1) = size(other)\ndeallocate(use)\n",
+        ),
+    ):
+        assert old in source
+        source = source.replace(old, new)
+
+    text, _ = fold(source, "m::step")
+    assert text == source
 
 
 # Every expression has the value 1.
