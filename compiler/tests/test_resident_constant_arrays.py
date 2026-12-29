@@ -267,3 +267,33 @@ def test_version_without_optional_argument_loses_mask_argument_would_have_set(
     assert "el(" in before
     assert "el(" not in version
     assert "tmp(" in version
+
+
+def test_read_in_subscript_of_constant_array_becomes_outer_constant():
+    text, records = fold(
+        dedent(
+            """\
+            module masks
+            contains
+              subroutine smooth(a1, a2, a3)
+                integer, intent(out) :: a1, a2, a3
+                integer :: use(1)
+                integer :: other(1)
+                use(1) = 1
+                other(1) = 2
+                a1 = use(other(use(1)))
+                a2 = use(other(1))
+                a3 = other(use(1))
+              end subroutine smooth
+            end module masks
+            """
+        )
+    )
+    assert sorted(
+        (record["array"], record.get("constant")) for record in records
+    ) == [("other", "2"), ("use", "1")]
+    assert "a1 = 1" in text
+    assert "a2 = 1" in text
+    assert "a3 = 2" in text
+    assert "use(" not in text.lower()
+    assert "other" not in text.lower()

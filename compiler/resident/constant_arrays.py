@@ -546,6 +546,7 @@ def _fold(
             read_line_span(node)[0], read_line_span(node)[1] + 1
         )
     }
+    changes: list[tuple[int, int, str]] = []
     for array in arrays:
         assert array.constant is not None
 
@@ -565,8 +566,8 @@ def _fold(
                     f"{scope.qualified}: {array.name} is used by more than its elements"
                 )
 
-            code.change(
-                match.start(), code.require_closing(closing) + 1, written
+            changes.append(
+                (match.start(), code.require_closing(closing) + 1, written)
             )
 
         records.append(
@@ -577,6 +578,14 @@ def _fold(
             }
         )
 
+    applied_until = -1
+    for start, end, written in sorted(
+        changes, key=lambda change: (change[0], change[0] - change[1])
+    ):
+        if start < applied_until:
+            continue
+        code.change(start, end, written)
+        applied_until = end
     edits = [
         Edit(
             first,
