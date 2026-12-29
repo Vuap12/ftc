@@ -6,11 +6,14 @@ import subprocess
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 from compiler.resident.constant_arrays import fold_constant_arrays
 from compiler.tests.resident_application_support import (
     prepare_sources,
     read_routine_text,
     require_fortran,
+    run_before_and_after,
 )
 from compiler.tests.source_paths import RESIDENT
 
@@ -185,6 +188,74 @@ def test_array_stays_where_something_else_could_give_it_value_or_uses_it_whole()
         change_masks("  on(j) = .true.\n", "  on(j:j) = .true.\n"),
     ):
         assert len(fold(text)[1]) == 1
+
+
+# Only the construct of `opening` fills the mask `use`.
+# The function `ask` returns its argument and counts its calls.
+FILLED_MASK = dedent("""\
+    module m
+    implicit none
+    integer :: calls = 0
+    contains
+    integer function ask(n)
+    integer, intent(in) :: n
+    calls = calls + 1
+    ask = n
+    end function
+    subroutine step(a, n)
+    integer, intent(in) :: n
+    integer, intent(inout) :: a(n)
+    integer, allocatable :: use(:)
+    integer :: i
+    allocate(use(n))
+    a(1) = 5
+    {above}
+    {opening}
+      use = 1
+    {closing}
+    do i = 1, n
+      if (use(i) /= 0) a(i) = a(i) + 1
+    end do
+    deallocate(use)
+    end subroutine
+    end module
+    """)
+FILLED_MASK_MAIN = dedent("""\
+    program main
+    use m, only: calls, step
+    implicit none
+    integer :: a(2) = 3
+    call step(a, 2)
+    print *, calls, a
+    end program
+    """)
+
+
+@pytest.mark.parametrize(
+    "above",
+    ["i = 0", "! note", "", "! one\n! two"],
+    ids=["statement", "comment", "blank line", "two comments"],
+)
+@pytest.mark.parametrize(
+    ("opening", "closing", "calls"),
+    [
+        ("if (ask(n) > 0) then", "end if", 1),
+        ("if (n > 0) then", "end if", 0),
+        ("do i = 1, ask(1)", "end do", 1),
+        ("do i = 1, 1", "end do", 0),
+    ],
+)
+def test_emptied_construct_stays_where_its_opening_calls_function(
+    tmp_path, above, opening, closing, calls
+):
+    source = FILLED_MASK.format(above=above, opening=opening, closing=closing)
+    text, records = fold(source, "m::step")
+    assert records == [{"routine": "m::step", "array": "use", "constant": "1"}]
+    assert (opening in text) == bool(calls)
+    assert (
+        run_before_and_after(tmp_path, source, FILLED_MASK_MAIN, text)
+        == [[str(calls), "6", "4"]] * 2
+    )
 
 
 def test_array_of_caller_or_of_another_kind_is_not_looked_at():

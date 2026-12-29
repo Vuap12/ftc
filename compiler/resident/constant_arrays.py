@@ -57,6 +57,7 @@ from compiler.frontend.syntax import (
     get_parent,
     kind_of,
     list_written_in,
+    require_part,
     walk_ancestors,
     widen_to_one_line_if,
 )
@@ -237,7 +238,7 @@ def _mark_emptied(
                 kind_of(item) in {"Else_If_Stmt", "Else_Stmt"}
                 for item in parent.content
             ):
-                statement = parent.content[0]
+                statement = require_part(parent, "If_Then_Stmt")
             else:
                 break
 
