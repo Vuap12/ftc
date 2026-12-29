@@ -2109,6 +2109,33 @@ class _OperandType(NamedTuple):
     rank: int
 
 
+def _may_be_redefined(operation: Base, scopes: Scopes) -> bool:
+    """
+    Tell whether an interface that ``operation`` sees may redefine its
+    intrinsic operator. A module that no source holds may bring one.
+    """
+    visible = _read_visible_redefinitions(
+        scopes, scopes.routine.list_blocks_at(operation)
+    )
+    specs = read_generic_specs(f"operator({get_operator(operation)})")
+    return visible.outside or bool(specs & visible.specs)
+
+
+def may_run_redefined_operator(node: Base, scopes: Scopes) -> bool:
+    """
+    Tell whether a node is an operation of an intrinsic operator that may run a
+    function.
+
+    With an interface for ``operator(<)``, ``b < n`` may for a derived type
+    ``b``. It never does for two INTEGER scalars.
+    """
+    return (
+        kind_of(node) in _INTRINSIC_OPERATIONS
+        and _may_be_redefined(node, scopes)
+        and _read_operation_type(node, node, scopes) is None
+    )
+
+
 def _read_operation_type(
     operation: Base, at: Base, scopes: Scopes
 ) -> _OperandType | None:
@@ -2277,11 +2304,7 @@ class OperandRanks(NamedTuple):
         """Rule out a defined operation."""
         if kind_of(expression) not in _INTRINSIC_OPERATIONS:
             return False
-        visible = _read_visible_redefinitions(
-            self.scopes, self.scopes.routine.list_blocks_at(expression)
-        )
-        specs = read_generic_specs(f"operator({get_operator(expression)})")
-        return not visible.outside and not specs & visible.specs
+        return not _may_be_redefined(expression, self.scopes)
 
     def _find_reduction_argument_category(
         self, value: Base

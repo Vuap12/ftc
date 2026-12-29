@@ -11,8 +11,8 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from fparser.two.Fortran2003 import Association, Data_Ref
-from fparser.two.utils import Base, walk
+from fparser.two.Fortran2003 import Data_Ref
+from fparser.two.utils import Base
 
 from compiler.frontend.component_bindings import find_source_scope
 from compiler.frontend.source_effects import (
@@ -22,8 +22,10 @@ from compiler.frontend.source_effects import (
     SourceEffects,
 )
 from compiler.frontend.syntax import (
+    get_association_header,
     get_designator,
     kind_of,
+    list_associations,
     list_reference_parts,
     parse_alone,
     unwrap_parentheses,
@@ -84,14 +86,12 @@ def _find_selector(
         ):
             return None
 
-        if (
-            kind_of(construct) == "Associate_Construct"
-            and inner is not construct.content[0]
-        ):
-            for association in walk(construct.content[0], Association):
-                local, _arrow, selector = association.items
-                if str(local).lower() == wanted:
-                    return selector
+        if kind_of(construct) == "Associate_Construct":
+            header = get_association_header(construct)
+            if inner is not header:
+                for name, selector in list_associations(header):
+                    if str(name).lower() == wanted:
+                        return selector
         inner = construct
     return None
 

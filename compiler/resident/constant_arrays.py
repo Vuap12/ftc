@@ -32,14 +32,19 @@ with the loops and the IF constructs that they leave empty:
       end do
     end do
 
+An emptied construct stays where its condition or its bounds call a function.
+One that goes leaves its labels on CONTINUE statements, since a GOTO may name
+them.
+
 The array is an allocatable INTEGER or LOGICAL array of default kind that the
 routine declares for itself and that is no dummy argument. It stays where
 anything but assignments of one constant to it or to its elements could give it
 a value, or where it is used other than element by element: as an argument, in
 input or output, in an inquiry, or by an internal routine. It also stays where a
 loop that would go leaves its variable to a later statement, or where a
-condition or a bound that would go calls a function. The record of such an array
-holds the reason.
+statement that names it and would go has a label, shares its lines or calls a
+function, or where a subscript that reads it calls one. The record of such an
+array holds the reason.
 """
 
 from __future__ import annotations
@@ -49,15 +54,21 @@ from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import NotRequired, TypedDict
 
-from fparser.two.utils import Base, walk
+from fparser.two.utils import Base
 
+from compiler.frontend.changed_references import list_reassociated_objects
 from compiler.frontend.syntax import (
     find_parent_begun_by,
     find_statement_of,
+    get_label,
     get_parent,
+    get_reference_name,
     kind_of,
+    list_children,
     list_written_in,
+    require_part,
     walk_ancestors,
+    walk_nodes,
     widen_to_one_line_if,
 )
 from compiler.resident.editing import (
@@ -72,7 +83,6 @@ from compiler.resident.routines import (
     LOOP,
     Loop,
     Rewrite,
-    Routine,
     RoutinePatterns,
     list_dummy_names,
     list_names_in,
@@ -86,7 +96,16 @@ from compiler.scopes.resident_syntax import (
     find_target_base,
 )
 
-from .names import ELEMENTAL, Modules, Names, Unchanged, list_subscripts
+from .associations import Scopes, calls_function
+from .callees import may_run_redefined_operator
+from .names import (
+    DEFINED_OPERATIONS,
+    ELEMENTAL,
+    Modules,
+    Names,
+    Unchanged,
+    list_subscripts,
+)
 
 # A constant an element can be read as: an integer without a kind, or a truth
 # value.
@@ -154,23 +173,16 @@ def _read_constant(value: Base, logical: bool) -> str:
     return text.lstrip("+") if not logical else text
 
 
-def _calls(node: Base, names: Names) -> bool:
+def _calls(node: Base, scopes: Scopes) -> bool:
     """
-    Tell whether an expression may call a function that is none of the elemental
-    intrinsic ones.
+    Tell whether an expression may call a function that is no intrinsic one, by
+    its name or through an operator.
     """
-    for item in walk(node):
-        if kind_of(item) in {"Function_Reference", "Structure_Constructor"}:
-            return True
-        if kind_of(item) in {"Part_Ref", "Intrinsic_Function_Reference"}:
-            name = str(item.items[0]).lower()
-            if not names.is_array(name) and (
-                name not in ELEMENTAL | {"lbound", "ubound", "size"}
-                or names.find(name) is not None
-            ):
-                return True
-
-    return False
+    return any(
+        calls_function(item, node, scopes)
+        or may_run_redefined_operator(item, scopes)
+        for item in walk_nodes(node)
+    )
 
 
 def _list_content(node: Base) -> list[Base]:
@@ -200,19 +212,14 @@ def _mark_gone(node: Base, gone: dict[int, Base], lines: Sequence[str]) -> None:
     """
     Note in ``gone`` a statement or a construct that goes.
 
-    Raises ``Unchanged`` where it does not stand on lines of its own, or has a
-    label or a construct name.
+    Raises ``Unchanged`` for a statement that does not stand on lines of its
+    own or has a label.
     """
     first, last = read_line_span(node)
-    item = getattr(node, "item", None)
     if (
-        (
-            kind_of(node) not in {LOOP, "If_Construct"}
-            and shares_lines(lines[first - 1 : last])
-        )
-        or getattr(item, "label", None) is not None
-        or getattr(item, "name", None)
-    ):
+        kind_of(node) not in {LOOP, "If_Construct"}
+        and shares_lines(lines[first - 1 : last])
+    ) or get_label(node) is not None:
         raise Unchanged(
             "a statement that names it shares its lines, or has a label"
         )
@@ -221,13 +228,13 @@ def _mark_gone(node: Base, gone: dict[int, Base], lines: Sequence[str]) -> None:
 
 
 def _mark_emptied(
-    gone: dict[int, Base], lines: Sequence[str], names: Names
+    gone: dict[int, Base], lines: Sequence[str], scopes: Scopes
 ) -> None:
     """
     Note in ``gone`` the loops and the IF constructs of one branch that hold
     nothing but what goes: they go too.
 
-    A construct whose own statement calls a function stays.
+    A construct whose opening statement calls a function stays.
     """
     for node in list(gone.values()):
         for parent in walk_ancestors(node):
@@ -237,13 +244,13 @@ def _mark_emptied(
                 kind_of(item) in {"Else_If_Stmt", "Else_Stmt"}
                 for item in parent.content
             ):
-                statement = parent.content[0]
+                statement = require_part(parent, "If_Then_Stmt")
             else:
                 break
 
             if any(
                 id(item) not in gone for item in _list_content(parent)
-            ) or _calls(statement, names):
+            ) or _calls(statement, scopes):
                 break
 
             _mark_gone(parent, gone, lines)
@@ -259,11 +266,11 @@ def _check_loop_variables(gone: Mapping[int, Base], execution: Base) -> None:
         variable
         for node in gone.values()
         if kind_of(node) == LOOP
-        for loop in walk(node)
+        for loop in walk_nodes(node)
         if kind_of(loop) == LOOP
         and (variable := Loop(loop).variable) is not None
     }
-    for item in walk(execution):
+    for item in walk_nodes(execution):
         if (
             kind_of(item) != "Name"
             or str(item).lower() not in counted
@@ -282,7 +289,7 @@ def _check_loop_variables(gone: Mapping[int, Base], execution: Base) -> None:
             and not any(
                 part is item
                 for bound in Loop(get_parent(statement)).limits
-                for part in walk(bound)
+                for part in walk_nodes(bound)
             )
         )
         inside = any(
@@ -318,9 +325,9 @@ class _Array:
         logical: bool,
         execution: Base,
         lines: Sequence[str],
-        names: Names,
+        scopes: Scopes,
     ) -> None:
-        self.name, self.lines, self.names = name, lines, names
+        self.name, self.lines, self.scopes = name, lines, scopes
 
         # The constant that every assignment gives the array.
         # None until an assignment is seen.
@@ -331,13 +338,16 @@ class _Array:
 
         reads: list[Base] = []
         others: list[Base] = []
-        for item in walk(execution):
+        for item in walk_nodes(execution):
             if kind_of(item) != "Name" or str(item).lower() != name:
                 continue
 
             statement = find_statement_of(item)
             kind = kind_of(statement)
-            if kind in {"Allocate_Stmt", "Deallocate_Stmt"}:
+            if kind in {"Allocate_Stmt", "Deallocate_Stmt"} and any(
+                item is changed
+                for changed in list_reassociated_objects(statement)
+            ):
                 self._note_allocation(statement)
             elif (
                 kind == "Assignment_Stmt"
@@ -358,7 +368,7 @@ class _Array:
         if self.constant is None:
             raise Unchanged("nothing assigns it a constant")
 
-        _mark_emptied(self.gone, lines, names)
+        _mark_emptied(self.gone, lines, scopes)
         for read in reads:
             if not _goes(read, self.gone):
                 self._check_read(read)
@@ -389,7 +399,7 @@ class _Array:
                 "a statement allocates it with other arrays, or with options"
             )
 
-        if _calls(statement, self.names):
+        if _calls(statement, self.scopes):
             raise Unchanged("its bounds call a function")
 
         _mark_gone(statement, self.gone, self.lines)
@@ -418,7 +428,7 @@ class _Array:
 
         # A one-line IF goes with the assignment it holds.
         whole = widen_to_one_line_if(statement)
-        if _calls(whole, self.names):
+        if _calls(whole, self.scopes):
             raise Unchanged("a statement that assigns it calls a function")
 
         _mark_gone(whole, self.gone, self.lines)
@@ -427,15 +437,21 @@ class _Array:
         """
         Check that a read is a plain read of one element.
 
-        Raises ``Unchanged`` for a read of a section, a read in a statement
-        that may give its arguments a value, and a read as an argument of a
-        function that is not an elemental intrinsic one.
+        Raises ``Unchanged`` for a read of a section, a read whose subscripts
+        call a function, a read in a statement that may give its arguments a
+        value, and a read as an argument of a function that is not an elemental
+        intrinsic one. The function of an operator cannot change its operands.
         """
         if any(
             kind_of(item) == "Subscript_Triplet"
             for item in list_subscripts(reference)
         ):
             raise Unchanged("it is read by sections")
+
+        if any(
+            _calls(item, self.scopes) for item in list_subscripts(reference)
+        ):
+            raise Unchanged("a subscript that reads it calls a function")
 
         statement = find_statement_of(reference)
         if kind_of(statement) not in _READING:
@@ -445,19 +461,18 @@ class _Array:
             if part is statement:
                 break
 
-            if kind_of(part) in {"Function_Reference", "Structure_Constructor"}:
-                raise Unchanged("it is an argument of a function")
+            if kind_of(part) in DEFINED_OPERATIONS:
+                continue
 
-            if kind_of(part) in {"Part_Ref", "Intrinsic_Function_Reference"}:
-                name = str(part.items[0]).lower()
-                if not self.names.is_array(name) and (
-                    name not in ELEMENTAL or self.names.find(name) is not None
-                ):
-                    raise Unchanged("it is an argument of a function")
+            if calls_function(part, statement, self.scopes) or (
+                kind_of(part) == "Intrinsic_Function_Reference"
+                and get_reference_name(part) not in ELEMENTAL
+            ):
+                raise Unchanged("it is an argument of a function")
 
 
 def _fold(
-    scope: Routine, execution: Base, lines: Sequence[str], names: Names
+    execution: Base, lines: Sequence[str], scopes: Scopes
 ) -> tuple[list[Edit], list[ConstantArrayRecord]]:
     """
     Make the edits that read the arrays of a routine which hold one constant as
@@ -466,6 +481,7 @@ def _fold(
     ``execution`` is the executable part of the routine and ``lines`` are the
     lines of its source.
     """
+    scope = scopes.routine
     own, dummies = (
         read_declarations(scope.node),
         set(list_dummy_names(scope.node)),
@@ -476,7 +492,9 @@ def _fold(
     inner: set[str] = set()
     for item in list_written_in(scope.node):
         inner |= {
-            str(part).lower() for part in walk(item) if kind_of(part) == "Name"
+            str(part).lower()
+            for part in walk_nodes(item)
+            if kind_of(part) == "Name"
         } - set(read_declarations(item))
 
     assigned = collect_assigned_names([execution], target=find_target_base)
@@ -498,7 +516,7 @@ def _fold(
             if name in inner:
                 raise Unchanged("an internal routine names it")
 
-            array = _Array(name, dtype == "logical", execution, lines, names)
+            array = _Array(name, dtype == "logical", execution, lines, scopes)
         except _Varied:
             continue
         except Unchanged as kept:
@@ -531,7 +549,7 @@ def _fold(
     }
     together = dict(gone)
     try:
-        _mark_emptied(together, lines, names)
+        _mark_emptied(together, lines, scopes)
         _check_loop_variables(together, execution)
         gone = together
     except Unchanged:
@@ -546,7 +564,17 @@ def _fold(
             read_line_span(node)[0], read_line_span(node)[1] + 1
         )
     }
+
     changes: list[tuple[int, int, str]] = []
+
+    # What takes the place of the labelled lines of constructs that go.
+    label_lines = {
+        read_line_span(item)[0]: f"{label} continue\n"
+        for node in gone.values()
+        for item in list_children(node)
+        if (label := get_label(item)) is not None
+    }
+
     for array in arrays:
         assert array.constant is not None
 
@@ -591,9 +619,9 @@ def _fold(
             first,
             last,
             [
-                line
+                label_lines.get(number, line)
                 for number, line in enumerate(code.write_lines(), first)
-                if number not in removed
+                if number not in removed or number in label_lines
             ],
         )
     ]
@@ -639,9 +667,8 @@ def fold_constant_arrays(
     modules = Modules.read(text, sources)
     records: list[ConstantArrayRecord] = []
     for scope, execution in rewrite.list_routines():
-        edits, noted = _fold(
-            scope, execution, rewrite.lines, Names(scope, modules)
-        )
+        scopes = Scopes(scope, Names(scope, modules))
+        edits, noted = _fold(execution, rewrite.lines, scopes)
         rewrite.edits += edits
         records += noted
 
