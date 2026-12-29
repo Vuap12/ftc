@@ -611,7 +611,8 @@ def guard_loops(
     loops: list[str], condition: Base | None, indent: str
 ) -> list[str]:
     """
-    Put loops that replace the assignment of a one-line IF under its condition.
+    Put loops that replace the assignment or WHERE of a one-line IF under its
+    condition.
 
     ``if (w > 0) a(:, 1) = 0`` becomes ``if (w > 0) then``, the loops and
     ``end if``. The loops are indented a level deeper than ``indent`` already.
@@ -1002,7 +1003,6 @@ def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
     array assignment in its body is one more of them.
     Those in WHERE constructs, FORALL constructs and FORALL statements are
     listed too.
-    A one-line WHERE under a one-line IF is not: it stays without a record.
     """
     for node in _list_outside_nests(nodes):
         condition, statement = (
@@ -1011,7 +1011,7 @@ def _list_assignments(nodes: Iterable[Base]) -> Iterator[_Assignment]:
             else (None, node)
         )
         kind = kind_of(statement)
-        if kind == "Assignment_Stmt" or kind_of(node) == "Where_Stmt":
+        if kind in {"Assignment_Stmt", "Where_Stmt"}:
             yield _Assignment(node, condition, statement)
         elif kind in {"Where_Construct", "Forall_Construct", "Forall_Stmt"}:
             for assignment in walk(statement, Fortran2003.Assignment_Stmt):

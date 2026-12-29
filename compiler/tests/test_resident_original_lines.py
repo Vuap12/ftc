@@ -4,12 +4,18 @@ of the copies it prepares from them.
 """
 
 import re
+from itertools import product
 from pathlib import Path
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 
+from compiler.resident.associations import expand_associations
+from compiler.resident.helpers import prepare_helpers
 from compiler.resident.project import Assumption
+from compiler.scopes.line_maps import follow_line_map, trace_changes
+from compiler.tests.pairwise_support import PairwiseCases
 from compiler.tests.resident_application_support import prepare_sources
 from compiler.tests.source_paths import RESIDENT
 
@@ -557,3 +563,403 @@ def test_nest_of_included_file_is_alternative_of_lines_around_include(
         ("nest.h", 1, 3, [("m.f90", 7, 11)]),
         ("m.f90", 9, 11, [("m.f90", 7, 11)]),
     ]
+
+
+ASSOCIATE = RESIDENT / "original_lines/associate.f90"
+
+
+class Outcome(NamedTuple):
+    """What a report says of a statement or construct in `associate.f90`."""
+
+    routine: str
+    line: int
+
+    # The ``reason`` that the statement stays, or else the record's
+    # ``lowered``, ``loops`` or ``names``.
+    result: object
+
+
+def _list_outcomes(records) -> list[Outcome]:
+    """Read the outcome that each record gives."""
+    return [
+        Outcome(
+            record["routine"].removeprefix("associate::"),
+            record["line"],
+            record.get("reason")
+            or record.get("lowered")
+            or record.get("loops")
+            or record.get("names"),
+        )
+        for record in records
+    ]
+
+
+def test_statements_of_associate_keep_their_lines(tmp_path: Path):
+    project = prepare_sources(tmp_path, (ASSOCIATE,), ("associate::*",)).project
+
+    in_where = "it stands in a WHERE construct, which allows no loop"
+    in_forall = "it stands in a FORALL statement, which allows no loop"
+    assert _list_outcomes(project["array_statements"]) == [
+        Outcome("sections", 8, True),
+        Outcome("sections", 9, True),
+        Outcome("whole", 17, True),
+        Outcome("whole", 19, True),
+        Outcome("nested", 35, True),
+        Outcome("continued", 45, True),
+        Outcome("where_construct", 54, in_where),
+        Outcome("forall_statement", 64, in_forall),
+        Outcome("conditional_where", 72, True),
+        Outcome("no_associate_name", 80, True),
+        Outcome("after_element", 89, True),
+        Outcome("after_comment", 98, True),
+    ]
+    assert _list_outcomes(project["section_operations"]) == [
+        Outcome("reduction", 26, ["sum"]),
+        Outcome("in_loop", 108, ["sum"]),
+        Outcome("comment_in_loop", 120, ["sum"]),
+        Outcome("nested_in_loop", 132, ["sum"]),
+        Outcome("continued_in_loop", 145, ["sum"]),
+        Outcome("no_associate_name_in_loop", 156, ["sum"]),
+    ]
+
+    # The constructs in loops are named by their own lines.
+    assert _list_outcomes(project["associations"]) == [
+        Outcome("in_loop", 107, ["c"]),
+        Outcome("comment_in_loop", 118, ["c"]),
+        Outcome("nested_in_loop", 130, ["c"]),
+        Outcome("nested_in_loop", 131, ["d"]),
+        Outcome("continued_in_loop", 143, ["c", "d"]),
+        Outcome("no_associate_name_in_loop", 155, ["c"]),
+    ]
+
+    # The host assigns the reduction's result at the line of the sum.
+    assert ("associate.f90", 26, 26) in map(_read_span, project["audit"])
+    sources = {
+        record["source"]
+        for report in (
+            "array_statements",
+            "section_operations",
+            "associations",
+            "audit",
+        )
+        for record in project[report]
+    }
+    assert sources == {str(ASSOCIATE)}
+    _assert_names_no_prepared_file(project, tmp_path)
+
+
+# An ASSOCIATE construct with blocks around and in it, and another routine with
+# one.
+# Each marked statement adds its own line number, which the rewrites keep.
+MARKED = dedent("""\
+    module work
+    implicit none
+    type :: cell
+    integer :: v, w
+    end type
+    contains
+    subroutine step(cells, a, b, k, n)
+    integer, intent(in) :: k, n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    type(cell), intent(inout), target :: cells(n)
+    type(cell), pointer :: p
+    integer :: i
+    @BESIDE@
+    @ASSOCIATE@
+    @BESIDE@
+    a(:, 1) = b(:, 1) + @LINE@
+    end subroutine step
+    subroutine step_later(cells, a, b, k, n)
+    integer, intent(in) :: k, n, b(n, n)
+    integer, intent(inout) :: a(n, n)
+    type(cell), intent(inout), target :: cells(n)
+    type(cell), pointer :: p
+    integer :: i
+    @BESIDE@
+    associate (c => b)
+    a(:, 6) = c(:, 6) + @LINE@
+    end associate
+    end subroutine step_later
+    end module work
+    """)
+PLAIN_ASSOCIATE = dedent("""\
+    associate (c => b, d => a)
+    @FIRST@
+    d(:, 2) = c(:, 2) + @LINE@
+    end associate""")
+CONTINUED_ASSOCIATE = dedent("""\
+    associate (c => b, &
+      d => a)
+    @FIRST@
+    d(:, 2) = c(:, 2) + @LINE@
+    end associate""")
+NESTED_ASSOCIATE = dedent("""\
+    associate (c => b)
+    associate (d => a)
+    @FIRST@
+    d(:, 2) = c(:, 2) + @LINE@
+    end associate
+    end associate""")
+LABELLED_ASSOCIATE = dedent("""\
+    10 associate (c => b, d => a)
+    @FIRST@
+    if (n > 5) go to 20
+    d(:, 2) = c(:, 2) + @LINE@
+    20 end associate""")
+COMMENTED_ASSOCIATE = dedent("""\
+    ! note
+    associate (c => b, d => a)
+    @FIRST@
+    d(:, 2) = c(:, 2) + @LINE@
+    end associate""")
+
+LOOP = dedent("""\
+    do i = 1, n
+    @ASSOCIATE@
+    end do""")
+SELECT_CASE = dedent("""\
+    select case (k)
+    case (1)
+    a(:, 3) = b(:, 3) + @LINE@
+    case default
+    a(:, 3) = 2 * b(:, 3) + @LINE@
+    case (2)
+    a(:, 3) = 3 * b(:, 3) + @LINE@
+    a(:, 4) = 4 * b(:, 4) + @LINE@
+    end select""")
+LOOPS = dedent("""\
+    do i = 1, n
+    p => cells(i)
+    p%v = p%w + @LINE@
+    p%w = b(i, 1) + @LINE@
+    end do
+    do i = 1, n
+    if (b(i, 1) > 3) cycle
+    a(i, 1) = b(i, 1) + @LINE@
+    end do""")
+SECOND_ASSOCIATE = dedent("""\
+    associate (e => b)
+    a(:, 4) = e(:, 4) + @LINE@
+    end associate""")
+
+
+class RewriteCase(NamedTuple):
+    """An ASSOCIATE construct and what the passes rewrite in and beside it."""
+
+    construct: str
+    place: str
+
+    # What the body begins with, a key of ``FIRST``.
+    first: str
+
+    # What stands before and after the construct, a key of ``BESIDE``.
+    beside: str
+
+
+CONSTRUCTS = {
+    "plain": PLAIN_ASSOCIATE,
+    "continued": CONTINUED_ASSOCIATE,
+    "nested": NESTED_ASSOCIATE,
+    "commented": COMMENTED_ASSOCIATE,
+    "labelled": LABELLED_ASSOCIATE,
+}
+PLACES = {"outside": "@ASSOCIATE@", "in_loop": LOOP}
+FIRST = {
+    "renamed": "a(:, 5) = c(:, 5) + @LINE@",
+    "kept": "a(:, 5) = b(:, 5) + @LINE@",
+    "comment": "! note",
+    "cases": SELECT_CASE,
+}
+BESIDE = {
+    "nothing": "",
+    "cases": SELECT_CASE,
+    "loops": LOOPS,
+    "associate": SECOND_ASSOCIATE,
+}
+REWRITE_CASES = PairwiseCases(
+    valid=(
+        RewriteCase(*names)
+        for names in product(CONSTRUCTS, PLACES, FIRST, BESIDE)
+    ),
+    defaults=(
+        RewriteCase("plain", "in_loop", "renamed", "nothing"),
+        RewriteCase("plain", "outside", "renamed", "cases"),
+        RewriteCase("plain", "outside", "renamed", "loops"),
+        RewriteCase("plain", "outside", "renamed", "associate"),
+        RewriteCase("plain", "outside", "kept", "nothing"),
+        RewriteCase("plain", "in_loop", "comment", "loops"),
+        RewriteCase("plain", "outside", "cases", "associate"),
+        RewriteCase("continued", "outside", "renamed", "cases"),
+        RewriteCase("continued", "in_loop", "kept", "loops"),
+        RewriteCase("continued", "outside", "comment", "associate"),
+        RewriteCase("continued", "in_loop", "cases", "nothing"),
+        RewriteCase("nested", "outside", "renamed", "loops"),
+        RewriteCase("nested", "in_loop", "kept", "associate"),
+        RewriteCase("nested", "outside", "comment", "nothing"),
+        RewriteCase("nested", "in_loop", "cases", "cases"),
+        RewriteCase("commented", "in_loop", "renamed", "associate"),
+        RewriteCase("commented", "outside", "kept", "cases"),
+        RewriteCase("commented", "in_loop", "comment", "nothing"),
+        RewriteCase("commented", "outside", "cases", "loops"),
+        RewriteCase("labelled", "outside", "renamed", "nothing"),
+        RewriteCase("labelled", "in_loop", "kept", "cases"),
+        RewriteCase("labelled", "outside", "comment", "cases"),
+        RewriteCase("labelled", "in_loop", "comment", "associate"),
+        RewriteCase("labelled", "outside", "cases", "loops"),
+    ),
+    exhaustive_env="FORT_TEST_ORIGINAL_LINES_EXHAUSTIVE",
+)
+
+
+def test_rewrite_cases_cover_pairs():
+    # The helpers pass traces no step that rewrites a loop left by CYCLE.
+    # What it traced before such a step is lost unless it notes all it changed.
+    REWRITE_CASES.assert_coverage(
+        required=[RewriteCase("plain", "outside", "renamed", "loops")]
+    )
+
+
+@pytest.mark.parametrize("case", REWRITE_CASES.select(), ids="-".join)
+def test_written_out_associate_keeps_lines_beside_other_rewrites(case):
+    construct = PLACES[case.place].replace(
+        "@ASSOCIATE@", CONSTRUCTS[case.construct]
+    )
+    source = (
+        MARKED.replace("@BESIDE@", BESIDE[case.beside])
+        .replace("@ASSOCIATE@", construct)
+        .replace("@FIRST@", FIRST[case.first])
+    )
+    marked = source.count("@LINE@")
+    source = "".join(
+        line.replace("@LINE@", str(number))
+        for number, line in enumerate(source.splitlines(keepends=True), 1)
+    )
+    with trace_changes():
+        text, _ = expand_associations(source, ["work::*"])
+        text, _ = prepare_helpers(text, ["work::*"])
+        lines = follow_line_map(
+            source, range(1, len(source.splitlines()) + 1), text
+        )
+    assert "associate (" not in text
+
+    marks = {
+        line: int(written.rsplit("+ ", 1)[1])
+        for line, written in zip(lines, text.splitlines(), strict=True)
+        if written.startswith(("a(", "cells(i)%"))
+    }
+    assert len(marks) == marked
+    assert all(line == mark for line, mark in marks.items()), marks
+
+
+@pytest.mark.parametrize(
+    "pointing",
+    [
+        "p => cells(i)",
+        dedent("""\
+            p => &
+              cells(i)"""),
+    ],
+    ids=["one_line", "continued"],
+)
+def test_statement_after_element_pointer_keeps_its_line(
+    tmp_path: Path, pointing
+):
+    source = dedent("""\
+        module work
+        implicit none
+        type :: cell
+        integer :: v, w
+        end type
+        contains
+        subroutine step(cells, b, n)
+        integer, intent(in) :: n, b(n, n)
+        type(cell), intent(inout), target :: cells(n)
+        type(cell), pointer :: p
+        integer :: i
+        do i = 1, n
+        @POINTING@
+        p%v = p%w
+        p%w = sum(b)
+        end do
+        end subroutine step
+        end module work
+        """).replace("@POINTING@", pointing)
+    project = prepare_sources(
+        tmp_path, {"work.f90": source}, ("work::step",)
+    ).project
+    (record,) = project["section_operations"]
+    line = source.splitlines().index("p%w = sum(b)") + 1
+    assert _read_line(record) == ("work.f90", line)
+
+
+def test_statements_of_select_case_keep_their_lines(tmp_path: Path):
+    # The default moves behind the longer case.
+    source = dedent("""\
+        module work
+        implicit none
+        contains
+        subroutine step(a, b, k, n)
+        integer, intent(in) :: k, n, b(n, n)
+        integer, intent(inout) :: a(n, n)
+        select case (k)
+        case default
+        a(:, 1) = b(:, 1)
+        case (1)
+        a(:, 2) = b(:, 2)
+        a(1, 1) = 0
+        a(:, 3) = b(:, 3)
+        end select
+        end subroutine step
+        end module work
+        """)
+    project = prepare_sources(
+        tmp_path, {"work.f90": source}, ("work::step",)
+    ).project
+    assert sorted(map(_read_line, project["array_statements"])) == [
+        ("work.f90", 9),
+        ("work.f90", 11),
+        ("work.f90", 13),
+    ]
+    (finding,) = project["audit"]
+    assert _read_span(finding) == ("work.f90", 12, 12)
+
+
+@pytest.mark.parametrize("default", ["", "case default"], ids=["", "default"])
+def test_array_in_selector_keeps_line_of_select_case(tmp_path: Path, default):
+    source = dedent("""\
+        module work
+        implicit none
+        type :: cell
+        integer :: v, w
+        end type
+        contains
+        subroutine step(cells, a, n)
+        integer, intent(in) :: n
+        integer, intent(inout) :: a(n, n)
+        type(cell), intent(inout), target :: cells(n)
+        integer :: x
+        x = 0
+        cells%v = 2
+        select case (cells(1)%v)
+        @DEFAULT@
+        case (1)
+        x = 1
+        case (2)
+        x = 2
+        end select
+        a(1, 1) = x
+        end subroutine step
+        end module work
+        """).replace("@DEFAULT@", default)
+    project = prepare_sources(
+        tmp_path, {"work.f90": source}, ("work::step",)
+    ).project
+
+    # Each branch reads the selector: from SELECT CASE to the last CASE.
+    lines = source.splitlines()
+    span = (
+        "work.f90",
+        lines.index("select case (cells(1)%v)") + 1,
+        lines.index("case (2)") + 1,
+    )
+    assert span in map(_read_span, project["audit"])

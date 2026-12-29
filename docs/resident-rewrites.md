@@ -173,7 +173,8 @@ Supported operations include `SUM`, `MAXVAL` and `MINVAL` with optional `MASK`, 
 Assignments in `WHERE` constructs and in both forms of `FORALL` stay as written, since Fortran allows
 no loop there. `array_statements` gives the `reason` for each assignment that it would consider if it stood
 outside the construct, unless `section_operations` already gives one.
-Outside those constructs, a one-line `where (b > 0) a = b` can still become a Nest.
+Outside those constructs, a one-line `where (b > 0) a = b` can still become a Nest,
+also as the action of a one-line `IF`.
 
 ### Scratch storage
 
